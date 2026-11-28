@@ -151,8 +151,9 @@ def resolve(entries: list[dict], identifier: str) -> Model:
     (``llmctl label prefer``), else ready and local first."""
     name, node = split_pin(identifier)
     entry = next((e for e in entries if e.get("id") == name), None) or next(
-        (e for e in entries if name in ((e.get("llmctl") or {}).get("groups")
-                                        or [(e.get("llmctl") or {}).get("group")])), None)
+        (e for e in entries if not (e.get("llmctl") or {}).get("dedicated")
+         and name in ((e.get("llmctl") or {}).get("groups")
+                      or [(e.get("llmctl") or {}).get("group")])), None)
     if entry is None and (entry := _by_label(entries, name, node)) is not None:
         # One conversation stays with one model.
         identifier = entry["id"] + (f"@{node}" if node else "")
@@ -173,6 +174,7 @@ def resolve(entries: list[dict], identifier: str) -> Model:
 def _by_label(entries: list[dict], label: str, node: str | None) -> dict | None:
     from llm_runner import labels as labels_mod
     hits = [e for e in entries if not (e.get("llmctl") or {}).get("members")
+            and not (e.get("llmctl") or {}).get("dedicated")
             and label in ((e.get("llmctl") or {}).get("labels") or [])
             and (node is None or any(c.get("node") == node for c in _copies(e)))
             and not refusal(e)]

@@ -168,6 +168,10 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend not in (OMNI, *CV_BACKENDS)),
     Setting("group_name", "Group", _group_values, lambda t: True,
             custom="Group name (letters, digits, . _ -):"),
+    Setting("dedicated", "Routing",
+            lambda t: [(False, "shared (its group and labels reach it)"),
+                       (True, "dedicated (only its own name; for tests and one client)")],
+            lambda t: True),
 ]
 
 
@@ -209,7 +213,7 @@ PROFILES: list[Profile] = [
 RESERVED = {"last", "default"} | {p.name for p in PROFILES}
 # Who the model is and what serves it, not how it runs: profiles neither set
 # nor reset these (``last`` restores them).
-KEEP = {"group_name", "backend"}
+KEEP = {"group_name", "backend", "dedicated"}
 
 
 def _load(path) -> dict:

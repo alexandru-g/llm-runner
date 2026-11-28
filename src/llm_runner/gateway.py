@@ -64,7 +64,7 @@ from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SG
                                  health_path, hf_has_vision, is_decision_model)
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE, OPENAI,
                                 PROTOCOL, SPILL_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
-                                Instance, RegistryTable,
+                                Instance, RegistryTable, reachable,
                                 Unroutable, has_images, is_context_error, order, pick,
                                 split_pin, token_ok)
 
@@ -93,6 +93,7 @@ class Model:
     # a runtime. image_id is what docker ran (an archive-loaded image runs by ID).
     runtime: tuple[str, str | None, str | None, str | None] = ("host", None, None, None)
     owner: str | None = None             # `run --owner`
+    dedicated: bool = False              # `run --dedicated`: only its own name reaches it
 
     @property
     def api(self) -> str:
@@ -330,7 +331,7 @@ class LocalModels:
                     Model(r["name"], r["pid"], r["port"], r.get("backend", "llama"),
                           r.get("started_at", 0.0), r.get("model_path", ""),
                           tuple(r.get("cmd", ())), _group_of(r), _runtime_of(r),
-                          r.get("owner"))
+                          r.get("owner"), bool(r.get("dedicated")))
                     for r in raw if r.get("backend") != GATEWAY]
                 self._log_new(self._records)
             records = list(self._records)
@@ -464,6 +465,7 @@ class LocalModels:
                       "image_digest": m.runtime[2], "image_id": m.runtime[3]}
         if len(m.groups) > 1:
             info["groups"] = m.groups
+        info["dedicated"] = m.dedicated
         if m.backend == DECIDE:
             # It reads images when the llama-server behind it has an mmproj.
             upstream = urlsplit(_flag(m.cmd, "--backend") or "").port
@@ -640,7 +642,7 @@ class Gateway:
                     continue
                 m = Model(spec.name, 0, spec.port, spec.backend, 0.0, spec.model_path,
                           tuple(spec.cmd), _group_of(vars(spec)),
-                          _runtime_of({"runtime": spec.runtime}))
+                          _runtime_of({"runtime": spec.runtime}), spec.owner, spec.dedicated)
                 d = self.local.describe(m, models)
                 d["llmctl"].update(status=t.state, restarts=t.total_restarts)
                 out.append(d)
@@ -673,6 +675,7 @@ class Gateway:
                                       "status": c.status, "port": c.info.get("port"),
                                       "context": c.info.get("context"),
                                       "vision": c.info.get("vision"),
+                                      "dedicated": bool(c.info.get("dedicated")),
                                       "runtime": c.info.get("runtime") or "host",
                                       "image": c.info.get("image"),
                                       "image_digest": c.info.get("image_digest"),
@@ -684,12 +687,13 @@ class Gateway:
         by_id: dict[str, list[Instance]] = {}
         for i in insts:
             by_id.setdefault(i.id, []).append(i)
-        out = [self.entry(order(c)) for c in by_id.values()]
+        # Shared copies first: the entry describes what the id reaches.
+        out = [self.entry(sorted(order(c), key=lambda i: i.dedicated)) for c in by_id.values()]
         # A group shows as a model of its own once it has two members (one
         # member is reachable by its group name too, but needn't be listed twice).
         by_group: dict[str, list[Instance]] = {}
         for i in insts:
-            for g in i.groups:
+            for g in i.groups if not i.dedicated else ():
                 by_group.setdefault(g, []).append(i)
         for name, members in by_group.items():
             ids = sorted({i.id for i in members})
@@ -918,7 +922,7 @@ def make_handler(gw: Gateway):
                 return held
             for spec in proc.autostart_list():
                 if spec.backend != GATEWAY and (
-                        name == spec.name or name in _groups(spec.group)):
+                        name == spec.name or (not spec.dedicated and name in _groups(spec.group))):
                     if spec.paused:
                         return "it is paused (`llmctl resume`)", None
                     t = gw.supervisor.state(spec.name)
@@ -1163,8 +1167,8 @@ def make_handler(gw: Gateway):
                 name, _, rest = path[3:].partition("/")
                 name, node = split_pin(unquote(name))
                 insts = gw.instances(local_only=hop)
-                cands = order([i for i in insts if i.answers_to(name)
-                               and (node is None or i.node == node)])
+                cands = order(reachable([i for i in insts if i.answers_to(name)
+                                     and (node is None or i.node == node)], name, node))
                 if not cands and node is None and (down := self._configured_down(name)):
                     return self._unavailable(name, down)
                 if not cands:

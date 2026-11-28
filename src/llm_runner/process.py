@@ -65,6 +65,9 @@ class RunningProcess:
     runtime: dict | None = None
     # Who started it (`run --owner`, e.g. a session's name); None = not given.
     owner: str | None = None
+    # `run --dedicated` (1.20): only its own name routes to it, never a group,
+    # a label or a prefix.
+    dedicated: bool = False
 
 
 def _reasoning_was_off(cmd: list[str]) -> bool:
@@ -96,6 +99,7 @@ class LaunchSpec:
     restart: str = "on-failure"
     restart_max: int = 5
     owner: str | None = None
+    dedicated: bool = False
     # `llmctl pause`: stopped, but kept here to `resume` with the same launch.
     # Restore, the supervisor and the gateway's routing leave it down.
     paused: bool = False
@@ -133,12 +137,14 @@ def _load() -> list[RunningProcess]:
 
 def _record(obj) -> dict:
     """``asdict`` without an unset owner: llmctl before 1.5 can't read the key.
-    ``paused`` is written only when set, the same way."""
+    ``paused`` and ``dedicated`` are written only when set, the same way."""
     d = asdict(obj)
     if d.get("owner") is None:
         d.pop("owner", None)
     if not d.get("paused"):
         d.pop("paused", None)
+    if not d.get("dedicated"):
+        d.pop("dedicated", None)
     return d
 
 
@@ -189,7 +195,8 @@ def autostart_add(*, name: str, cmd: list[str], port: int, model_path: str,
                   backend: str = "llama",
                   env: dict[str, str] | None = None, group: str | None = None,
                   runtime: dict | None = None, restart: str | None = None,
-                  restart_max: int | None = None, owner: str | None = None) -> None:
+                  restart_max: int | None = None, owner: str | None = None,
+                  dedicated: bool = False) -> None:
     """Upsert a launch spec into the autostart manifest (keyed by name).
 
     Ports are pinned, so a port can only be restored to one model: entries
@@ -202,7 +209,7 @@ def autostart_add(*, name: str, cmd: list[str], port: int, model_path: str,
                             backend=backend, env=dict(env or {}), group=group,
                             runtime=chosen_runtime(runtime),
                             restart=restart or "on-failure", restart_max=restart_max or 5,
-                            owner=owner or None))
+                            owner=owner or None, dedicated=bool(dedicated)))
     _save_autostart(specs)
 
 
@@ -257,7 +264,7 @@ def autostart_sync() -> tuple[list[LaunchSpec], list[LaunchSpec]]:
                    runtime=chosen_runtime(p.runtime),
                    restart=old[p.name].restart if p.name in old else "on-failure",
                    restart_max=old[p.name].restart_max if p.name in old else 5,
-                   owner=p.owner)
+                   owner=p.owner, dedicated=p.dedicated)
         for p in list_running()
     ]
     live = {s.name for s in kept}
@@ -313,7 +320,8 @@ def restore(names: list[str] | None = None,
                         model_path=spec.model_path, run_args=spec.run_args,
                         backend=spec.backend, env=spec.env, group=spec.group,
                         runtime=spec.runtime, restart=spec.restart,
-                        restart_max=spec.restart_max, owner=spec.owner)
+                        restart_max=spec.restart_max, owner=spec.owner,
+                        dedicated=spec.dedicated)
             results.append((spec, f"started pid={rec.pid} port={rec.port}"))
         except Exception as e:  # never let one bad spec abort the rest
             results.append((spec, f"error: {e}"))
@@ -348,7 +356,8 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
           backend: str = "llama",
           env: dict[str, str] | None = None, group: str | None = None,
           runtime: dict | None = None, restart: str | None = None,
-          restart_max: int | None = None, owner: str | None = None) -> RunningProcess:
+          restart_max: int | None = None, owner: str | None = None,
+          dedicated: bool = False) -> RunningProcess:
     """Launch ``cmd`` detached. ``env`` is layered over the current environment
     (e.g. VLLM_* tuning knobs) and remembered so restore/restart reproduce it.
     Telemetry is always off, offline mode keeps backends off the hub, and
@@ -433,6 +442,7 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
         group=group,
         runtime=runtime,
         owner=owner or None,
+        dedicated=bool(dedicated),
     )
     procs = reconcile()
     procs.append(rec)
@@ -440,7 +450,8 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
     # Remember this launch so `restore` can bring it back after a reboot.
     autostart_add(name=name, cmd=cmd, port=port, model_path=model_path,
                   run_args=run_args, backend=backend, env=env, group=group,
-                  runtime=runtime, restart=restart, restart_max=restart_max, owner=owner)
+                  runtime=runtime, restart=restart, restart_max=restart_max, owner=owner,
+                  dedicated=dedicated)
     return rec
 
 

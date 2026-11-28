@@ -59,6 +59,7 @@ class ApplyError(Exception):
 OPTIONS: dict[str, tuple[str, str]] = {
     "backend": ("--backend", "str"),
     "group": ("--group", "str"),
+    "dedicated": ("--dedicated", "bool"),
     "runtime": ("--runtime", "str"),
     "image": ("--image", "str"),
     "allow_tag": ("--allow-tag", "bool"),
