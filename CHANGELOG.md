@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-11-28
+
 ### Added
 
 - **What a name can rely on, in `/v1/models`:** `llmctl.routing` on every
@@ -696,6 +698,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.22.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.22.0
 [1.21.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.21.0
 [1.20.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.20.0
 [1.19.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.19.1
