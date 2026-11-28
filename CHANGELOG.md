@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-11-29
+
 ### Added
 
 - **`llmctl run … --estimate`:** the GPU memory a launch would take, without
@@ -707,6 +709,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.23.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.23.0
 [1.22.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.22.0
 [1.21.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.21.0
 [1.20.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.20.0
