@@ -7,6 +7,19 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **llama.cpp builds per machine:** `llmctl llama add NAME PATH`, `llama
+  default NAME`, `llama rm`, `llama list`. A llama model runs on its own `run
+  --llama-bin NAME|PATH` (kept across restarts; a launch-menu row;
+  `llama_bin:` in serving files), else on its `--env PATH`'s llama-server,
+  else on the default build, else on PATH. Chosen at every start, so models
+  move to a new default when they restart.
+- **The build in `llmctl ps`:** a BUILD column (last), with `→` and the build
+  a restart would move a model to; `ps -a` shows it per node. `ps --json` has
+  `llama_bin`, `build`, `binary` and `build_on_restart`; `/v1/models` has
+  `llmctl.build` (and per copy in `nodes`).
+
 ## [1.20.0] - 2026-11-28
 
 ### Added

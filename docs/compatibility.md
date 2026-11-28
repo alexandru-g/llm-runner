@@ -42,7 +42,11 @@ against it.
   name, total_mib, free_mib, unified}`. On a Jetson the one entry is the
   system's memory (`unified: true`, `free_mib` from MemAvailable). Since
   1.19 each row also has `labels` (a list of names, see below), and since
-  1.20 `dedicated` (true or false; `run --json` has it too).
+  1.20 `dedicated` (true or false; `run --json` has it too), and since 1.21
+  for llama models `llama_bin` (the launch's own choice or null), `build`
+  (e.g. `b12818`, from the running binary), `binary` (its path) and
+  `build_on_restart` (the build a restart would run, when it differs; else
+  null). Non-llama rows have nulls.
 - (since 1.18) `llmctl list --json` prints `{"models_dir", "models": [...]}`,
   each with `key`, `backend`, `size` (bytes), `last_used` (epoch seconds or
   null), `vision`, `draft`, `decision` and `path`, in the order `--sort` asks.
@@ -132,6 +136,7 @@ against it.
   Since 1.19 `labels`, and a `model` that is a label (no model or group by
   that name) routes to a running model with it, in the order `llmctl label
   prefer` sets on the gateway asked, else as a group's members.
+  Since 1.21 `build` for a llama model (and in each of `nodes`).
   Since 1.20 `dedicated` (and in each of `nodes`): a dedicated model is
   reached only by its exact id (or `id@node`; a shared copy with the same id
   comes first otherwise), never by a group, label, prefix or an empty

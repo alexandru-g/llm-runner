@@ -80,6 +80,7 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `llmctl.nodes` | Every copy, best first: ready copies, then lower priority number, then the machine you asked. |
 | `llmctl.members` | Present only on a group entry; lists its model ids. |
 | `llmctl.dedicated` | Started with `run --dedicated` (llmctl 1.20+): only its exact id reaches it, never a group, label or prefix. It's someone's test or private copy, so don't pick it from the list unless you mean to. |
+| `llmctl.build` | The llama.cpp build a llama model runs (llmctl 1.21+), e.g. `b12818` or `b12776 unsloth`. Informational. |
 | `llmctl.labels` | What it is or can do (llmctl 1.19+): `chat`, `vision`, `reasoning`, `tools`, `embed`, `image`, `decide`, ... and any the operator added. |
 
 A group gets its own entry in the list once two or more different models

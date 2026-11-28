@@ -196,6 +196,17 @@ def _runtime_of(rec: dict) -> tuple[str, str | None, str | None, str | None]:
     return (rt.get("kind") or "host", rt.get("image"), rt.get("digest"), rt.get("image_id"))
 
 
+_build_cache: dict[int, str | None] = {}
+
+
+def _build_of(pid: int) -> str | None:
+    """The llama.cpp build a running llama-server is (``b12818``), once per process."""
+    if pid not in _build_cache:
+        from llm_runner import llama_builds
+        _build_cache[pid] = llama_builds.label(llama_builds.running(pid))
+    return _build_cache[pid]
+
+
 def _group_of(rec: dict) -> str:
     from llm_runner.registry import group_of
     return group_of(rec["name"], rec.get("backend", "llama"), rec.get("model_path", ""),
@@ -490,6 +501,8 @@ class LocalModels:
             par = _flag(m.cmd, "--parallel", "-np", "--max-num-seqs",
                         "--max-running-requests")
             info["parallel"] = int(par) if par and par.isdigit() else None
+        if m.backend == "llama" and m.runtime[0] != "docker" and m.pid:
+            info["build"] = _build_of(m.pid)
         info["labels"] = labels_mod.of_instance(
             m.name, m.backend, m.model_path, vision=bool(info.get("vision")),
             decision=bool(info.get("decision")), embeddings=info.get("embeddings"))
@@ -676,6 +689,7 @@ class Gateway:
                                       "context": c.info.get("context"),
                                       "vision": c.info.get("vision"),
                                       "dedicated": bool(c.info.get("dedicated")),
+                                      "build": c.info.get("build"),
                                       "runtime": c.info.get("runtime") or "host",
                                       "image": c.info.get("image"),
                                       "image_digest": c.info.get("image_digest"),

@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from llm_runner import config as config_mod
+from llm_runner import llama_builds
 from llm_runner.backends import GATEWAY, launch_env, with_bind_host
 
 
@@ -68,6 +69,9 @@ class RunningProcess:
     # `run --dedicated` (1.20): only its own name routes to it, never a group,
     # a label or a prefix.
     dedicated: bool = False
+    # `run --llama-bin NAME|PATH` (1.21): the llama.cpp build it runs; None =
+    # the machine's default, worked out at each start (llama_builds.resolve).
+    llama_bin: str | None = None
 
 
 def _reasoning_was_off(cmd: list[str]) -> bool:
@@ -100,6 +104,7 @@ class LaunchSpec:
     restart_max: int = 5
     owner: str | None = None
     dedicated: bool = False
+    llama_bin: str | None = None
     # `llmctl pause`: stopped, but kept here to `resume` with the same launch.
     # Restore, the supervisor and the gateway's routing leave it down.
     paused: bool = False
@@ -137,7 +142,7 @@ def _load() -> list[RunningProcess]:
 
 def _record(obj) -> dict:
     """``asdict`` without an unset owner: llmctl before 1.5 can't read the key.
-    ``paused`` and ``dedicated`` are written only when set, the same way."""
+    ``paused``, ``dedicated`` and ``llama_bin`` are written only when set, the same way."""
     d = asdict(obj)
     if d.get("owner") is None:
         d.pop("owner", None)
@@ -145,6 +150,8 @@ def _record(obj) -> dict:
         d.pop("paused", None)
     if not d.get("dedicated"):
         d.pop("dedicated", None)
+    if not d.get("llama_bin"):
+        d.pop("llama_bin", None)
     return d
 
 
@@ -196,7 +203,7 @@ def autostart_add(*, name: str, cmd: list[str], port: int, model_path: str,
                   env: dict[str, str] | None = None, group: str | None = None,
                   runtime: dict | None = None, restart: str | None = None,
                   restart_max: int | None = None, owner: str | None = None,
-                  dedicated: bool = False) -> None:
+                  dedicated: bool = False, llama_bin: str | None = None) -> None:
     """Upsert a launch spec into the autostart manifest (keyed by name).
 
     Ports are pinned, so a port can only be restored to one model: entries
@@ -209,7 +216,8 @@ def autostart_add(*, name: str, cmd: list[str], port: int, model_path: str,
                             backend=backend, env=dict(env or {}), group=group,
                             runtime=chosen_runtime(runtime),
                             restart=restart or "on-failure", restart_max=restart_max or 5,
-                            owner=owner or None, dedicated=bool(dedicated)))
+                            owner=owner or None, dedicated=bool(dedicated),
+                            llama_bin=llama_bin or None))
     _save_autostart(specs)
 
 
@@ -264,7 +272,7 @@ def autostart_sync() -> tuple[list[LaunchSpec], list[LaunchSpec]]:
                    runtime=chosen_runtime(p.runtime),
                    restart=old[p.name].restart if p.name in old else "on-failure",
                    restart_max=old[p.name].restart_max if p.name in old else 5,
-                   owner=p.owner, dedicated=p.dedicated)
+                   owner=p.owner, dedicated=p.dedicated, llama_bin=p.llama_bin)
         for p in list_running()
     ]
     live = {s.name for s in kept}
@@ -321,7 +329,7 @@ def restore(names: list[str] | None = None,
                         backend=spec.backend, env=spec.env, group=spec.group,
                         runtime=spec.runtime, restart=spec.restart,
                         restart_max=spec.restart_max, owner=spec.owner,
-                        dedicated=spec.dedicated)
+                        dedicated=spec.dedicated, llama_bin=spec.llama_bin)
             results.append((spec, f"started pid={rec.pid} port={rec.port}"))
         except Exception as e:  # never let one bad spec abort the rest
             results.append((spec, f"error: {e}"))
@@ -357,7 +365,7 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
           env: dict[str, str] | None = None, group: str | None = None,
           runtime: dict | None = None, restart: str | None = None,
           restart_max: int | None = None, owner: str | None = None,
-          dedicated: bool = False) -> RunningProcess:
+          dedicated: bool = False, llama_bin: str | None = None) -> RunningProcess:
     """Launch ``cmd`` detached. ``env`` is layered over the current environment
     (e.g. VLLM_* tuning knobs) and remembered so restore/restart reproduce it.
     Telemetry is always off, offline mode keeps backends off the hub, and
@@ -365,7 +373,11 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
     those are applied fresh, not remembered.
 
     ``runtime`` ``{"kind": "docker", "image": …}`` runs ``cmd`` in a container
-    (``containers.docker_argv``); ``cmd`` stays the host form either way."""
+    (``containers.docker_argv``); ``cmd`` stays the host form either way.
+
+    A host llama launch's ``llama-server`` is chosen here, at every start:
+    ``llama_bin``, else its env's PATH, else the machine's default build
+    (``llama_builds.resolve``). ``cmd`` keeps the bare name."""
     from llm_runner import containers
     from llm_runner.registry import MODELS_DIR
 
@@ -406,6 +418,13 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
                             if runtime["run_image"] != runtime["image"] else ""))
     else:
         argv = cmd
+        if backend == "llama" and cmd and cmd[0] == llama_builds.BINARY:
+            exe = llama_builds.resolve(llama_bin, env)       # BuildError for a bad choice
+            if exe:
+                argv = [exe, *cmd[1:]]
+                header.append(f"llmctl: llama-server {exe}"
+                              + (f" ({llama_builds.version(exe)})"
+                                 if llama_builds.version(exe) else ""))
         extra: dict[str, str] = {}
         gpus = (runtime or {}).get("gpus")
         if gpus and gpus != "all":
@@ -443,6 +462,7 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
         runtime=runtime,
         owner=owner or None,
         dedicated=bool(dedicated),
+        llama_bin=llama_bin or None,
     )
     procs = reconcile()
     procs.append(rec)
@@ -451,7 +471,7 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
     autostart_add(name=name, cmd=cmd, port=port, model_path=model_path,
                   run_args=run_args, backend=backend, env=env, group=group,
                   runtime=runtime, restart=restart, restart_max=restart_max, owner=owner,
-                  dedicated=dedicated)
+                  dedicated=dedicated, llama_bin=llama_bin)
     return rec
 
 
