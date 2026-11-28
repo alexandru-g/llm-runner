@@ -7,6 +7,15 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`llmctl run … --estimate`:** the GPU memory a launch would take, without
+  starting it (`--json` for gpuq and the Stream Deck). It resolves `--profile`
+  and the defaults as a start would. For llama it uses the weights, projector,
+  drafter, the KV cache from the GGUF's layout (full-attention vs sliding
+  layers, slots, `--kv-quant`) and a calibrated compute buffer, and says
+  whether it fits the free memory now. Works over `--node`.
+
 ## [1.22.0] - 2026-11-28
 
 ### Added

@@ -925,6 +925,25 @@ Names must suit Triton's API (letters, digits, `.`, `_`, `-`). Through the
 gateway, `/v2/models/<name>/...` goes to CV models only and `<name>` may be an
 id, a group, a unique prefix or `name@node`; the body passes through untouched.
 
+### How much GPU memory a launch takes: `--estimate`
+
+```bash
+llmctl run inkling-2-mini-ud-q4_k_xl --profile last --estimate
+llmctl run gemma-4-12b-it-qat-ud-q4_k_xl --ctx-size 32768 --estimate --json --node orin
+```
+
+`--estimate` resolves the launch exactly as a start would (profile, menu
+defaults, drafter, slots), then prints the GPU memory it would take instead
+of starting it, and whether that fits the free memory now. It starts nothing
+and saves nothing. For llama it adds up the weights on the GPU, the projector,
+the drafter, the KV cache from the GGUF's own layout (whole context on
+full-attention layers, a window per slot on sliding ones; `--kv-quant`
+counts) and a compute buffer; a DFlash/DSpark drafter's per-token cost and
+the compute buffer are calibrated against measured servers, about ±3%. vllm
+and sglang take their `--gpu-mem` share. `--json` gives `mib`, `parts`,
+`context`, `slots`, `kv_type`, `layout`, `free_mib`, `total_mib`,
+`fits_now` and `fits_empty`.
+
 ### Fitting large models into limited VRAM
 
 Three knobs trade quality/speed for memory, in rough order of bang-for-buck:
