@@ -56,6 +56,12 @@ against it.
   keep their meaning; how they're detected may improve. A request's `model`
   that names no running model or group but a label goes to a model with that
   label (see the gateway below).
+- (since 1.23) `llmctl run … --estimate --json` prints one object without
+  starting anything: `name`, `backend`, `mib` (the estimate, or null),
+  `parts` (MiB by part), `notes`, `method`, and when the GPUs are known
+  `gpus`, `free_mib`, `total_mib`, `fits_now`, `fits_empty`; for llama also
+  `context`, `slots`, `kv_type` and `layout`. The number may change as the
+  calibration improves; the keys won't.
 - (since 1.14) `llmctl run --json` prints one object: the `ps --json`
   keys from `name` to `runtime`, plus `log`, `ready` (`true`, `false`, or
   null without `--wait`) and `error`. With `ready: false` the exit code is 1.

@@ -198,7 +198,7 @@ def _run_option_args(ctx: click.Context) -> list[str]:
     args: list[str] = []
     for p in ctx.command.params:
         if not isinstance(p, click.Option) or p.name in ("port", "wait", "menu", "profile",
-                                                          "as_json", "force"):
+                                                          "as_json", "force", "estimate"):
             continue
         source = ctx.get_parameter_source(p.name)
         # An owner from $LLMCTL_OWNER is kept too, so a restart from elsewhere
@@ -1581,6 +1581,11 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               help="Only its own name reaches it: no group, label or prefix routes "
                    "requests to it, and it never takes over for another copy. For a test "
                    "or one client's model (e.g. an agent's). Kept across restarts.")
+@click.option("--estimate", is_flag=True, default=False,
+              help="Don't start it: print how much GPU memory it would take, and whether "
+                   "it fits (llama: weights, projector, drafter, the KV cache from the "
+                   "GGUF's layout, compute; vllm/sglang: their --gpu-mem share). Resolves "
+                   "--profile and the defaults as a start would; no menu. --json for JSON.")
 @click.option("--force", is_flag=True, default=False,
               help="Start even when the model's weights look too big for the free GPU "
                    "memory (llama; checked before starting, not remembered for restarts).")
@@ -1738,7 +1743,7 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         ctx_size: int | None, ft_path: Path | None, ft_name: str | None,
         group_name: str | None, owner: str | None, llama_bin: str | None, dedicated: bool,
-        force: bool, wait: bool,
+        estimate: bool, force: bool, wait: bool,
         as_json: bool,
         menu: bool | None, profile: str | None, extra: tuple[str, ...], env_pairs: tuple[str, ...],
         runtime_kind: str | None, image: str | None, allow_tag: bool, dns: str | None, gpu: str | None,
@@ -1771,6 +1776,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         with contextlib.redirect_stdout(sys.stderr):
             return ctx.invoke(run.callback, **ctx.params)
     json_out = ctx.meta.get("run_json_out") if as_json else None
+    if estimate:
+        menu = False            # an estimate resolves the launch; it saves no choices
 
     def report(rec: proc.RunningProcess, ready: bool | None, error: str | None = None) -> None:
         if json_out is not None:
@@ -2058,6 +2065,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     else:
         group = "" if group_name.lower() == "none" else group_name
     group = ",".join(dict.fromkeys(g for g in registry.split_groups(group) if g != name))
+    if estimate:
+        return _print_estimate(name, backend, cmd, runtime, gpu_mem, json_out)
     if backend == LLAMA and not force:
         _fit_check(model_path, mmproj if not no_mmproj_offload else None, draft_path,
                    n_gpu_layers, runtime)
@@ -2222,6 +2231,56 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
     gw = _gateway_record()
     if gw:
         click.echo(f"\nAll models: {_gateway_url(gw.port)}  (GET /v1/models lists them)")
+
+
+def _print_estimate(name: str, backend: str, cmd: list[str], runtime: dict | None,
+                    gpu_mem: float | None, json_out) -> None:
+    """`run --estimate`: the GPU memory the launch would take, without starting it."""
+    from llm_runner import estimate as est
+    if backend == LLAMA:
+        out = est.llama(cmd)
+        out["method"] = "llama: GGUF layout + calibrated drafter and compute"
+    elif backend in (VLLM, SGLANG):
+        # The share the command will run with (resolved by run), else the engine's default.
+        flag = est._flag(cmd, "--gpu-memory-utilization", "--mem-fraction-static")
+        share = float(flag) if flag else gpu_mem if gpu_mem is not None else (
+            0.9 if backend == VLLM else None)
+        fit = est.fits(0, runtime)
+        total = fit["total_mib"]
+        out = {"mib": round(total * share) if total and share else None, "parts": {},
+               "notes": [f"{backend} takes {share:.0%} of the GPU's memory up front"
+                         if share else f"{backend}'s memory share isn't known"],
+               "method": f"{backend}: its --gpu-mem share of the GPU"}
+    else:
+        out = {"mib": None, "parts": {}, "notes": [f"no estimate for the {backend} backend"],
+               "method": None}
+    out = {"name": name, "backend": backend, **out,
+           **(est.fits(out["mib"], runtime) if out.get("mib") else {})}
+    if json_out is not None:
+        json_out.write(json.dumps(out, indent=2) + "\n")
+        json_out.flush()
+        return
+    if out["mib"] is None:
+        click.echo(f"{name}: " + "; ".join(out["notes"]))
+        return
+    click.echo(f"{name} on {backend}: about {out['mib'] / 1024:.1f} GiB of GPU memory "
+               f"({out['mib']:,} MiB)")
+    for part, mib in out["parts"].items():
+        click.echo(f"  {part.replace('_', ' '):<16} {mib:>7,} MiB")
+    if "context" in out:
+        lay = out.get("layout") or {}
+        click.echo(f"  (context {out['context']:,}, {out['slots']} slot(s), KV {out['kv_type']}"
+                   + (f"; {lay['full_attention_layers']} of {lay['layers']} layers keep the "
+                      f"whole context, {lay['sliding_layers']} a {lay['window']}-token window"
+                      if lay else "") + ")")
+    for note in out["notes"]:
+        click.echo(f"  note: {note}")
+    if out.get("free_mib") is not None:
+        verdict = ("fits now" if out["fits_now"] else
+                   "doesn't fit now, fits an empty GPU" if out["fits_empty"] else
+                   "doesn't fit even an empty GPU")
+        click.echo(f"GPU: {out['free_mib']:,} of {out['total_mib']:,} MiB free: {verdict}.")
+    click.echo("An estimate (about ±3% for llama); --force on a real start skips the check.")
 
 
 def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
