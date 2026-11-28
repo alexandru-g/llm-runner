@@ -943,7 +943,7 @@ each time it looks (a projector added later makes a model `vision`):
 | `vision` | It reads images: a projector (mmproj) beside the GGUF, or a vision tower in the checkpoint |
 | `reasoning` | Its chat template can think (`enable_thinking`, `reasoning_content`, `reasoning_effort`) |
 | `tools` | Its chat template takes `tools` |
-| `ocr` | `ocr` in its name |
+| `ocr` | `ocr` in its name: a specialist that reads documents, so not `chat` (it can be `vision`) |
 | `embed` | An embedding model (the same check that turns on `--embeddings`) |
 | `rerank` | `rerank` in its name |
 | `image` | A diffusers pipeline (image generation) |
@@ -975,7 +975,11 @@ A label also works where a model name does:
   prefer chat gemma-4-31b-it inkling-2-mini` (model or group names; the rest
   follow, ready first, then node priority). Each gateway keeps its own order.
   A label is never matched by prefix, and `/v1/models` doesn't list labels as
-  models; each model shows its own in `llmctl.labels`.
+  models; each model shows its own in `llmctl.labels`. A capability
+  (`vision`, `reasoning`, `tools`) goes to the chat models that have it while
+  there are any, so `"vision"` reaches a general model, not an OCR model or a
+  decision model that also reads images. The `/m/<name>/` paths take model
+  and group names only.
 - **`llmctl run image`** starts the only model labelled image, or lets you pick
   one; **`llmctl chat chat`** talks to one (and stays with it).
 

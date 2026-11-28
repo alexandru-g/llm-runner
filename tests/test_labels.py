@@ -57,7 +57,7 @@ def _labels():
 def test_detected_labels(models):
     got = _labels()
     assert got["qwen3.6-27b-q4_k_m"] == ["chat", "vision", "reasoning", "tools"]
-    assert got["glm-ocr-q8_0"] == ["chat", "ocr"]
+    assert got["glm-ocr-q8_0"] == ["ocr"]                # a specialist, not chat
     assert got["bge-m3-q8_0"] == ["embed"]
     assert got["flux.1-dev"] == ["image"]
     assert got["qwen3-v1"] == ["chat"]                  # no template files
@@ -140,7 +140,7 @@ def test_run_a_label_starts_its_only_model_or_asks(models, monkeypatch):
 def test_download_labels(models, monkeypatch):
     folder = registry.MODELS_DIR / "glm-ocr"
     cli._label_download(folder, ["handwriting"])
-    assert _labels()["glm-ocr-q8_0"] == ["chat", "ocr", "handwriting"]
+    assert _labels()["glm-ocr-q8_0"] == ["ocr", "handwriting"]
     monkeypatch.setattr(cli, "_interactive", lambda: True)
     monkeypatch.setattr(cli, "_ask_labels", lambda *a: pytest.fail("asked twice"))
     cli._label_download(folder, [])                     # labelled already: no checklist
@@ -244,3 +244,38 @@ def test_the_gateway_reports_labels(models):
     [m] = gw.LocalModels(proc.STATE_FILE).models()
     assert gw.LocalModels(proc.STATE_FILE).describe(m)["llmctl"]["labels"] == \
         ["chat", "reasoning", "tools"]                  # started without its projector
+
+
+def test_an_ocr_model_with_a_projector_is_vision_but_not_chat(models):
+    _gguf(registry.MODELS_DIR / "glm-ocr" / "mmproj-F16.gguf")
+    assert _labels()["glm-ocr-q8_0"] == ["vision", "ocr"]
+
+
+def test_a_removed_label_stays_off_on_a_launch_that_reads_images(models):
+    path = registry.MODELS_DIR / "qwen3.6-27b" / "Qwen3.6-27B-Q4_K_M.gguf"
+    labels.save_edits(path, [], ["vision"])
+    assert "vision" not in labels.of_launch("q", "llama", str(path), ["--mmproj", "x"])
+
+
+CAP_POOL = [_inst("glm-ocr", labels_=["vision", "ocr"]),
+            _inst("xor", labels_=["vision", "decide"]),
+            _inst("inkling", node="orin", prio=1, labels_=["chat", "vision", "tools"])]
+
+
+def test_a_capability_goes_to_chat_models_while_there_are_any():
+    assert [i.id for i in pick(CAP_POOL, "vision", "openai")] == ["inkling"]
+    assert [i.id for i in pick(CAP_POOL[:2], "vision", "openai")] == ["glm-ocr", "xor"]
+    assert [i.id for i in pick(CAP_POOL, "ocr", "openai")] == ["glm-ocr"]
+    assert [i.id for i in pick(CAP_POOL, "vision", "openai", needs_vision=False,
+                               prefer={"vision": ["glm-ocr"]})] == ["inkling"]
+
+
+def test_run_a_capability_offers_chat_models(models, monkeypatch):
+    _gguf(registry.MODELS_DIR / "glm-ocr" / "mmproj-F16.gguf")
+    seen = []
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_pick_model_interactively",
+                        lambda specs, prompt="": seen.append(sorted(specs)) or sorted(specs)[0])
+    assert CliRunner().invoke(cli.cli, ["run", "vision", "--no-menu", "--port",
+                                        "8144"]).exit_code == 0
+    assert seen == [["qwen3.6-27b-q4_k_m", "qwen3.6-27b-q8_0"]]

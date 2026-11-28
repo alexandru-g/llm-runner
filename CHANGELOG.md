@@ -7,6 +7,18 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A capability label reaches a general model:** a request for `vision`,
+  `reasoning` or `tools` goes to the chat models with it while there are any,
+  not to an OCR model or a decision model that also reads images (on orin,
+  `"vision"` went to glm-ocr instead of Inkling). `llmctl run vision` offers
+  the same models.
+- **OCR models aren't `chat`:** they're `ocr` (and `vision` with a projector),
+  a specialist like `embed` and `rerank`.
+- **A removed `vision` stays removed** on a model launched with its projector
+  (`llmctl label rm MODEL vision`).
+
 ## [1.19.0] - 2026-11-28
 
 ### Added

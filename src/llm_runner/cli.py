@@ -1664,7 +1664,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             model = _pick_model_interactively(specs)
         elif model not in specs and labels_mod.NAME.fullmatch(model):
             # A label: pick one of its models (the only one, without asking).
-            labelled = {k: v for k, v in specs.items() if model in labels_mod.of_spec(v)}
+            from llm_runner.cluster import chat_first
+            tagged = {k: labels_mod.of_spec(v) for k, v in specs.items()}
+            keys = chat_first([k for k in specs if model in tagged[k]], model, tagged.get)
+            labelled = {k: specs[k] for k in keys}
             if len(labelled) > 1 and not _interactive():
                 raise click.BadArgumentUsage(
                     f"Several models are labelled {model}; name one:\n  "

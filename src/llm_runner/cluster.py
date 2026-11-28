@@ -106,6 +106,20 @@ def split_pin(requested: str) -> tuple[str, str | None]:
     return (name, node) if at and name and node else (requested, None)
 
 
+# What a chat model can do (vision, reasoning, tools): a request for one goes
+# to the chat models that have it, if any, and never to an OCR model or a
+# decision model that only also reads images.
+CAPABILITY_LABELS = ("vision", "reasoning", "tools")
+
+
+def chat_first(cands: list, label: str, labels_of) -> list:
+    """For a capability label, only its chat models while there are any."""
+    if label not in CAPABILITY_LABELS:
+        return cands
+    chat = [c for c in cands if "chat" in labels_of(c)]
+    return chat or cands
+
+
 def _preferred(i: Instance, names: list[str]) -> int:
     """Where ``i`` stands in a label's preferred order (models or groups)."""
     for n, name in enumerate(names):
@@ -176,6 +190,8 @@ def pick(instances: list[Instance], requested: object, api: str,
                              f"No running {kind} named \"{name}\". Running: {listing}")
 
     cands = [i for i in pool if (chosen in i.labels if by_label else i.answers_to(chosen))]
+    if by_label:
+        cands = chat_first(cands, chosen, lambda i: i.labels)
     if node is not None:
         where = ", ".join(sorted({i.node for i in cands}))
         cands = [i for i in cands if i.node == node]
