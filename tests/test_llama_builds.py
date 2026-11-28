@@ -160,3 +160,17 @@ def test_version_hides_the_gpu(two, monkeypatch):
     llama_builds._versions.clear()
     llama_builds.version(two[0])
     assert seen["CUDA_VISIBLE_DEVICES"] == "" and os.environ.get("CUDA_VISIBLE_DEVICES") != ""
+
+
+def test_the_launch_menu_offers_the_builds(two):
+    from llm_runner import launch
+
+    from test_launch import _ctx, _spec
+    target = launch.Target(_spec(two[0].parent.parent.parent), "llama")
+    assert "llama_bin" not in [s.param for s in launch._Menu(_ctx(), target).settings]
+    llama_builds.add("mainline", two[0])
+    llama_builds.add("unsloth", two[1])
+    llama_builds.set_default("mainline")
+    [row] = [s for s in launch._Menu(_ctx(), target).settings if s.param == "llama_bin"]
+    assert [v for v, _ in row.values(target)] == [None, "mainline", "unsloth"]
+    assert row.values(target)[0][1] == "default (b12818 (mainline))"

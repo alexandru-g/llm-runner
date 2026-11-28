@@ -137,6 +137,15 @@ against it.
   that name) routes to a running model with it, in the order `llmctl label
   prefer` sets on the gateway asked, else as a group's members.
   Since 1.21 `build` for a llama model (and in each of `nodes`).
+  Since 1.22: `routing` (`context`, `vision`, `ready`, `slots`,
+  `context_shared`) on every entry, `parallel`, `request_context` and
+  `context_shared` in each of `nodes`, and a top-level `llmctl` with `groups`
+  and `labels` (each name's routing fields, `models`, `api`, and `by_api`
+  for a name on several APIs). Routed replies carry `X-Llmctl-Node`,
+  `X-Llmctl-Model`, `X-Llmctl-Context` and `X-Llmctl-Context-Shared`, and an
+  engine's "context ran out" (too long a prompt, or a full shared pool) is a
+  400 `context_exceeded` error with `n_ctx` (and `n_prompt_tokens` when known),
+  also as a mid-stream SSE error event.
   Since 1.20 `dedicated` (and in each of `nodes`): a dedicated model is
   reached only by its exact id (or `id@node`; a shared copy with the same id
   comes first otherwise), never by a group, label, prefix or an empty

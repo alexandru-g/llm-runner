@@ -16,6 +16,7 @@ This module holds the logic (no sockets); ``gateway.py`` wires it to HTTP.
 from __future__ import annotations
 
 import hmac
+import json
 import re
 import threading
 import time
@@ -234,6 +235,65 @@ def pick(instances: list[Instance], requested: object, api: str,
     return order(cands)
 
 
+# ------------------------------------------------------- routing limits --
+# What a request to a bare name can rely on (1.22): worked out with pick's own
+# rules, so clients needn't copy them.
+
+_API_ORDER = (OPENAI, SYSTEMONE, IMAGES, KSERVE)
+
+
+def request_context(i: Instance) -> int | None:
+    """The longest prompt plus answer one request can have on ``i``: the
+    slot's context (the whole pool when slots share it), else ``--ctx-size``."""
+    return i.info.get("request_context") or i.info.get("context")
+
+
+def limits(copies: list[Instance]) -> dict:
+    """``{context, vision, ready, slots, context_shared}`` over the copies a
+    name may be routed to: the ready ones, or all of them when none is."""
+    ready = [i for i in copies if i.status == "ready"]
+    pool = ready or copies
+    ctxs = [c for c in (request_context(i) for i in pool) if c]
+    slots = [i.info.get("parallel") for i in ready]
+    return {"context": min(ctxs) if ctxs else None,
+            "vision": any(bool(i.info.get("vision")) for i in pool),
+            "ready": bool(ready),
+            "slots": sum(n for n in slots if n) or None,
+            "context_shared": any(bool(i.info.get("context_shared")) for i in pool)}
+
+
+def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None = None) -> dict:
+    """``{"groups": {name: …}, "labels": {name: …}}``: each name's limits, its
+    models (best first) and API. A name served on several APIs (a decision
+    model's label on openai and systemone) also has ``by_api``; the top
+    fields are those of the first of openai, systemone, images, kserve."""
+    shared = [i for i in instances if not i.dedicated]
+    out: dict[str, dict] = {"groups": {}, "labels": {}}
+    names = {"groups": sorted({g for i in shared for g in i.groups}),
+             "labels": sorted({lb for i in shared for lb in i.labels})}
+    for kind, all_names in names.items():
+        for name in all_names:
+            by_api = {}
+            for api in _API_ORDER:
+                pool = [i for i in shared if i.api == api and
+                        (name in i.groups if kind == "groups" else name in i.labels)]
+                if not pool:
+                    continue
+                if kind == "labels":
+                    pool = chat_first(pool, name, lambda i: i.labels)
+                    names_first = (prefer or {}).get(name) or []
+                    pool = sorted(order(pool), key=lambda i: (_STATUS_RANK.get(i.status, 2),
+                                                              _preferred(i, names_first)))
+                else:
+                    pool = order(pool)
+                by_api[api] = {**limits(pool), "api": api,
+                               "models": list(dict.fromkeys(i.id for i in pool))}
+            if by_api:
+                first = next(iter(by_api.values()))
+                out[kind][name] = {**first, **({"by_api": by_api} if len(by_api) > 1 else {})}
+    return out
+
+
 _IMAGE_PART_TYPES = {"image_url", "input_image", "image"}
 
 
@@ -291,6 +351,53 @@ _CONTEXT_ERROR = re.compile(
 def is_context_error(status: int, body: bytes) -> bool:
     """An instance refused the prompt as too long (another may have more context)."""
     return status in (400, 413, 422) and bool(_CONTEXT_ERROR.search(body))
+
+
+def context_exceeded(error: object, n_ctx: int | None) -> dict | None:
+    """llmctl's ``context_exceeded`` error (1.22) for an engine's error object
+    when it says the context ran out (too long a prompt, or a shared pool
+    that filled up while answering); None for any other error. Keeps the
+    engine's message, and its ``n_ctx`` / ``n_prompt_tokens`` when given."""
+    err = error.get("error", error) if isinstance(error, dict) else error
+    msg = err.get("message") if isinstance(err, dict) else err
+    if not isinstance(msg, str) or not _CONTEXT_ERROR.search(msg.encode()):
+        return None
+    out = {"message": msg, "type": "invalid_request_error", "param": None,
+           "code": "context_exceeded", "n_ctx": None, "n_prompt_tokens": None}
+    if isinstance(err, dict):
+        out["n_ctx"] = err.get("n_ctx") or None
+        out["n_prompt_tokens"] = err.get("n_prompt_tokens") or None
+    out["n_ctx"] = out["n_ctx"] or n_ctx
+    return {"error": out}
+
+
+def rewrite_context_body(status: int, body: bytes, n_ctx: int | None) -> bytes | None:
+    """A JSON error reply as ``400 context_exceeded``; None if it's another error."""
+    if status < 400 or not _CONTEXT_ERROR.search(body):
+        return None
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return None
+    new = context_exceeded(doc, n_ctx)
+    return json.dumps(new).encode() if new else None
+
+
+def rewrite_context_events(chunk: bytes, n_ctx: int | None) -> bytes:
+    """SSE ``data: {"error": …}`` events in a stream chunk, as ``context_exceeded``."""
+    if b'"error"' not in chunk or not _CONTEXT_ERROR.search(chunk):
+        return chunk
+    lines = chunk.split(b"\n")
+    for n, line in enumerate(lines):
+        if line.startswith(b"data:") and b'"error"' in line:
+            try:
+                doc = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            new = context_exceeded(doc, n_ctx)
+            if new:
+                lines[n] = b"data: " + json.dumps(new).encode()
+    return b"\n".join(lines)
 
 
 # ----------------------------------------------------------------- registry --

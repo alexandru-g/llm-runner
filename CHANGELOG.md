@@ -7,6 +7,27 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **What a name can rely on, in `/v1/models`:** `llmctl.routing` on every
+  entry (`context`, `vision`, `ready`, `slots`, `context_shared`), and
+  top-level `llmctl.groups` and `llmctl.labels` maps for every group
+  (including single-member ones) and label, worked out with the gateway's own
+  routing rules (dedicated copies out, chat-first capabilities, `label
+  prefer`). Each copy in `nodes` has `parallel`, `request_context` and
+  `context_shared`, from llama-server's `/props`.
+- **Which copy answered:** `X-Llmctl-Node`, `X-Llmctl-Model`,
+  `X-Llmctl-Context` and `X-Llmctl-Context-Shared` on every routed reply,
+  streamed ones included, after any failover.
+
+### Changed
+
+- **`context_exceeded`:** an engine's "context ran out" is now a 400 with code
+  `context_exceeded`, `n_ctx` and, when known, `n_prompt_tokens`. That covers
+  too long a prompt, and a shared slot pool that fills up while answering,
+  which llama-server reports as a 500. It also applies to the error event in
+  a stream.
+
 ## [1.21.0] - 2026-11-28
 
 ### Added
