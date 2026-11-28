@@ -158,8 +158,8 @@ def test_ps_lists_groups_and_labels_last(models):
                               "--group", "assistant,qwen"]).exit_code == 0
     out = r.invoke(cli.cli, ["ps"]).output
     head, _, row = out.splitlines()[:3]
-    assert head.split()[-3:] == ["RUNTIME", "GROUPS", "LABELS"]
-    assert row.split()[-2:] == ["assistant,qwen", "chat,vision,reasoning,tools"]
+    assert head.split()[-4:] == ["RUNTIME", "GROUPS", "LABELS", "BUILD"]
+    assert row.split()[-3:] == ["assistant,qwen", "chat,vision,reasoning,tools", "?"]
     import re
     assert re.search(r"qwen3.6-27b-q4_k_m .*(ready|starting|-)", row)   # what scripts grep
     js = json.loads(r.invoke(cli.cli, ["ps", "--json"]).stdout)

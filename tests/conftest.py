@@ -107,3 +107,12 @@ def _no_gpu_probe(monkeypatch):
     from llm_runner import gpu
     monkeypatch.setattr(gpu, "gpus", lambda: [])
     monkeypatch.setattr(gpu, "process_mib", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_llama_binaries(monkeypatch):
+    """No real llama-server: a launch keeps the bare name unless a test
+    registers a build, and versions aren't asked."""
+    from llm_runner import llama_builds
+    monkeypatch.setattr(llama_builds, "on_path", lambda: None)
+    monkeypatch.setattr(llama_builds, "version", lambda binary: None)

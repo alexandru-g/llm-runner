@@ -214,6 +214,27 @@ llama-server --version
 equivalent of `build-essential`, `cmake`, `git`, and `libcurl4-openssl-dev`
 via your package manager, plus your accelerator's driver/toolkit.
 
+**Several builds (1.21).** Register the builds a machine has by name, pick
+the default, and pin a model to another one when it needs to:
+
+```bash
+llmctl llama add mainline ~/devel/ml/llama.cpp-b12818/build --default
+llmctl llama add unsloth /fast2/llm-runner/llama.cpp-unsloth-b12776/build
+llmctl llama                         # the builds, the default, who runs on what
+llmctl run inkling-2-mini-ud-q4_k_xl --llama-bin unsloth   # this model only
+llmctl llama default unsloth         # everything else, from its next restart
+```
+
+A llama model runs on its own `--llama-bin` (a registered name or a path),
+else on the `llama-server` its `--env PATH=…` finds, else on the default
+build, else on the `llama-server` on PATH. That's worked out again at every
+start (`run`, `restart`, `restore`, the supervisor), so models without a
+`--llama-bin` move to a new default when they restart. `llmctl ps` shows
+each model's BUILD (from the binary it runs, e.g. `b12818 (mainline)`), with
+`→` and the build a restart would move it to; `ps -a` shows them for every
+node. Over `--node`, `--llama-bin` takes a registered name only. Asking a
+binary its version (`--version`) is done with the GPU hidden.
+
 ### 3. `vllm` / `sglang` (optional, for Hugging Face checkpoints)
 
 Both are Python packages with a CUDA-specific torch build, so each gets its

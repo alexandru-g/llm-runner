@@ -79,7 +79,8 @@ def test_written_only_when_set(host):  # noqa: F811
 def test_ps_shows_it(ran):
     r = CliRunner()
     head, _, row = r.invoke(cli.cli, ["ps"]).output.splitlines()[:3]
-    assert row.split()[-2] == "dedicated"
+    assert head.split()[-3:] == ["GROUPS", "LABELS", "BUILD"]
+    assert row.split()[-3] == "dedicated"
     [m] = json.loads(r.invoke(cli.cli, ["ps", "--json"]).stdout)["models"]
     assert m["dedicated"] is True
 

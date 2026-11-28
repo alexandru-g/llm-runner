@@ -27,6 +27,7 @@ from llm_runner import bundle
 from llm_runner import containers
 from llm_runner import images
 from llm_runner import labels as labels_mod
+from llm_runner import llama_builds
 from llm_runner import config as config_mod
 from llm_runner import process as proc
 from llm_runner import usage as usage_mod
@@ -1202,6 +1203,128 @@ def profile_rm(name: str) -> None:
     click.echo(f"Deleted profile '{name}'.")
 
 
+# ------------------------------------------------------- llama builds --
+
+@cli.group("llama", invoke_without_command=True)
+@click.pass_context
+def llama_group(ctx: click.Context) -> None:
+    """llama.cpp builds on this machine, and which one llama models run on.
+
+    Register builds by name (`llmctl llama add mainline ~/llama.cpp/build`) and
+    pick the default (`llmctl llama default mainline`). A llama model runs on
+    its own `run --llama-bin NAME|PATH`, else on the llama-server its `--env
+    PATH=…` finds, else on the default, else on the llama-server on PATH. It's
+    worked out at each start, so models move to a new default when they
+    restart; `llmctl ps` shows each model's build, and → where a restart would
+    move it.
+    """
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(llama_list)
+
+
+@llama_group.command("list")
+def llama_list() -> None:
+    """The builds, the default, and which models run on which."""
+    have = llama_builds.builds()
+    default = llama_builds.default()
+    using: dict[str, list[str]] = {}
+    for p in proc.list_running():
+        if p.backend == LLAMA and not (p.runtime or {}).get("kind") == containers.DOCKER:
+            exe = llama_builds.running(p.pid)
+            if exe:
+                using.setdefault(os.path.realpath(exe), []).append(p.name)
+    rows = []
+    for name, path in have.items():
+        rows.append(("*" if name == default else " ", name, llama_builds.version(path) or "?",
+                     path, using.pop(os.path.realpath(path), [])))
+    on_path = llama_builds.on_path()
+    if on_path:
+        rows.append(("*" if default is None else " ", "(PATH)",
+                     llama_builds.version(on_path) or "?", on_path,
+                     using.pop(os.path.realpath(on_path), [])))
+    for exe, names in using.items():          # running on a build that isn't listed
+        rows.append((" ", "(other)", llama_builds.version(exe) or "?", exe, names))
+    if not rows:
+        click.echo("No llama-server found. `llmctl llama add NAME PATH` registers one.")
+        return
+    w = max(len(r[1]) for r in rows)
+    v = max(len(r[2]) for r in rows)
+    for star, name, ver, path, names in rows:
+        click.echo(f"{star} {name:<{w}}  {ver:<{v}}  {path}"
+                   + (f"\n    {' ' * w}  running: {', '.join(names)}" if names else ""))
+    click.echo("\n* = the default for llama models without a --llama-bin of their own.")
+
+
+@llama_group.command("add")
+@click.argument("name")
+@click.argument("path", type=click.Path(exists=True))
+@click.option("--default", "make_default", is_flag=True, help="Also make it the default.")
+def llama_add(name: str, path: str, make_default: bool) -> None:
+    """Register a llama.cpp build: PATH is its llama-server, or a directory with
+    it (bin/, build/bin/)."""
+    try:
+        binary = llama_builds.add(name, path)
+        if make_default:
+            llama_builds.set_default(name)
+    except llama_builds.BuildError as e:
+        raise click.UsageError(str(e)) from e
+    click.echo(f"{name}: {llama_builds.version(binary) or 'version unknown'}  {binary}"
+               + ("  (default)" if make_default else ""))
+    if make_default:
+        _note_default_moves()
+
+
+@llama_group.command("rm")
+@click.argument("name")
+def llama_rm(name: str) -> None:
+    """Forget a build (its files stay). Models pinned to it can't restart."""
+    pinned = [s.name for s in proc.autostart_list() if s.llama_bin == name]
+    if not llama_builds.remove(name):
+        raise click.UsageError(f"No build '{name}'. `llmctl llama list` shows them.")
+    click.echo(f"Removed build '{name}'.")
+    if pinned:
+        click.echo(f"warning: {', '.join(pinned)} run with --llama-bin {name} and won't "
+                   "restart until it's added again or they're started with another.", err=True)
+
+
+@llama_group.command("default")
+@click.argument("name", required=False)
+@click.option("--clear", is_flag=True, help="No default: the llama-server on PATH.")
+def llama_default(name: str | None, clear: bool) -> None:
+    """Set the build llama models run on by default (shows it without NAME).
+    Running models move to it at their next restart."""
+    if clear:
+        llama_builds.set_default(None)
+        click.echo("No default build: llama models run the llama-server on PATH.")
+        _note_default_moves()
+        return
+    if name is None:
+        d = llama_builds.default()
+        click.echo(f"{d}: {llama_builds.builds()[d]}" if d else
+                   f"No default build (llama-server on PATH: {llama_builds.on_path() or 'none'}).")
+        return
+    try:
+        llama_builds.set_default(name)
+    except llama_builds.BuildError as e:
+        raise click.UsageError(str(e)) from e
+    click.echo(f"Default build: {name} ({llama_builds.version(llama_builds.builds()[name]) or '?'}).")
+    _note_default_moves()
+
+
+def _note_default_moves() -> None:
+    """Say which running models a restart would move to another build."""
+    moving = []
+    for p in proc.list_running():
+        if p.backend != LLAMA or (p.runtime or {}).get("kind") == containers.DOCKER:
+            continue
+        f = _build_fields({"backend": LLAMA, "pid": p.pid, "runtime": p.runtime}, p)
+        if f["build_on_restart"]:
+            moving.append(f"{p.name} ({f['build'] or '?'} → {f['build_on_restart']})")
+    if moving:
+        click.echo("At their next restart: " + "; ".join(moving)
+                   + ". `llmctl restart NAME` moves one now.")
+
+
 # ------------------------------------------------------------- labels --
 
 @cli.group("label", invoke_without_command=True)
@@ -1449,6 +1572,11 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               help="Who is starting it, e.g. a session's name (A1). Shown in `llmctl ps` "
                    "and `llmctl events`, and kept across restarts. Default: "
                    "$LLMCTL_OWNER, else none.")
+@click.option("--llama-bin", "llama_bin", default=None, metavar="NAME|PATH",
+              help="The llama.cpp build to run it on: a build registered with `llmctl "
+                   "llama add`, or a llama-server path (or its build directory). Kept "
+                   "across restarts. Default: this machine's default build (`llmctl llama "
+                   "default`), worked out again at each start.")
 @click.option("--dedicated", is_flag=True, default=False,
               help="Only its own name reaches it: no group, label or prefix routes "
                    "requests to it, and it never takes over for another copy. For a test "
@@ -1609,7 +1737,8 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 @click.pass_context
 def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         ctx_size: int | None, ft_path: Path | None, ft_name: str | None,
-        group_name: str | None, owner: str | None, dedicated: bool, force: bool, wait: bool,
+        group_name: str | None, owner: str | None, llama_bin: str | None, dedicated: bool,
+        force: bool, wait: bool,
         as_json: bool,
         menu: bool | None, profile: str | None, extra: tuple[str, ...], env_pairs: tuple[str, ...],
         runtime_kind: str | None, image: str | None, allow_tag: bool, dns: str | None, gpu: str | None,
@@ -1737,8 +1866,20 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             raise click.UsageError(f"'{name}' can't name a CV model (Triton's API takes "
                                    "letters, digits, '.', '_' and '-'); pass --name.")
     runtime = _resolve_runtime(backend, runtime_kind, image, allow_tag, gpu, dns)
+    if llama_bin is not None and (backend != LLAMA or runtime["kind"] == containers.DOCKER):
+        raise click.UsageError("--llama-bin picks a llama.cpp build on this host; it doesn't "
+                               "apply to " + ("a container" if backend == LLAMA else backend)
+                               + ".")
     # A container brings its own engine; the host needn't have one.
-    binary = backend if runtime["kind"] == containers.DOCKER else _require_backend(backend)
+    if runtime["kind"] == containers.DOCKER:
+        binary = backend
+    elif backend == LLAMA:
+        try:
+            binary = llama_builds.resolve(llama_bin, None) or _require_backend(backend)
+        except llama_builds.BuildError as e:
+            raise click.BadOptionUsage("--llama-bin", str(e)) from e
+    else:
+        binary = _require_backend(backend)
     _warn_foreign_flags(ctx, backend)
     if kv_cache_mem is not None:
         if backend != VLLM:
@@ -1924,7 +2065,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                      model_path=str(model_path), run_args=run_args,
                      backend=backend, env=env, group=group, runtime=runtime,
                      restart=restart, restart_max=restart_max, owner=owner,
-                     dedicated=dedicated)
+                     dedicated=dedicated, llama_bin=llama_bin)
     usage_mod.note_start(str(model_path), rec.name)
     by, why = (ctx.obj or {}).get("by", "run"), (ctx.obj or {}).get("reason")
     proc.record_event(rec.name, "started", f"by {by}" + (f", {why}" if why else "")
@@ -1932,6 +2073,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                       by=by, reason=why, log=rec.log_file, owner=owner)
     click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}  backend={backend}"
                + ("  dedicated" if dedicated else f"  group={group}" if group else ""))
+    if backend == LLAMA and (runtime or {}).get("kind") != containers.DOCKER:
+        exe = llama_builds.running(rec.pid) or llama_builds.resolve(llama_bin, env)
+        if exe:
+            click.echo(f"llama.cpp: {llama_builds.label(exe)}  {exe}")
     rt = rec.runtime or {}
     if rt.get("kind") == containers.DOCKER:
         click.echo(f"Runtime: docker {rt['image']}  (digest {rt.get('digest')}, "
@@ -2027,11 +2172,12 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
                          "model_path": sp.model_path, "runtime": sp.runtime,
                          "dedicated": sp.dedicated,
                          **_ps_state(None, alive=False), "state": "paused"})
-    cmds = {sp.name: sp.cmd for sp in [*proc.autostart_list(), *proc.paused_list()]}
-    cmds.update({p.name: p.cmd for p in procs})
+    launches = {sp.name: sp for sp in [*proc.autostart_list(), *proc.paused_list()]}
+    launches.update({p.name: p for p in procs})
     for r in rows:
         r["labels"] = labels_mod.of_launch(r["name"], r["backend"], r.get("model_path"),
-                                           cmds.get(r["name"]) or [])
+                                           getattr(launches.get(r["name"]), "cmd", None) or [])
+        r.update(_build_fields(r, launches.get(r["name"])))
     if as_json:
         from llm_runner import gpu
         live_pids = [r["pid"] for r in rows if r["pid"]]
@@ -2053,10 +2199,13 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
            ",".join(r.get("groups") or ([r["group"]] if r.get("group") else []))
            for r in rows}
     grp_w = max(6, max(len(g) for g in grp.values()))
+    tags = {r["name"]: ",".join(r["labels"]) or "-" for r in rows}
+    tag_w = max(6, max(len(t) for t in tags.values()))
+    built = {r["name"]: _build_text(r) for r in rows}
     click.echo(f"{'PID':<8} {'PORT':<6} {'BACKEND':<8} {'STARTED':<20} {'NAME':<28} "
                f"{'STATE':<11} {'RESTARTS':<8} {'OWNER':<10} {'RUNTIME':<{rt_w}} "
-               f"{'GROUPS':<{grp_w}} LABELS")
-    click.echo("-" * (120 + rt_w + grp_w))
+               f"{'GROUPS':<{grp_w}} {'LABELS':<{tag_w}} BUILD")
+    click.echo("-" * (127 + rt_w + grp_w + tag_w))
     for r in rows:
         started = (dt.datetime.fromtimestamp(r["started_at"]).strftime("%Y-%m-%d %H:%M:%S")
                    if r["started_at"] else "-")
@@ -2066,7 +2215,10 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
         click.echo(f"{r['pid'] or '-':<8} {r['port']:<6} {r['backend']:<8} {started:<20} "
                    f"{r['name']:<28} {state:<11} {r['restarts']:<8} {r['owner'] or '-':<10} "
                    f"{_runtime_label(r['runtime']):<{rt_w}} {grp[r['name']] or '-':<{grp_w}} "
-                   f"{','.join(r['labels']) or '-'}".rstrip())
+                   f"{tags[r['name']]:<{tag_w}} {built[r['name']]}".rstrip())
+    if any(r.get("build_on_restart") for r in rows):
+        click.echo("\n→ = a restart moves it to that build (the machine's default, or its "
+                   "own --llama-bin). `llmctl llama list` shows the builds.")
     gw = _gateway_record()
     if gw:
         click.echo(f"\nAll models: {_gateway_url(gw.port)}  (GET /v1/models lists them)")
@@ -2099,6 +2251,32 @@ def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
         click.echo(f"warning: tight fit: {need / 1024:.1f} GiB to load ({detail}), "
                    f"{have / 1024:.1f} GiB free{where}; the KV cache and buffers need more.",
                    err=True)
+
+
+def _build_text(r: dict) -> str:
+    if r.get("backend") != LLAMA:
+        return "-"
+    now, then = r.get("build") or "-", r.get("build_on_restart")
+    return f"{now} → {then}" if then else now
+
+
+def _build_fields(row: dict, launch) -> dict:
+    """``llama_bin`` (the launch's own choice), ``build`` and ``binary`` (what it
+    runs now), and ``build_on_restart`` when a restart would run another build.
+    Host llama models only; the rest get nulls."""
+    out = {"llama_bin": getattr(launch, "llama_bin", None), "build": None, "binary": None,
+           "build_on_restart": None}
+    if row["backend"] != LLAMA or (row.get("runtime") or {}).get("kind") == containers.DOCKER:
+        return out
+    now = llama_builds.running(row.get("pid"))
+    try:
+        then = llama_builds.resolve(out["llama_bin"], getattr(launch, "env", None))
+    except llama_builds.BuildError:
+        then = None
+    out["binary"], out["build"] = now, llama_builds.label(now)
+    if then and (not now or os.path.realpath(then) != os.path.realpath(now)):
+        out["build_on_restart"] = llama_builds.label(then)
+    return out
 
 
 def _model_fields(p: proc.RunningProcess) -> dict:
@@ -2204,8 +2382,8 @@ def _ps_cluster() -> None:
 
         gw_ = max([len(groups(m)) for m in models] + [5])
         click.echo(f"  {'MODEL':<{w}}  {'GROUP':<{gw_}}  {'NODE':<12} {'PRIO':<5} "
-                   f"{'STATUS':<8} {'PORT':<6} {'CTX':<7} LABELS")
-        click.echo("-" * (w + gw_ + 66))
+                   f"{'STATUS':<8} {'PORT':<6} {'CTX':<7} {'BUILD':<15} LABELS")
+        click.echo("-" * (w + gw_ + 82))
         for m in sorted(models, key=lambda m: (m["llmctl"].get("group") or m["id"], m["id"])):
             group = groups(m)
             for n, inst in enumerate(m["llmctl"]["nodes"]):
@@ -2214,7 +2392,7 @@ def _ps_cluster() -> None:
                 click.echo(f"{'→' if first else ' '} {m['id'] if first else '':<{w}}  "
                            f"{group if first else '':<{gw_}}  {node:<12} "
                            f"{inst['priority']:<5} {inst['status']:<8} {inst['port'] or '':<6} "
-                           f"{inst['context'] or '':<7} "
+                           f"{inst['context'] or '':<7} {inst.get('build') or '':<15} "
                            f"{','.join(m['llmctl'].get('labels') or []) if first else ''}"
                            .rstrip())
         click.echo("\n→ = where calls go (ready first, then lowest priority, then this machine)."
@@ -3015,7 +3193,7 @@ def _restart_one(ctx: click.Context, identifier: str,
                          model_path=spec.model_path, backend=spec.backend,
                          env=spec.env, group=spec.group, restart=spec.restart,
                          restart_max=spec.restart_max, owner=spec.owner,
-                         dedicated=spec.dedicated)
+                         dedicated=spec.dedicated, llama_bin=spec.llama_bin)
         click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}")
         return rec
 

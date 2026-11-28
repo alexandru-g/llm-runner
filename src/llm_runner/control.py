@@ -63,7 +63,7 @@ ALLOWED = {
     ("decide", "profiles"), ("decide", "spec"), ("decide", "start"),
     ("download",), ("events",), ("label",), ("label", "add"), ("label", "create"),
     ("label", "delete"), ("label", "edit"), ("label", "list"), ("label", "prefer"),
-    ("label", "reset"), ("label", "rm"), ("label", "show"),
+    ("label", "reset"), ("label", "rm"), ("label", "show"), ("llama",), ("llama", "list"),
     ("list",), ("logs",), ("pause",), ("profile",),
     ("profile", "list"), ("profile", "rm"), ("ps",), ("registry", "status"),
     ("restart",), ("restore",), ("resume",), ("rm",), ("run",), ("show",),
@@ -193,7 +193,18 @@ def check_argv(argv: list[str]) -> tuple[str, ...]:
     if bad:
         raise Refused(403, "option_not_allowed",
                       f"{', '.join(bad)} can't be used remotely.")
+    if sub_ctx.get_parameter_source("llama_bin") == typed and not _registered_build(
+            sub_ctx.params.get("llama_bin")):
+        raise Refused(403, "option_not_allowed",
+                      "--llama-bin takes a build registered on this node remotely, not a path "
+                      "(`llmctl llama list` there).")
     return tuple(path)
+
+
+def _registered_build(choice) -> bool:
+    """A path would run any program; a name registered here runs a known build."""
+    from llm_runner import llama_builds
+    return isinstance(choice, str) and choice in llama_builds.builds()
 
 
 def stage_files(path: tuple[str, ...], argv: list[str], files: dict, workdir: Path) -> list[str]:
@@ -228,6 +239,8 @@ def _check_serving_files(paths: list[Path]) -> None:
             if not isinstance(entry, dict):
                 continue
             bad = [k for k in FORBIDDEN_KEYS if k in entry]
+            if "llama_bin" in entry and not _registered_build(entry["llama_bin"]):
+                bad.append("llama_bin (a path; a registered build name is fine)")
             if isinstance(entry.get("decide"), dict) and "args" in entry["decide"]:
                 bad.append("decide.args")
             if bad:

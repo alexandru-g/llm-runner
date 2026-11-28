@@ -122,6 +122,16 @@ def _group_values(t: Target) -> list[tuple[Any, str]]:
     return vals
 
 
+def _llama_values(t: Target) -> list[tuple[Any, str]]:
+    from llm_runner import llama_builds
+    try:
+        now = llama_builds.label(llama_builds.resolve(None, None)) or "llama-server on PATH"
+    except llama_builds.BuildError:
+        now = "?"
+    return [(None, f"default ({now})")] + [
+        (n, f"{n} ({llama_builds.version(p) or '?'})") for n, p in llama_builds.builds().items()]
+
+
 def _reasoning_values(t: Target) -> list[tuple[Any, str]]:
     auto = "model default (off: decision model)" if t.decision else "model default"
     return [(None, auto), (True, "on"), (False, "off")]
@@ -168,6 +178,8 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend not in (OMNI, *CV_BACKENDS)),
     Setting("group_name", "Group", _group_values, lambda t: True,
             custom="Group name (letters, digits, . _ -):"),
+    Setting("llama_bin", "llama.cpp build", _llama_values,
+            lambda t: t.backend == LLAMA and len(_llama_values(t)) > 1),
     Setting("dedicated", "Routing",
             lambda t: [(False, "shared (its group and labels reach it)"),
                        (True, "dedicated (only its own name; for tests and one client)")],
@@ -213,7 +225,7 @@ PROFILES: list[Profile] = [
 RESERVED = {"last", "default"} | {p.name for p in PROFILES}
 # Who the model is and what serves it, not how it runs: profiles neither set
 # nor reset these (``last`` restores them).
-KEEP = {"group_name", "backend", "dedicated"}
+KEEP = {"group_name", "backend", "dedicated", "llama_bin"}
 
 
 def _load(path) -> dict:

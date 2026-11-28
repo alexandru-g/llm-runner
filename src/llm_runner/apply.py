@@ -60,6 +60,7 @@ OPTIONS: dict[str, tuple[str, str]] = {
     "backend": ("--backend", "str"),
     "group": ("--group", "str"),
     "dedicated": ("--dedicated", "bool"),
+    "llama_bin": ("--llama-bin", "str"),
     "runtime": ("--runtime", "str"),
     "image": ("--image", "str"),
     "allow_tag": ("--allow-tag", "bool"),
