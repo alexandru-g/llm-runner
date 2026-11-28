@@ -87,6 +87,11 @@ class Instance:
         return self.info.get("groups") or ([self.group] if self.group else [])
 
     @property
+    def dedicated(self) -> bool:
+        """`run --dedicated` (1.20): only its exact id reaches it."""
+        return bool(self.info.get("dedicated"))
+
+    @property
     def labels(self) -> list[str]:
         """What it is or can do (chat, vision, ...; llmctl 1.19+)."""
         return self.info.get("labels") or []
@@ -120,6 +125,17 @@ def chat_first(cands: list, label: str, labels_of) -> list:
     return chat or cands
 
 
+def reachable(cands: list[Instance], name: str, node: str | None) -> list[Instance]:
+    """Who ``name`` reaches among ``cands`` (the instances answering to it):
+    a dedicated copy only by its exact id, and then only when no shared copy
+    has that id or the name pins a node."""
+    shared = [i for i in cands if not i.dedicated]
+    own = [i for i in cands if i.dedicated and i.id == name]
+    if own and (node is not None or not any(i.id == name for i in shared)):
+        return shared + own
+    return shared
+
+
 def _preferred(i: Instance, names: list[str]) -> int:
     """Where ``i`` stands in a label's preferred order (models or groups)."""
     for n, name in enumerate(names):
@@ -138,18 +154,22 @@ def pick(instances: list[Instance], requested: object, api: str,
     when no model or group has the name, and never by prefix), or empty when
     only one model serves ``api``; ``name@node`` keeps it to one node.
     ``prefer`` orders a label's models: ``{label: [model or group, ...]}``,
-    the ones named first in that order, then the rest as a group's are."""
+    the ones named first in that order, then the rest as a group's are.
+    A dedicated instance (``run --dedicated``) is reached by its exact id
+    only: no group, label, prefix or empty ``model`` leads to it."""
     pool = [i for i in instances if i.api == api]
+    shared = [i for i in pool if not i.dedicated]
     kind = {SYSTEMONE: "decision endpoint", IMAGES: "image model",
             KSERVE: "CV model"}.get(api, "model")
     ids = sorted({i.id for i in pool})
-    groups = {g: [] for i in pool for g in i.groups if g not in ids}
-    for i in pool:
+    open_ids = sorted({i.id for i in shared})
+    groups = {g: [] for i in shared for g in i.groups if g not in ids}
+    for i in shared:
         for g in i.groups:
             if g in groups:
                 groups[g].append(i.id)
     labels: dict[str, list[str]] = {}
-    for i in pool:
+    for i in shared:
         for lb in i.labels:
             if lb not in ids and lb not in groups:
                 labels.setdefault(lb, []).append(i.id)
@@ -160,8 +180,8 @@ def pick(instances: list[Instance], requested: object, api: str,
     name, node = split_pin(requested) if requested else ("", None)
 
     if not name:
-        if len(ids) == 1:
-            chosen = ids[0]
+        if len(open_ids) == 1:
+            chosen = open_ids[0]
         elif not ids:
             raise Unroutable(503, "no_models", f"No {kind} is running in the cluster.")
         else:
@@ -172,8 +192,8 @@ def pick(instances: list[Instance], requested: object, api: str,
     elif name in labels:
         chosen, by_label = name, True
     else:
-        prefixed = [i for i in ids if i.startswith(name)]
-        owners = {i.group for i in pool if i.id in prefixed}
+        prefixed = [i for i in open_ids if i.startswith(name)]
+        owners = {i.group for i in shared if i.id in prefixed}
         named = [g for g in groups if g.startswith(name)]
         if len(prefixed) == 1:
             chosen = prefixed[0]
@@ -189,7 +209,8 @@ def pick(instances: list[Instance], requested: object, api: str,
             raise Unroutable(404, "model_not_found",
                              f"No running {kind} named \"{name}\". Running: {listing}")
 
-    cands = [i for i in pool if (chosen in i.labels if by_label else i.answers_to(chosen))]
+    cands = [i for i in shared if chosen in i.labels] if by_label else \
+        reachable([i for i in pool if i.answers_to(chosen)], chosen, node)
     if by_label:
         cands = chat_first(cands, chosen, lambda i: i.labels)
     if node is not None:

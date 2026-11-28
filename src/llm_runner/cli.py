@@ -1449,6 +1449,10 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               help="Who is starting it, e.g. a session's name (A1). Shown in `llmctl ps` "
                    "and `llmctl events`, and kept across restarts. Default: "
                    "$LLMCTL_OWNER, else none.")
+@click.option("--dedicated", is_flag=True, default=False,
+              help="Only its own name reaches it: no group, label or prefix routes "
+                   "requests to it, and it never takes over for another copy. For a test "
+                   "or one client's model (e.g. an agent's). Kept across restarts.")
 @click.option("--force", is_flag=True, default=False,
               help="Start even when the model's weights look too big for the free GPU "
                    "memory (llama; checked before starting, not remembered for restarts).")
@@ -1605,7 +1609,8 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 @click.pass_context
 def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         ctx_size: int | None, ft_path: Path | None, ft_name: str | None,
-        group_name: str | None, owner: str | None, force: bool, wait: bool, as_json: bool,
+        group_name: str | None, owner: str | None, dedicated: bool, force: bool, wait: bool,
+        as_json: bool,
         menu: bool | None, profile: str | None, extra: tuple[str, ...], env_pairs: tuple[str, ...],
         runtime_kind: str | None, image: str | None, allow_tag: bool, dns: str | None, gpu: str | None,
         restart: str | None, restart_max: int | None,
@@ -1918,14 +1923,15 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     rec = proc.start(name=name, cmd=cmd, port=chosen_port,
                      model_path=str(model_path), run_args=run_args,
                      backend=backend, env=env, group=group, runtime=runtime,
-                     restart=restart, restart_max=restart_max, owner=owner)
+                     restart=restart, restart_max=restart_max, owner=owner,
+                     dedicated=dedicated)
     usage_mod.note_start(str(model_path), rec.name)
     by, why = (ctx.obj or {}).get("by", "run"), (ctx.obj or {}).get("reason")
     proc.record_event(rec.name, "started", f"by {by}" + (f", {why}" if why else "")
                       + f"; pid {rec.pid} port {rec.port}", pid=rec.pid, port=rec.port,
                       by=by, reason=why, log=rec.log_file, owner=owner)
     click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}  backend={backend}"
-               + (f"  group={group}" if group else ""))
+               + ("  dedicated" if dedicated else f"  group={group}" if group else ""))
     rt = rec.runtime or {}
     if rt.get("kind") == containers.DOCKER:
         click.echo(f"Runtime: docker {rt['image']}  (digest {rt.get('digest')}, "
@@ -2012,12 +2018,14 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
         rows.append({"name": sp.name, "pid": None, "port": sp.port, "backend": sp.backend,
                      "started_at": None, **_group_fields(sp.group), "owner": sp.owner,
                      "model_path": sp.model_path, "runtime": sp.runtime,
+                     "dedicated": sp.dedicated,
                      **_ps_state(states.get(sp.name), alive=False)})
     for sp in proc.paused_list():
         if sp.name not in live:
             rows.append({"name": sp.name, "pid": None, "port": sp.port, "backend": sp.backend,
                          "started_at": None, **_group_fields(sp.group), "owner": sp.owner,
                          "model_path": sp.model_path, "runtime": sp.runtime,
+                         "dedicated": sp.dedicated,
                          **_ps_state(None, alive=False), "state": "paused"})
     cmds = {sp.name: sp.cmd for sp in [*proc.autostart_list(), *proc.paused_list()]}
     cmds.update({p.name: p.cmd for p in procs})
@@ -2040,7 +2048,9 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
         return
     # GROUPS and LABELS come last, after the columns scripts read.
     rt_w = max(7, max(len(_runtime_label(r["runtime"])) for r in rows))
-    grp = {r["name"]: ",".join(r.get("groups") or ([r["group"]] if r.get("group") else []))
+    # A dedicated model answers to no group: say so instead.
+    grp = {r["name"]: "dedicated" if r.get("dedicated") else
+           ",".join(r.get("groups") or ([r["group"]] if r.get("group") else []))
            for r in rows}
     grp_w = max(6, max(len(g) for g in grp.values()))
     click.echo(f"{'PID':<8} {'PORT':<6} {'BACKEND':<8} {'STARTED':<20} {'NAME':<28} "
@@ -2096,7 +2106,7 @@ def _model_fields(p: proc.RunningProcess) -> dict:
     supervisor's state)."""
     return {"name": p.name, "pid": p.pid, "port": p.port, "backend": p.backend,
             "started_at": p.started_at, **_group_fields(p.group), "owner": p.owner,
-            "model_path": p.model_path, "runtime": p.runtime}
+            "model_path": p.model_path, "runtime": p.runtime, "dedicated": p.dedicated}
 
 
 def _group_fields(group: str | None) -> dict:
@@ -2188,6 +2198,8 @@ def _ps_cluster() -> None:
     else:
         w = max(len(m["id"]) for m in models)
         def groups(m: dict) -> str:
+            if m["llmctl"].get("dedicated"):
+                return "dedicated"
             return ",".join(m["llmctl"].get("groups") or [m["llmctl"].get("group") or ""])
 
         gw_ = max([len(groups(m)) for m in models] + [5])
@@ -3002,7 +3014,8 @@ def _restart_one(ctx: click.Context, identifier: str,
         rec = proc.start(name=spec.name, cmd=cmd, port=spec.port,
                          model_path=spec.model_path, backend=spec.backend,
                          env=spec.env, group=spec.group, restart=spec.restart,
-                         restart_max=spec.restart_max, owner=spec.owner)
+                         restart_max=spec.restart_max, owner=spec.owner,
+                         dedicated=spec.dedicated)
         click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}")
         return rec
 
@@ -3113,6 +3126,7 @@ def decide_start(identifier: str | None, port: int | None, profile: str | None, 
            *[tok for chunk in extra for tok in shlex.split(chunk)]]
     rec = proc.start(name=name, cmd=cmd, port=chosen_port, model_path=target.model_path,
                      backend=backends.DECIDE, owner=target.owner,
+                     dedicated=getattr(target, "dedicated", False),
                      group=",".join(f"{g}.decide" for g in registry.split_groups(registry.group_of(
                          target.name, target.backend, target.model_path, target.group))))
     click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}  profile={profile}")

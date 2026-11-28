@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`llmctl run --dedicated`:** a copy only its own name reaches. No group,
+  label, prefix or empty `model` routes to it, it isn't a group member in
+  `/v1/models`, and it never takes over for another copy. For tests and models
+  one client owns, such as an agent's. Kept across restarts, a row in the
+  launch menu, `dedicated: true` in serving files. `dedicated` in `ps --json`,
+  `run --json` and `/v1/models` (`llmctl.dedicated`, and per copy in `nodes`);
+  `llmctl ps` shows it in GROUPS. Every node must run 1.20 for it to hold.
+
 ## [1.19.1] - 2026-11-28
 
 ### Fixed

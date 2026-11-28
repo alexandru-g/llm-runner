@@ -41,7 +41,8 @@ against it.
   container, or on a Jetson), and the object has `gpus`: a list of `{index,
   name, total_mib, free_mib, unified}`. On a Jetson the one entry is the
   system's memory (`unified: true`, `free_mib` from MemAvailable). Since
-  1.19 each row also has `labels` (a list of names, see below).
+  1.19 each row also has `labels` (a list of names, see below), and since
+  1.20 `dedicated` (true or false; `run --json` has it too).
 - (since 1.18) `llmctl list --json` prints `{"models_dir", "models": [...]}`,
   each with `key`, `backend`, `size` (bytes), `last_used` (epoch seconds or
   null), `vision`, `draft`, `decision` and `path`, in the order `--sort` asks.
@@ -131,6 +132,10 @@ against it.
   Since 1.19 `labels`, and a `model` that is a label (no model or group by
   that name) routes to a running model with it, in the order `llmctl label
   prefer` sets on the gateway asked, else as a group's members.
+  Since 1.20 `dedicated` (and in each of `nodes`): a dedicated model is
+  reached only by its exact id (or `id@node`; a shared copy with the same id
+  comes first otherwise), never by a group, label, prefix or an empty
+  `model`, and is no member of a group entry.
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
   gateway auth`.
 - Since 1.17: remote control, `POST /control/v1/exec` and `GET

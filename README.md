@@ -974,6 +974,7 @@ A label also works where a model name does:
   models needn't be interchangeable, so say which come first: `llmctl label
   prefer chat gemma-4-31b-it inkling-2-mini` (model or group names; the rest
   follow, ready first, then node priority). Each gateway keeps its own order.
+  A dedicated model (`run --dedicated`) is never reached by a label.
   A label is never matched by prefix, and `/v1/models` doesn't list labels as
   models; each model shows its own in `llmctl.labels`. A capability
   (`vision`, `reasoning`, `tools`) goes to the chat models that have it while
@@ -1505,6 +1506,18 @@ any$  llmctl ps --all                           # every model, and where calls g
   members (`llmctl.members`), and every model shows its `llmctl.group` (the
   first) and, with several, `llmctl.groups`. Exact ids still mean exactly
   that model. Nodes before 1.6 route by the first group only.
+- **Dedicated models.** `llmctl run MODEL --dedicated` (1.20) starts a copy
+  that only its own name reaches: no group, label, prefix or empty `model`
+  routes to it, it isn't a member of its group in `/v1/models`, and it never
+  takes over a request for another copy (failover, spill-over). Use it for a
+  test (`--dedicated --name gemma-bench`) or a model one client owns (an
+  agent's, with `--owner`). When a shared copy with the same id runs
+  elsewhere, the id reaches the shared one; `id@node` reaches the dedicated
+  one. `/v1/models` marks it `llmctl.dedicated: true` (and per copy in
+  `nodes`), `llmctl ps` shows `dedicated` in GROUPS, and it's kept across
+  restarts (`dedicated: true` in a serving file). Every node must run 1.20:
+  the gateway that receives a request does the routing, and an older one
+  doesn't know the flag.
 - **Spill-over.** Priority decides who gets a call, unless that instance is
   full. When every slot of the preferred instance is busy (llama-server's
   `/slots`; waiting requests on vLLM and SGLang; a decision endpoint counts as busy as
