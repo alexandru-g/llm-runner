@@ -65,7 +65,9 @@ from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SG
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE, OPENAI,
                                 PROTOCOL, SPILL_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
                                 Instance, RegistryTable, reachable,
-                                Unroutable, has_images, is_context_error, order, pick,
+                                Unroutable, has_images, is_context_error, limits, order, pick,
+                                request_context, rewrite_context_body, rewrite_context_events,
+                                routing_maps,
                                 split_pin, token_ok)
 
 DEFAULT_PORT = 9000
@@ -241,6 +243,10 @@ class LocalModels:
         self._holds_lock = threading.Lock()
         self._cut: dict[tuple[str, int], int] = {}
         self._relaying: dict[tuple[str, int], int] = {}     # requests per local engine
+        # llama-server's /props per process: its real slot count and each
+        # slot's context, asked once in the background (None until known).
+        self._props: dict[int, dict] = {}
+        self._props_asked: dict[int, float] = {}
         # When each model last served a request (`llmctl list --sort used`).
         self.usage = usage_mod.Tracker(state_file.parent)
 
@@ -451,6 +457,50 @@ class LocalModels:
         self._answering[m.port] = (pid, since)
         return now - since < sup_mod.BUSY_GRACE
 
+    def _slots(self, m: Model, ctx: int | None, parallel: int | None) -> dict:
+        """``parallel`` (the real slot count), ``request_context`` (the most one
+        request can use) and ``context_shared`` (slots draw on one pool)."""
+        if m.backend in (VLLM, SGLANG):
+            # Paged KV: every sequence draws on one pool, each up to max-model-len.
+            return {"request_context": ctx, "context_shared": True}
+        if m.backend != "llama":
+            return {}
+        props = self._props.get(m.pid) or self.ask_props(m)
+        if props:
+            slots, slot_ctx = props.get("slots"), props.get("slot_ctx")
+            return {"parallel": slots or parallel, "request_context": slot_ctx or ctx,
+                    "context_shared": bool(slots and slots > 1 and slot_ctx and ctx
+                                           and slot_ctx >= ctx)}
+        # Until /props answers: llama-server shares one pool when it picks the
+        # slot count itself, or with --kv-unified.
+        unified = any(a in m.cmd for a in ("--kv-unified", "-kvu")) or (
+            parallel is None and "--no-kv-unified" not in m.cmd and "-no-kvu" not in m.cmd)
+        return {"request_context": ctx if unified or not parallel else ctx // parallel
+                if ctx else None,
+                "context_shared": unified and parallel != 1}
+
+    def ask_props(self, m: Model) -> dict | None:
+        """Start asking ``m``'s /props in the background (at most every 15 s
+        until it answers); the answer lands in ``self._props``."""
+        now = time.monotonic()
+        if now - self._props_asked.get(m.pid, -1e9) < 15:
+            return None
+        self._props_asked[m.pid] = now
+
+        def ask() -> None:
+            try:
+                with urllib.request.urlopen(config_mod.local_url(m.port, "/props"),
+                                            timeout=3) as r:
+                    d = json.loads(r.read())
+            except (OSError, ValueError):
+                return
+            gen = d.get("default_generation_settings") or {}
+            slots, slot_ctx = d.get("total_slots"), gen.get("n_ctx")
+            if isinstance(slots, int) and isinstance(slot_ctx, int):
+                self._props[m.pid] = {"slots": slots, "slot_ctx": slot_ctx}
+        threading.Thread(target=ask, name=f"props-{m.pid}", daemon=True).start()
+        return None
+
     def readiness(self) -> tuple[bool, dict[str, str]]:
         """Whether every model this machine should serve is ready, and each
         one's status. "Should serve" is the autostart manifest: `llmctl stop`
@@ -501,6 +551,7 @@ class LocalModels:
             par = _flag(m.cmd, "--parallel", "-np", "--max-num-seqs",
                         "--max-running-requests")
             info["parallel"] = int(par) if par and par.isdigit() else None
+            info.update(self._slots(m, info["context"], info["parallel"]))
         if m.backend == "llama" and m.runtime[0] != "docker" and m.pid:
             info["build"] = _build_of(m.pid)
         info["labels"] = labels_mod.of_instance(
@@ -683,12 +734,17 @@ class Gateway:
         best = cands[0]
         return {"id": best.id, "object": "model", "created": best.created, "owned_by": "llmctl",
                 "llmctl": {**best.info, "node": best.node,
+                           # What a request for this id can rely on (1.22).
+                           "routing": limits(reachable(cands, best.id, None)),
                            "local": any(c.local for c in cands),
                            "nodes": [{"node": c.node, "priority": c.priority, "local": c.local,
                                       "status": c.status, "port": c.info.get("port"),
                                       "context": c.info.get("context"),
                                       "vision": c.info.get("vision"),
                                       "dedicated": bool(c.info.get("dedicated")),
+                                      "parallel": c.info.get("parallel"),
+                                      "request_context": request_context(c),
+                                      "context_shared": c.info.get("context_shared"),
                                       "build": c.info.get("build"),
                                       "runtime": c.info.get("runtime") or "host",
                                       "image": c.info.get("image"),
@@ -714,12 +770,19 @@ class Gateway:
             if len(ids) > 1 and name not in by_id:
                 e = self.entry(order(members))
                 e["id"] = name
-                e["llmctl"].update(group=name, members=ids, path_prefix=f"/m/{name}")
+                e["llmctl"].update(group=name, members=ids, path_prefix=f"/m/{name}",
+                                   routing=limits(order(members)))
                 e["llmctl"].pop("groups", None)          # the first member's, not this one's
                 for n, c in zip(e["llmctl"]["nodes"], order(members)):
                     n["model"] = c.id
                 out.append(e)
         return out
+
+    def model_index(self, local_only: bool = False) -> dict:
+        """GET /v1/models: the OpenAI list, plus ``llmctl.groups`` and
+        ``llmctl.labels``, each name's routing limits (1.22)."""
+        return {"object": "list", "data": self.model_list(local_only),
+                "llmctl": routing_maps(self.instances(local_only), labels_mod.preferences())}
 
     # ---------------------------------------------------------- heartbeats --
     def heartbeat_payload(self) -> dict:
@@ -1206,7 +1269,7 @@ def make_handler(gw: Gateway):
                                   {"status": "ready" if ready else "not_ready",
                                    "models": models})
             if path == "/v1/models" and self.command in ("GET", "HEAD"):
-                return self._json(200, {"object": "list", "data": gw.model_list(hop)})
+                return self._json(200, gw.model_index(hop))
             if path.startswith("/v1/models/") and self.command in ("GET", "HEAD"):
                 name = unquote(path[len("/v1/models/"):])
                 m = next((m for m in gw.model_list(hop) if m["id"] == name), None)
@@ -1558,9 +1621,9 @@ def make_handler(gw: Gateway):
                             reason="gone" if gone else str(resp.status)
                             if resp.status in (502, 503) else "context")
                         return "failed"
-                    self._relay(resp, data)
+                    self._relay(resp, data, served=c)
                     return "done"
-                self._relay(resp, watch=watch)
+                self._relay(resp, watch=watch, served=c)
                 if watch is not None and watch.cut:
                     gw.local.count_cut(c.id, pid)
                     attempt.attrs["error.type"] = "stopped"
@@ -1593,22 +1656,44 @@ def make_handler(gw: Gateway):
                     gw.exporter.submit(attempt)
 
         def _relay(self, resp: http.client.HTTPResponse, data: bytes | None = None,
-                   watch: _ClientWatch | None = None) -> None:
+                   watch: _ClientWatch | None = None, served: Instance | None = None) -> None:
             self._replied = True
-            self._obs["status"] = resp.status
             ctype = (resp.getheader("Content-Type") or "").lower()
             stream = ctype.startswith("text/event-stream")
+            n_ctx = request_context(served) if served is not None else None
+            status, reason = resp.status, resp.reason
+            # An engine's "the context ran out" as llmctl's 400 context_exceeded
+            # (1.22): read the (small) JSON error whole to look.
+            if status >= 400 and not stream and "json" in ctype:
+                size = resp.getheader("Content-Length")
+                if data is None and size is not None and int(size) <= RETRY_BODY_MAX:
+                    data = resp.read()
+                new = rewrite_context_body(status, data, n_ctx) if data is not None else None
+                if new is not None:
+                    data, status, reason = new, 400, "Bad Request"
+                    self._obs["code"] = "context_exceeded"
+            self._obs["status"] = status
             # Kept to read `usage` (and an error code) from: a JSON reply
             # whole, up to 4 MiB; the tail of a stream, where the usage
             # chunk comes last.
             keep = bytearray()
             keep_json = "json" in ctype and int(resp.getheader("Content-Length") or 0) <= 4 << 20
-            self.send_response(resp.status, resp.reason)
+            self.send_response(status, reason)
             length = str(len(data)) if data is not None else resp.getheader("Content-Length")
             for k, v in resp.getheaders():
-                if k.lower() not in _HOP and k.lower() != "x-request-id":
+                # (Another gateway's X-Llmctl-* name its copy; this one says it below.)
+                if k.lower() not in _HOP and k.lower() != "x-request-id" \
+                        and not k.lower().startswith("x-llmctl-"):
                     self.send_header(k, v)
             self.send_header("X-Request-Id", self._obs["rid"])
+            if served is not None:
+                # Which copy answered, after any failover (1.22).
+                self.send_header("X-Llmctl-Node", served.node)
+                self.send_header("X-Llmctl-Model", served.id)
+                if n_ctx:
+                    self.send_header("X-Llmctl-Context", str(n_ctx))
+                if served.info.get("context_shared"):
+                    self.send_header("X-Llmctl-Context-Shared", "1")
             chunked = length is None and self.command != "HEAD" and resp.status not in (204, 304)
             if chunked:
                 self.send_header("Transfer-Encoding", "chunked")
@@ -1640,6 +1725,10 @@ def make_handler(gw: Gateway):
                     if stream and self._obs["ttft"] is None:
                         self._obs["ttft"] = time.monotonic() - self._obs["t0"]
                     if stream:
+                        if chunked:
+                            chunk = rewrite_context_events(chunk, n_ctx)
+                            if b"context_exceeded" in chunk and b'"error"' in chunk:
+                                self._obs["code"] = "context_exceeded"
                         keep += chunk
                         del keep[:-32768]
                     elif keep_json and len(keep) < 4 << 20:

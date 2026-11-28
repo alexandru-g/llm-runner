@@ -88,6 +88,41 @@ belong to it. Every model entry carries its `group` either way.
 
 `GET /v1/models/<id>` returns one entry.
 
+### What a name can rely on (llmctl 1.22+)
+
+Don't work these out from `nodes`: the gateway does it with its own routing
+rules (dedicated copies left out of groups and labels, a capability label's
+chat models first, `label prefer`, ready copies first).
+
+- Each entry's `llmctl.routing` is what a request for that id (or, on a group
+  entry, that group) can rely on:
+  `{"context", "vision", "ready", "slots", "context_shared"}`.
+  - `context`: the longest prompt plus answer that fits whichever copy may answer.
+  - `vision`: an image request will reach a copy that reads images.
+  - `ready`: a request now would be routed.
+  - `slots`: requests served at once, across the ready copies.
+  - `context_shared`: some copy's slots share one context pool, so a long
+    answer can crowd out a parallel one (see Errors).
+- The list's top level has `"llmctl": {"groups": {...}, "labels": {...}}`.
+  It holds every group, including those with a single member and no entry of
+  their own, and every label, with the same fields plus `models` (best first)
+  and `api`. A name served on several APIs (a decision model's label on
+  `openai` and `systemone`) also has `by_api`.
+- Each copy in `nodes` has `parallel`, `request_context` and `context_shared`.
+  For llama-server these come from the engine's own `/props`.
+
+### Which copy answered
+
+Every routed reply (streamed ones in their headers, before the first chunk)
+says which copy served it, after any failover:
+
+| Header | Value |
+|---|---|
+| `X-Llmctl-Node` | The node. |
+| `X-Llmctl-Model` | The copy's model id (for a group, label or prefix, the member that answered). |
+| `X-Llmctl-Context` | That copy's context for one request. |
+| `X-Llmctl-Context-Shared` | `1` when that copy's slots share its context pool. |
+
 ## Naming the model
 
 The `"model"` field accepts these forms:
@@ -199,8 +234,11 @@ The gateway's own errors use the OpenAI shape,
 | 413 | `body_too_large` | Body over 256 MiB. |
 | 502 | `upstream_unavailable` | No copy answered. |
 | 503 | `no_models` | Nothing of that kind is running in the cluster. |
+| 400 | `context_exceeded` | The context ran out (1.22+). The prompt was too long, or the copy's shared pool filled up while answering. Also sent as a streamed `data: {"error": …}` event when it happens mid-stream. The error has `n_ctx` and, when the engine reports it, `n_prompt_tokens`. |
 
 Any other error is the model server's own response, passed through unchanged.
+A `context_exceeded` on a copy with `context_shared` can succeed on retry,
+once the parallel requests finish.
 
 ## Don'ts
 
