@@ -178,6 +178,8 @@ def _by_label(entries: list[dict], label: str, node: str | None) -> dict | None:
             and not refusal(e)]
     if not hits:
         return None
+    from llm_runner.cluster import chat_first
+    hits = chat_first(hits, label, lambda e: (e.get("llmctl") or {}).get("labels") or [])
     names = labels_mod.preferences().get(label) or []
 
     def rank(e: dict) -> tuple:

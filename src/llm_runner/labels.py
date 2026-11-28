@@ -33,7 +33,7 @@ BUILTIN: dict[str, str] = {
     "vision": "reads images",
     "reasoning": "can think before it answers (its chat template)",
     "tools": "can call tools (its chat template)",
-    "ocr": "reads the text in images (its name)",
+    "ocr": "reads the text in documents (its name); a specialist, not chat",
     "embed": "turns text into embeddings",
     "rerank": "scores documents against a query (its name)",
     "image": "generates images",
@@ -149,6 +149,8 @@ def detect(path: Path, backend: str, name: str, *, vision: bool, decision: bool,
         out.append("embed")
     elif any(t.startswith("rerank") for t in toks):
         out.append("rerank")
+    elif "ocr" in toks:
+        out.append("ocr")               # reads documents' text; not a model to chat with
     else:
         out.append("chat")
     if vision and backend not in (backends.OMNI, *backends.CV_BACKENDS):
@@ -156,8 +158,6 @@ def detect(path: Path, backend: str, name: str, *, vision: bool, decision: bool,
     if "chat" in out:
         feats = template_features(path)
         out += [f for f in ("reasoning", "tools") if feats[f]]
-        if "ocr" in toks:
-            out.append("ocr")
     return sorted(out, key=_rank)
 
 
@@ -257,12 +257,11 @@ def of_instance(name: str, backend: str, model_path: str, *, vision: bool,
         out = apply_edits(found, edits(path))
     except OSError:
         return []
-    # What the launch says beats what the file says.
-    if vision and "vision" not in out:
-        out.append("vision")
+    # A launch without its projector doesn't read images, whatever the file
+    # says. (One with it is detected as vision already; a removal stands.)
     if not vision and "vision" in out:
         out.remove("vision")
-    return sorted(out, key=_rank)
+    return out
 
 
 # -------------------------------------------------- definitions, orders --

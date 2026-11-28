@@ -95,7 +95,7 @@ The `"model"` field accepts these forms:
 | `"gemma-4-26b-a4b-it-ud-q4_k_m"` | Exactly this model, on whichever machine is best. |
 | `"gemma-4-26b-a4b-it"` | The group: any of its members, typically every quant of one model. The best member answers. |
 | `"gemma-4-26b"` | A prefix. Unique prefixes work. A prefix matching several quants of one group means the group. |
-| `"chat"` | A label (llmctl 1.19+): any running model labelled so (`chat`, `vision`, `embed`, `image`, ...), when no model or group has that name. Never matched by prefix. The node's `llmctl label prefer` order goes first. |
+| `"chat"` | A label (llmctl 1.19+): any running model labelled so (`chat`, `vision`, `embed`, `image`, ...), when no model or group has that name. Never matched by prefix. The node's `llmctl label prefer` order goes first. A capability (`vision`, `reasoning`, `tools`) goes only to chat models while any has it. Not for `/m/<name>/` paths. |
 | `"quyet@orin"` | Pins a machine. Works with ids, groups, labels and prefixes. |
 | no `model` | Allowed only when exactly one model serves that kind of request. |
 
