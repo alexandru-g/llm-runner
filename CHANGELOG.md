@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.25.0] - 2026-11-30
+
 ### Added
 
 - **`llmctl run --reasoning-effort LEVEL`** (none, minimal, low, medium,
@@ -752,6 +754,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.25.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.25.0
 [1.24.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.24.1
 [1.24.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.24.0
 [1.23.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.23.0
