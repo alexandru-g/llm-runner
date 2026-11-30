@@ -7,6 +7,20 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`run_args` in `ps --json` and `run --json`:** the `llmctl run` argv a
+  model was started with, minus `--port`, so it can be started again the same
+  way (e.g. as a gpuq standby job). Menu choices and profiles are recorded as
+  the flags they set. Paused models keep it; it's null for launches recorded
+  before llmctl kept their arguments.
+
+### Fixed
+
+- **`run --estimate --profile NAME`** no longer saves the profile's values as
+  the model's "last" choices; an estimate starts and saves nothing. A real
+  start with `--profile` still remembers them.
+
 ## [1.25.0] - 2026-11-30
 
 ### Added
