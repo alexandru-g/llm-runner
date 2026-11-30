@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`llmctl run --reasoning-effort LEVEL`** (none, minimal, low, medium,
+  high, xhigh, max): the default effort for a model whose chat template takes
+  one, such as Inkling. It passes llama-server's `--reasoning-effort`, and a
+  request's own `chat_template_kwargs` still wins. The launch menu has a
+  matching "Reasoning effort" row, shown only for such models. It's kept
+  across restarts and in the "last" profile, and serving files take
+  `reasoning_effort:`.
+
 ## [1.24.1] - 2026-11-30
 
 ### Fixed

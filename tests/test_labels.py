@@ -66,14 +66,14 @@ def test_detected_labels(models):
 
 def test_template_features_are_cached_until_the_file_changes(models, monkeypatch):
     path = registry.MODELS_DIR / "glm-ocr" / "GLM-OCR-Q8_0.gguf"
-    assert labels.template_features(path) == {"reasoning": False, "tools": False}
+    assert labels.template_features(path) == {"reasoning": False, "tools": False, "effort": False}
     assert str(path) in json.loads((proc.STATE_DIR / labels.CACHE).read_text())
     labels._template_cache.clear()
     with monkeypatch.context() as m:        # never monkeypatch.undo(): it drops the fixtures' too
         m.setattr(labels, "_template_text", lambda p: pytest.fail("read again"))
         labels.template_features(path)                   # from the state dir's cache
     _gguf(path, QWEN, size=2 << 20)
-    assert labels.template_features(path) == {"reasoning": True, "tools": True}
+    assert labels.template_features(path) == {"reasoning": True, "tools": True, "effort": False}
 
 
 def test_add_rm_reset_are_kept_in_the_folder_for_every_quant(models):

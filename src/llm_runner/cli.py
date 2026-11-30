@@ -62,6 +62,7 @@ def _build_llama_cmd(model_path: Path, mmproj: Path | None, port: int, ctx_size:
                      kv_unified: bool | None = None,
                      mmproj_offload: bool = True,
                      sampling: list[str] | None = None,
+                     reasoning_effort: str | None = None,
                      host: str = "0.0.0.0",
                      extra: list[str] | None = None) -> list[str]:
     if embeddings:
@@ -129,6 +130,10 @@ def _build_llama_cmd(model_path: Path, mmproj: Path | None, port: int, ctx_size:
     # None: as the chat template has it (llama-server's --reasoning auto).
     if reasoning is not None:
         cmd.extend(["--reasoning", "on" if reasoning else "off"])
+    # The default effort a chat template that takes one (Inkling's) thinks
+    # with; a request's own chat_template_kwargs still wins.
+    if reasoning_effort is not None:
+        cmd.extend(["--reasoning-effort", reasoning_effort])
     if sampling:
         cmd.extend(sampling)
     if mmproj and mmproj.exists():
@@ -287,6 +292,7 @@ def _require_backend(backend: str) -> str:
 # dropping it.
 _LLAMA_ONLY_PARAMS = {
     "reasoning": "--reasoning/--no-reasoning", "sampling": "--sampling",
+    "reasoning_effort": "--reasoning-effort",
     "n_gpu_layers": "--n-gpu-layers",
     "no_vision": "--no-vision", "no_mmproj_offload": "--no-mmproj-offload",
     "kv_unified": "--kv-unified/--no-kv-unified",
@@ -1645,6 +1651,12 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               help="Turn reasoning on or off (llama-server --reasoning on|off). Default: "
                    "as the model's chat template has it, except decision models, which "
                    "run with it off. llama only; for vllm/sglang see --reasoning-parser.")
+@click.option("--reasoning-effort", "reasoning_effort",
+              type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+              default=None,
+              help="How hard a model whose chat template takes an effort (e.g. Inkling) "
+                   "thinks by default: llama-server --reasoning-effort. Requests can still "
+                   "set their own (chat_template_kwargs). Default: the template's. llama only.")
 @click.option("--sampling", type=click.Choice(["model", "server"]), default="model",
               help="Default sampling for requests that don't set their own. model (the "
                    "default): the model's generation_config.json, which `download` saves "
@@ -1749,7 +1761,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         runtime_kind: str | None, image: str | None, allow_tag: bool, dns: str | None, gpu: str | None,
         restart: str | None, restart_max: int | None,
         kv_cache_mem: str | None,
-        reasoning: bool | None, sampling: str,
+        reasoning: bool | None, reasoning_effort: str | None, sampling: str,
         kv_quant: str, gpu_mem: float | None, tool_parser: str | None,
         reasoning_parser: str | None, trust_remote_code: bool,
         n_gpu_layers: int, no_vision: bool, no_mmproj_offload: bool,
@@ -2028,6 +2040,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                 click.echo(f"Sampling: {' '.join(sampling_args)} (the model's "
                            "generation_config.json; --sampling server for llama-server's "
                            "defaults).")
+        if reasoning is False and reasoning_effort is not None:
+            raise click.UsageError("--reasoning-effort sets how hard it thinks; with "
+                                   "--no-reasoning it doesn't think at all. Drop one.")
         cmd = _build_llama_cmd(model_path, mmproj, chosen_port, ctx_size, reasoning,
                                kv_quant=kv_quant, n_gpu_layers=n_gpu_layers,
                                embeddings=embeddings, pooling=pooling,
@@ -2036,7 +2051,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                                spec_n_max=spec_n_max, n_parallel=n_parallel,
                                cache_ram=cache_ram, kv_unified=kv_unified,
                                mmproj_offload=not no_mmproj_offload,
-                               sampling=sampling_args,
+                               sampling=sampling_args, reasoning_effort=reasoning_effort,
                                host=config_mod.get_bind_host(), extra=extra_args)
         # Report the llmctl name as the model id (as --served-model-name
         # does) instead of the GGUF path, so it matches the gateway's /v1/models.

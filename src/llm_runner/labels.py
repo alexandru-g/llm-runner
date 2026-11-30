@@ -46,6 +46,8 @@ BUILTIN: dict[str, str] = {
 # A bare <think> doesn't count: Qwen3Guard's template inserts an empty one.
 _REASONING = re.compile(r"enable_thinking|reasoning_content|reasoning_effort")
 _TOOLS = re.compile(r"\btools\b")
+# A template that reads an effort level (Inkling's reasoning_effort).
+_EFFORT = re.compile(r"\breasoning_effort\b")
 
 
 def _tokens(name: str) -> list[str]:
@@ -88,7 +90,7 @@ def _stamp(path: Path) -> tuple[int, int]:
 
 
 def template_features(path: Path) -> dict:
-    """``{"reasoning": bool, "tools": bool}`` from a model's chat template.
+    """``{"reasoning", "tools", "effort"}`` (bools) from a model's chat template.
     Reading a GGUF's header takes 0.1-0.2 s, so results are kept (in memory
     and in the state dir) until the file changes."""
     from llm_runner import process as proc
@@ -96,7 +98,7 @@ def template_features(path: Path) -> dict:
     try:
         size, mtime = _stamp(path)
     except OSError:
-        return {"reasoning": False, "tools": False}
+        return {"reasoning": False, "tools": False, "effort": False}
     hit = _template_cache.get(key)
     if hit and hit[:2] == (size, mtime):
         return hit[2]
@@ -108,14 +110,17 @@ def template_features(path: Path) -> dict:
     if not isinstance(disk, dict):
         disk = {}
     rec = disk.get(key)
-    if isinstance(rec, dict) and rec.get("size") == size and rec.get("mtime") == mtime:
-        feats = {"reasoning": bool(rec.get("reasoning")), "tools": bool(rec.get("tools"))}
+    if isinstance(rec, dict) and rec.get("size") == size and rec.get("mtime") == mtime \
+            and "effort" in rec:
+        feats = {"reasoning": bool(rec.get("reasoning")), "tools": bool(rec.get("tools")),
+                 "effort": bool(rec.get("effort"))}
     else:
         try:
             text = _template_text(path)
         except OSError:
             text = ""
-        feats = {"reasoning": bool(_REASONING.search(text)), "tools": bool(_TOOLS.search(text))}
+        feats = {"reasoning": bool(_REASONING.search(text)), "tools": bool(_TOOLS.search(text)),
+                 "effort": bool(_EFFORT.search(text))}
         disk[key] = {"size": size, "mtime": mtime, **feats}
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
