@@ -51,3 +51,19 @@ def test_estimate_with_a_profile_saves_no_choices(gguf, monkeypatch):  # noqa: F
     r = CliRunner().invoke(cli.cli, ["run", "big-q4", "--profile", "lean", "--no-menu",
                                      "--port", "8193"])
     assert r.exit_code == 0 and saved == ["big-q4"]        # a real start still remembers
+
+
+def test_estimate_json_has_the_resolved_launch(gguf):  # noqa: F811
+    """llm-deck queues a standby from the estimate: the profile's flags, not
+    `--profile last`, so a later change to "last" can't change the restart."""
+    r = CliRunner().invoke(cli.cli, ["run", "big-q4", "--profile", "lean", "--estimate",
+                                     "--json"])
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.stdout)
+    assert out["run_args"][0] == "big-q4" and "--profile" not in out["run_args"]
+    assert "--estimate" not in out["run_args"] and "--json" not in out["run_args"]
+    assert out["binary"] and out["binary"].endswith("llama-server")
+    r = CliRunner().invoke(cli.cli, ["run", *out["run_args"], "--no-menu", "--port", "8194",
+                                     "--json"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["run_args"] == out["run_args"]

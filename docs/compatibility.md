@@ -67,8 +67,9 @@ against it.
   starting anything: `name`, `backend`, `mib` (the estimate, or null),
   `parts` (MiB by part), `notes`, `method`, and when the GPUs are known
   `gpus`, `free_mib`, `total_mib`, `fits_now`, `fits_empty`; for llama also
-  `context`, `slots`, `kv_type` and `layout`. The number may change as the
-  calibration improves; the keys won't.
+  `context`, `slots`, `kv_type` and `layout`; (since 1.27) `run_args` (as in
+  `ps --json`) and `binary` (the llama-server path, else null). The number may
+  change as the calibration improves; the keys won't.
 - (since 1.14) `llmctl run --json` prints one object: the `ps --json`
   keys from `name` to `runtime`, plus `log`, `ready` (`true`, `false`, or
   null without `--wait`) and `error`. With `ready: false` the exit code is 1.

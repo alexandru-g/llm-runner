@@ -2084,7 +2084,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         group = "" if group_name.lower() == "none" else group_name
     group = ",".join(dict.fromkeys(g for g in registry.split_groups(group) if g != name))
     if estimate:
-        return _print_estimate(name, backend, cmd, runtime, gpu_mem, json_out)
+        host_llama = backend == LLAMA and runtime["kind"] != containers.DOCKER
+        return _print_estimate(name, backend, cmd, runtime, gpu_mem, json_out,
+                               run_args=run_args, binary=binary if host_llama else None)
     if backend == LLAMA and not force:
         _fit_check(model_path, mmproj if not no_mmproj_offload else None, draft_path,
                    n_gpu_layers, runtime)
@@ -2257,8 +2259,12 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
 
 
 def _print_estimate(name: str, backend: str, cmd: list[str], runtime: dict | None,
-                    gpu_mem: float | None, json_out) -> None:
-    """`run --estimate`: the GPU memory the launch would take, without starting it."""
+                    gpu_mem: float | None, json_out, run_args: list[str] | None = None,
+                    binary: str | None = None) -> None:
+    """`run --estimate`: the GPU memory the launch would take, without starting it.
+    The JSON also has ``run_args`` (the launch resolved, profile included, in
+    `ps --json`'s shape) and ``binary`` (the llama-server it would run; null
+    for other engines and containers), to start exactly this launch later."""
     from llm_runner import estimate as est
     if backend == LLAMA:
         out = est.llama(cmd)
@@ -2278,7 +2284,8 @@ def _print_estimate(name: str, backend: str, cmd: list[str], runtime: dict | Non
         out = {"mib": None, "parts": {}, "notes": [f"no estimate for the {backend} backend"],
                "method": None}
     out = {"name": name, "backend": backend, **out,
-           **(est.fits(out["mib"], runtime) if out.get("mib") else {})}
+           **(est.fits(out["mib"], runtime) if out.get("mib") else {}),
+           "run_args": list(run_args or []), "binary": binary}
     if json_out is not None:
         json_out.write(json.dumps(out, indent=2) + "\n")
         json_out.flush()

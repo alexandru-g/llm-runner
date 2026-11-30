@@ -7,6 +7,14 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **`run_args` and `binary` in `run --estimate --json`:** the launch the
+  estimate resolved, in `ps --json`'s `run_args` shape (a profile recorded as
+  the flags it sets), and the llama-server it would run (null for other
+  engines and containers). A standby job can then start exactly what was
+  estimated, not whatever `--profile last` holds by then.
+
 ## [1.26.0] - 2026-11-30
 
 ### Added
