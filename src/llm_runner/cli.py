@@ -1793,7 +1793,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
 
     def report(rec: proc.RunningProcess, ready: bool | None, error: str | None = None) -> None:
         if json_out is not None:
-            json_out.write(json.dumps({**_model_fields(rec), "log": rec.log_file,
+            json_out.write(json.dumps({**_model_fields(rec), "run_args": list(run_args),
+                                       "log": rec.log_file,
                                        "ready": ready, "error": error}, indent=2) + "\n")
             json_out.flush()
 
@@ -1843,7 +1844,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             if (menu or (menu is None and picked)) and sys.stdin.isatty():
                 shown = launch.configure(ctx, target, profile)
             else:
-                launch.apply_profile(ctx, target, profile)
+                launch.apply_profile(ctx, target, profile, save=not estimate)
                 shown = True
             if shown:
                 # Start over with the chosen values, as if they had been typed.
@@ -2198,12 +2199,17 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
                          "model_path": sp.model_path, "runtime": sp.runtime,
                          "dedicated": sp.dedicated,
                          **_ps_state(None, alive=False), "state": "paused"})
-    launches = {sp.name: sp for sp in [*proc.autostart_list(), *proc.paused_list()]}
-    launches.update({p.name: p for p in procs})
+    specs = {sp.name: sp for sp in [*proc.autostart_list(), *proc.paused_list()]}
+    launches = {**specs, **{p.name: p for p in procs}}
     for r in rows:
         r["labels"] = labels_mod.of_launch(r["name"], r["backend"], r.get("model_path"),
                                            getattr(launches.get(r["name"]), "cmd", None) or [])
         r.update(_build_fields(r, launches.get(r["name"])))
+        # The `llmctl run` argv that made it (minus --port), to start it again
+        # the same way; null for a launch recorded before run_args existed.
+        spec = specs.get(r["name"])
+        r["run_args"] = list(spec.run_args) if spec is not None and spec.run_args \
+            and r["backend"] != GATEWAY else None
     if as_json:
         from llm_runner import gpu
         live_pids = [r["pid"] for r in rows if r["pid"]]

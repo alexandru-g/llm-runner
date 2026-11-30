@@ -380,7 +380,7 @@ class _Menu:
             return "vision is off, so the image encoder setting does nothing"
         return None
 
-    def commit(self, current: dict) -> None:
+    def commit(self, current: dict, save: bool = True) -> None:
         src = click.core.ParameterSource
         for name, value in current.items():
             self.ctx.params[name] = value
@@ -388,19 +388,21 @@ class _Menu:
             # unrecorded so run's own defaulting still applies on re-runs.
             self.ctx.set_parameter_source(
                 name, src.COMMANDLINE if value != self.defaults[name] else src.DEFAULT)
-        _save_choices(self.target.spec.key,
-                      {k: v for k, v in current.items() if v != self.defaults[k]})
+        if save:
+            _save_choices(self.target.spec.key,
+                          {k: v for k, v in current.items() if v != self.defaults[k]})
 
 
-def apply_profile(ctx: click.Context, target: Target, name: str) -> None:
+def apply_profile(ctx: click.Context, target: Target, name: str, save: bool = True) -> None:
     """``run --profile NAME`` without the menu: set its rows in ``ctx.params``
-    (flags typed alongside it win)."""
+    (flags typed alongside it win), and remember them as the model's "last"
+    unless ``save`` is off (``run --estimate`` starts and saves nothing)."""
     m = _Menu(ctx, target)
     current = m.resolve(m.find(name), {s.param: ctx.params[s.param] for s in m.settings})
     for s in m.settings:
         if m.typed(s.param):
             current[s.param] = ctx.params[s.param]
-    m.commit(current)
+    m.commit(current, save=save)
 
 
 def _retarget(m: _Menu, current: dict) -> tuple[_Menu, dict]:
