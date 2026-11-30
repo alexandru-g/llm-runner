@@ -693,6 +693,11 @@ its name, so editing a profile never changes a running model.
   `--reasoning-parser <name>` to get `reasoning_content` split out. Before 1.16
   reasoning was off unless `--reasoning` was given. `restart` and `resume` bring
   a model started that way back with `--no-reasoning`.
+  For a model whose chat template takes an effort level (Inkling's
+  `reasoning_effort`; gpt-oss's too), `--reasoning-effort none|minimal|low|
+  medium|high|xhigh|max` sets the default, and the launch menu shows a
+  "Reasoning effort" row for it. A request can still pick its own with
+  `"chat_template_kwargs": {"reasoning_effort": "low"}`.
 - Sampling follows the model on llama too: with a `generation_config.json`
   beside the GGUF (`download` saves it), its temperature, top-p, top-k and min-p
   become llama-server's defaults for requests that don't set their own. A

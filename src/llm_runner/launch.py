@@ -132,6 +132,15 @@ def _llama_values(t: Target) -> list[tuple[Any, str]]:
         (n, f"{n} ({llama_builds.version(p) or '?'})") for n, p in llama_builds.builds().items()]
 
 
+def _takes_effort(t: Target) -> bool:
+    """The model's chat template reads an effort level (Inkling's)."""
+    from llm_runner import labels
+    try:
+        return labels.template_features(t.spec.model_path).get("effort", False)
+    except OSError:
+        return False
+
+
 def _reasoning_values(t: Target) -> list[tuple[Any, str]]:
     auto = "model default (off: decision model)" if t.decision else "model default"
     return [(None, auto), (True, "on"), (False, "off")]
@@ -160,6 +169,10 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend in (LLAMA, *HF_ENGINES) and t.spec.has_draft),
     Setting("reasoning", "Reasoning", _reasoning_values,
             lambda t: t.backend == LLAMA),
+    Setting("reasoning_effort", "Reasoning effort",
+            lambda t: [(None, "model default")] + [
+                (lv, lv) for lv in ("none", "minimal", "low", "medium", "high", "xhigh", "max")],
+            lambda t: t.backend == LLAMA and not t.decision and _takes_effort(t)),
     Setting("sampling", "Sampling", _sampling_values,
             lambda t: t.backend == LLAMA and not t.decision
             and bool(generation_config(t.spec.model_path))),
