@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.28.0] - 2026-11-30
+
 ### Changed
 
 - **The Orin's vLLM image runs a vLLM nightly:** `llmctl/vllm-orin` is now
@@ -790,6 +792,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.28.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.28.0
 [1.27.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.27.0
 [1.26.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.26.0
 [1.25.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.25.0
