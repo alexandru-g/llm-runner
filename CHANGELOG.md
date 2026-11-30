@@ -7,6 +7,15 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.24.1] - 2026-11-30
+
+### Fixed
+
+- **Same-named GGUFs in two model folders** (`qwen3.5-4b/gguf/x.gguf`,
+  `qwen3.5-4b-0.1.0/gguf/x.gguf`) got the same key, so one was hidden. They
+  are now told apart by the model folder (`qwen3.5-4b/x`); flat-layout keys
+  are unchanged.
+
 ## [1.24.0] - 2026-11-30
 
 ### Added
@@ -733,6 +742,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.24.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.24.1
 [1.24.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.24.0
 [1.23.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.23.0
 [1.22.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.22.0
