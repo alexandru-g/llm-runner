@@ -56,6 +56,11 @@ against it.
   keep their meaning; how they're detected may improve. A request's `model`
   that names no running model or group but a label goes to a model with that
   label (see the gateway below).
+- Model keys: a GGUF's is its file name; a directory model's is its folder's
+  name, and (since 1.24) for one inside a model folder its path joined by '-'
+  (`winnow-12b/hf-text` → `winnow-12b-hf-text`; the old name is still
+  accepted). The default group is (since 1.24) the top folder under
+  MODELS_DIR.
 - (since 1.23) `llmctl run … --estimate --json` prints one object without
   starting anything: `name`, `backend`, `mib` (the estimate, or null),
   `parts` (MiB by part), `notes`, `method`, and when the GPUs are known

@@ -7,6 +7,28 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **One model folder for a model's formats:** `models/<model>/gguf/`,
+  `checkpoint/` (vllm, sglang, decider, diffusers) and `cv/` (onnx, triton).
+  The top folder is the group every variant joins. `download`, `import` and
+  `install` take `--into MODEL-FOLDER` and pick the subfolder by format.
+
+### Changed
+
+- **The default group is the top folder under MODELS_DIR,** not the file's
+  own folder. It's the same for the usual layout. For GGUFs in a `gguf/`
+  subfolder it's now the model, no longer `gguf`.
+- **A directory model inside a model folder is named by its path**
+  (`winnow-12b/hf-text` → `winnow-12b-hf-text`). The old name still works,
+  with a note.
+
+### Fixed
+
+- **`llmctl rm` of a checkpoint folder** refuses while any model inside it is
+  running, for example a GGUF someone put in it. It also deletes the emptied
+  model folder after the last variant.
+
 ## [1.23.0] - 2026-11-29
 
 ### Added
