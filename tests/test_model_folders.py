@@ -140,3 +140,14 @@ def test_import_into_a_model_folder(folders, tmp_path):
     assert out["name"] == "detector2-cv"
     assert not any(p.name.startswith(".import") for p in registry.MODELS_DIR.iterdir())
     assert os.path.isdir(registry.MODELS_DIR / "detector2" / "cv")
+
+
+def test_same_named_ggufs_in_two_model_folders_stay_apart(folders):
+    m = registry.MODELS_DIR
+    _gguf(m / "qwen3.5-4b" / "gguf" / "qwen3.5-4b-q4_k_m.gguf")
+    _gguf(m / "qwen3.5-4b-0.1.0" / "gguf" / "qwen3.5-4b-q4_k_m.gguf")
+    _gguf(m / "old-a" / "x-q4.gguf")                   # the flat layout keeps its keys
+    _gguf(m / "old-b" / "x-q4.gguf")
+    specs = _specs()
+    assert {"qwen3.5-4b/qwen3.5-4b-q4_k_m", "qwen3.5-4b-0.1.0/qwen3.5-4b-q4_k_m",
+            "old-a/x-q4", "old-b/x-q4"} <= set(specs)
