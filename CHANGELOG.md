@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-11-30
+
 ### Added
 
 - **One model folder for a model's formats:** `models/<model>/gguf/`,
@@ -731,6 +733,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.24.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.24.0
 [1.23.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.23.0
 [1.22.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.22.0
 [1.21.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.21.0
