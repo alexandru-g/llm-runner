@@ -369,7 +369,8 @@ def test_system_memory_parses_meminfo():
     assert 0 < free <= total
 
 
-TAG = "llmctl/vllm-orin:0.33.0"
+TAG = "llmctl/vllm-orin:0.34.1rc1.dev389-g09cfb1a60"
+NIGHTLY = "0.34.1rc1.dev389+g09cfb1a60"
 BUILT = "sha256:" + "c" * 64
 
 
@@ -381,7 +382,10 @@ def test_orin_builds_its_image_and_pins_it_by_id(orin, monkeypatch):
     assert len(steps) == 2 and "build" in steps[0].what
     argv = steps[0].argv
     assert argv[:4] == ["/usr/bin/docker", "build", "-t", TAG]
-    assert "VLLM_VERSION=0.33.0" in argv and f"COMPAT_SHA256={_deb()['sha256']}" in argv
+    # The image runs a vLLM nightly, from its commit's own index; the host tool stays 0.33.
+    assert f"VLLM_VERSION={NIGHTLY}" in argv and f"COMPAT_SHA256={_deb()['sha256']}" in argv
+    assert any(a.startswith("VLLM_INDEX=https://wheels.vllm.ai/09cfb1a6") for a in argv)
+    assert engines.pin_for("vllm")["packages"] == ["vllm==0.33.0"]
     assert (Path(argv[-1]) / "Dockerfile").is_file()
 
     present[TAG] = {"Id": BUILT}
@@ -392,7 +396,7 @@ def test_orin_builds_its_image_and_pins_it_by_id(orin, monkeypatch):
     assert cli.images.loaded(proc.STATE_DIR)[ref]["image_id"] == BUILT
     assert engines.plan_image("vllm", proc.STATE_DIR, orin.cfg) == []
     row = engines.image_status("vllm", proc.STATE_DIR, orin.cfg["runtime"]["vllm"])
-    assert (row.state, row.version, row.where) == ("ok", "0.33.0", TAG)
+    assert (row.state, row.version, row.where) == ("ok", NIGHTLY, TAG)
 
 
 def test_orin_image_present_is_not_rebuilt_unless_upgrading(orin, monkeypatch):
