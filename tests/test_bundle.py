@@ -277,3 +277,14 @@ def test_manifest_cli_round_trips_through_install(tmp_path, models):
     assert r.exit_code == 0, r.output
     r = CliRunner().invoke(cli.cli, ["install", str(folder), "--json"])
     assert r.exit_code == 0 and json.loads(r.stdout)["name"] == "q"
+
+
+def test_install_into_a_model_folder(tmp_path, models):
+    b = _bundle(tmp_path)
+    r = CliRunner().invoke(cli.cli, ["install", str(b), "--into", "qwen3", "--json"])
+    assert r.exit_code == 0, r.output
+    assert (models / "qwen3" / "checkpoint" / "config.json").is_file()
+    from llm_runner import registry
+    assert "qwen3-checkpoint" in registry.discover_models(models)
+    r = CliRunner().invoke(cli.cli, ["install", str(b), "--into", "q", "--name", "x"])
+    assert r.exit_code != 0 and "--name doesn't apply" in r.output

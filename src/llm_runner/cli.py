@@ -1803,7 +1803,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         picked = not model
         if picked:
             model = _pick_model_interactively(specs)
-        elif model not in specs and labels_mod.NAME.fullmatch(model):
+        elif model not in specs and registry.resolve_key(model, specs)[0] is None \
+                and labels_mod.NAME.fullmatch(model):
             # A label: pick one of its models (the only one, without asking).
             from llm_runner.cluster import chat_first
             tagged = {k: labels_mod.of_spec(v) for k, v in specs.items()}
@@ -1817,6 +1818,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                 picked = True
                 model = (next(iter(labelled)) if len(labelled) == 1 else
                          _pick_model_interactively(labelled, f"Select a {model} model to run:"))
+        model = _key(model, specs) or model
         if model not in specs:
             available = "\n  ".join(specs)
             raise click.BadArgumentUsage(
@@ -3393,8 +3395,8 @@ def decide_spec(target: str | None, as_json: bool) -> None:
         specs = {} if live else discover_models()
         if live:
             args += ["--gguf", live.model_path]
-        elif target in specs:
-            args += ["--gguf", str(specs[target].model_path)]
+        elif _key(target, specs):
+            args += ["--gguf", str(specs[_key(target, specs)].model_path)]
         else:
             args += ["--profile", target]
     if as_json:
@@ -4494,9 +4496,31 @@ def _fetch_generation_config(info, repo_id: str, target_dir: Path) -> None:
         return
 
 
+# A model folder's subfolder per format (`download --into`): every variant of
+# one model under one folder, which is then their group.
+_FORMAT_DIRS = {"gguf": "gguf", "checkpoint": "checkpoint", "cv": "cv"}
+
+
+# A bundle's or an import's format → the subfolder it goes to.
+_FORMAT_KIND = {"gguf": "gguf", "hf": "checkpoint", "cv": "cv"}
+
+
+def _check_into(into: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", into):
+        raise click.BadParameter("a model folder's name: letters, digits, '.', '_', '-'",
+                                 param_hint="--into")
+
+
+def _download_dir(repo_id: str, subdir: str | None, into: str | None, kind: str) -> Path:
+    if into:
+        return MODELS_DIR / into / _FORMAT_DIRS[kind]
+    return MODELS_DIR / (subdir or _derive_subdir(repo_id))
+
+
 def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
                   no_draft: bool, subdir: str | None, *, revalidate: bool = False,
-                  target_dir: Path | None = None, hf: bool = False) -> None:
+                  target_dir: Path | None = None, hf: bool = False,
+                  into: str | None = None) -> Path:
     """Shared core for `download` (revalidate=False) and `update` (=True).
 
     Repos holding GGUFs go through the quant picker; anything else (or
@@ -4524,10 +4548,9 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
     names = [s.rfilename for s in info.siblings]
     if not hf and not siblings and any(n.endswith(".onnx") for n in names) and \
             not any(n.endswith(_HF_WEIGHT_SUFFIXES) for n in names):
-        _download_onnx(repo_id, info, target_dir or MODELS_DIR / (subdir or
-                                                                  _derive_subdir(repo_id)),
-                       filename, revalidate=revalidate)
-        return
+        target_dir = target_dir or _download_dir(repo_id, subdir, into, "cv")
+        _download_onnx(repo_id, info, target_dir, filename, revalidate=revalidate)
+        return target_dir
     if hf or not siblings:
         if filename:
             raise click.UsageError("--file only applies to GGUF repos; a Hugging "
@@ -4535,10 +4558,9 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
         if not siblings:
             click.echo(f"No .gguf files in {repo_id} — treating it as a Hugging "
                        "Face checkpoint for vllm.")
-        _snapshot_hf(repo_id, info,
-                     target_dir or MODELS_DIR / (subdir or _derive_subdir(repo_id)),
-                     revalidate=revalidate)
-        return
+        target_dir = target_dir or _download_dir(repo_id, subdir, into, "checkpoint")
+        _snapshot_hf(repo_id, info, target_dir, revalidate=revalidate)
+        return target_dir
 
     mmproj_names = sorted(f for f in siblings if _gguf_kind(local_names[f]) == "mmproj")
     # Drafters may live in an MTP/ subdir (rfilename keeps the path), so match
@@ -4636,7 +4658,7 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
                 chosen_draft = draft_names[0]
 
     if target_dir is None:
-        target_dir = MODELS_DIR / (subdir or _derive_subdir(repo_id))
+        target_dir = _download_dir(repo_id, subdir, into, "gguf")
     target_dir.mkdir(parents=True, exist_ok=True)
     click.echo(f"Target: {target_dir}")
 
@@ -4683,6 +4705,7 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
     for p in sorted(target_dir.iterdir()):
         if p.is_file() and p.name not in (_SOURCE_FILE, labels_mod.FILE):
             click.echo(f"  {p.name}  ({_fmt_size(p.stat().st_size)})")
+    return target_dir
 
 
 @cli.command()
@@ -4703,8 +4726,13 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
 @click.option("--label", "with_labels", multiple=True, metavar="LABEL",
               help="Give the model this label besides the detected ones, without the "
                    "checklist (repeatable).")
+@click.option("--into", "into", default=None, metavar="MODEL-FOLDER",
+              help="Put it in this model folder, in a subfolder for its format: gguf/, "
+                   "checkpoint/ (vllm, decider, diffusers) or cv/. Every variant in one "
+                   "model folder shares its group, e.g. --into inkling-2-mini.")
 def download(repo_id: str, filename: str | None, no_mmproj: bool, no_draft: bool,
-             subdir: str | None, hf: bool, with_labels: tuple[str, ...]) -> None:
+             subdir: str | None, hf: bool, with_labels: tuple[str, ...],
+             into: str | None) -> None:
     """Download a model from a Hugging Face REPO_ID into MODELS_DIR.
 
     GGUF repos: pick a quant (served by llama-server).
@@ -4728,8 +4756,12 @@ def download(repo_id: str, filename: str | None, no_mmproj: bool, no_draft: bool
     """
     _require_online("download")
     extra = [labels_mod.check_name(x) for x in with_labels]
-    _run_download(repo_id, filename, no_mmproj, no_draft, subdir, hf=hf)
-    _label_download(MODELS_DIR / (subdir or _derive_subdir(repo_id)), extra)
+    if into is not None:
+        if subdir:
+            raise click.UsageError("--into and --subdir both pick the folder; use one.")
+        _check_into(into)
+    folder = _run_download(repo_id, filename, no_mmproj, no_draft, subdir, hf=hf, into=into)
+    _label_download(folder, extra)
 
 
 def _label_download(folder: Path, extra: list[str]) -> None:
@@ -4828,12 +4860,33 @@ def update(target: str | None, filename: str | None, no_mmproj: bool,
 
 # ------------------------------------------------------------- apply --
 
+def _key(model: str, specs: dict) -> str | None:
+    """A model name as a key: the key itself, or a directory model's name
+    before 1.24 (said once on stderr)."""
+    key, note = registry.resolve_key(model, specs)
+    if note:
+        click.echo(note, err=True)
+    return key
+
+
 def _model_key(model: str, specs: dict) -> str | None:
-    """A serving file's ``model``: a model key, or a folder under MODELS_DIR."""
-    if model in specs:
-        return model
-    hits = [k for k, s in specs.items()
-            if (s.model_path if s.model_path.is_dir() else s.model_path.parent).name == model]
+    """A serving file's ``model``: a model key, or a model folder under
+    MODELS_DIR (its top folder, or the folder holding the files) when it
+    holds exactly one model."""
+    key = _key(model, specs)
+    if key is not None:
+        return key
+    base = MODELS_DIR.resolve()
+
+    def folders(s) -> set[str]:
+        own = s.model_path if s.model_path.is_dir() else s.model_path.parent
+        names = {own.name}
+        try:
+            names.add(own.resolve().relative_to(base).parts[0])
+        except (ValueError, IndexError):
+            pass
+        return names
+    hits = [k for k, s in specs.items() if model in folders(s)]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -5271,13 +5324,17 @@ def _import_plan(source: Path, name: str, onnx: Path | None) -> tuple[str, dict[
 @click.option("--onnx", "onnx_file", default=None,
               type=click.Path(exists=True, dir_okay=False, path_type=Path),
               help="The ONNX graph to serve, when SOURCE holds several.")
+@click.option("--into", "into", default=None, metavar="MODEL-FOLDER",
+              help="Put it in this model folder, in a subfolder for its format (gguf/, "
+                   "checkpoint/ or cv/), next to the model's other variants; they share "
+                   "the folder's group.")
 @click.option("--replace", is_flag=True, default=False,
               help="Replace an existing model of that name (refused while it's served).")
 @click.option("--json", "as_json", is_flag=True, default=False,
               help="Print one JSON result on stdout.")
 def import_cmd(source: Path, name: str | None, license_: str | None, version: str | None,
                base_model: str | None, task: str | None, onnx_file: Path | None,
-               replace: bool, as_json: bool) -> None:
+               into: str | None, replace: bool, as_json: bool) -> None:
     """Import a fine-tune from a local folder or file into MODELS_DIR.
 
     SOURCE is a CV model (a folder with an ONNX graph, and M0's spec.toml,
@@ -5312,6 +5369,9 @@ def import_cmd(source: Path, name: str | None, license_: str | None, version: st
     if card is not None and fmt == "cv":
         files.setdefault(card.name, card)
     target = MODELS_DIR / name
+    if into is not None:
+        _check_into(into)
+        target = MODELS_DIR / into / _FORMAT_DIRS[_FORMAT_KIND[fmt]]
     if target.exists():
         if not replace:
             raise click.UsageError(f"{target} exists; pass --replace, or import this "
@@ -5347,6 +5407,7 @@ def import_cmd(source: Path, name: str | None, license_: str | None, version: st
             {k: v for k, v in record.items() if v is not None}, indent=2) + "\n")
         if target.exists():
             shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tmp, target)
     except (OSError, cv.CVError) as e:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -5372,14 +5433,18 @@ def import_cmd(source: Path, name: str | None, license_: str | None, version: st
 @click.option("--name", default=None,
               help="Folder under MODELS_DIR (default: the manifest's name). Install "
                    "versions side by side, e.g. --name qwen3.5-9b-2026.10.1.")
+@click.option("--into", "into", default=None, metavar="MODEL-FOLDER",
+              help="Put it in this model folder, in a subfolder for its format (gguf/, "
+                   "checkpoint/ or cv/), next to the model's other variants; they share "
+                   "the folder's group.")
 @click.option("--replace", is_flag=True, default=False,
               help="Replace an existing folder of that name (refused while it's served).")
 @click.option("--plain-http", is_flag=True, default=False,
               help="oci:// only: talk HTTP to the registry (a local zot without TLS).")
 @click.option("--json", "as_json", is_flag=True, default=False,
               help="Print one JSON result on stdout; messages go to stderr.")
-def install_cmd(source: str, name: str | None, replace: bool, plain_http: bool,
-                as_json: bool) -> None:
+def install_cmd(source: str, name: str | None, into: str | None, replace: bool,
+                plain_http: bool, as_json: bool) -> None:
     """Install a model bundle into MODELS_DIR, verifying every file.
 
     SOURCE is a bundle directory (holding llmctl-manifest.json) or
@@ -5407,7 +5472,16 @@ def install_cmd(source: str, name: str | None, replace: bool, plain_http: bool,
             if not src_dir.is_dir():
                 raise bundle.BadManifest(f"{source} is not a directory or an oci:// ref")
             move = False
-        result = bundle.install(src_dir, MODELS_DIR, name=name, replace=replace,
+        models_dir = MODELS_DIR
+        if into is not None:
+            # The bundle goes to <into>/<format folder>; --name doesn't apply.
+            _check_into(into)
+            if name:
+                raise click.UsageError("--into names the folder; --name doesn't apply with it.")
+            fmt = bundle.load_manifest(src_dir).model["format"]
+            models_dir, name = MODELS_DIR / into, _FORMAT_DIRS[_FORMAT_KIND[fmt]]
+            models_dir.mkdir(parents=True, exist_ok=True)
+        result = bundle.install(src_dir, models_dir, name=name, replace=replace,
                                 served=served, move=move, progress=_progress(as_json))
     except bundle.BundleError as e:
         _bundle_fail(e, as_json)
@@ -5569,6 +5643,17 @@ def cache_export(name: str, bundle_dir: Path, path_in_bundle: str,
 _FOLDER_LEFTOVERS = {_SOURCE_FILE, bundle.INSTALLED_MANIFEST, ".cache"}
 
 
+def _model_family(model_path: Path) -> Path | None:
+    """The model folder right under MODELS_DIR that holds ``model_path``
+    (None when it sits in MODELS_DIR itself or outside it)."""
+    base = MODELS_DIR.resolve()
+    try:
+        rel = Path(model_path).resolve().relative_to(base)
+    except ValueError:
+        return None
+    return base / rel.parts[0] if len(rel.parts) > 1 else None
+
+
 def _removal_plan(spec: ModelSpec) -> list[Path]:
     """Paths to delete for ``spec``: the checkpoint dir (vllm), or the GGUF
     plus companions (mmproj / drafter) when no other base GGUF in its folder
@@ -5604,19 +5689,23 @@ def rm(model: str | None, yes: bool) -> None:
         raise click.UsageError("No models found on disk.")
     if not model:
         model = _pick_model_interactively(specs, "Select a model to delete:")
+    model = _key(model, specs) or model
     if model not in specs:
         available = "\n  ".join(specs)
         raise click.BadArgumentUsage(
             f"Unknown model '{model}'. Available:\n  {available}")
     spec = specs[model]
-
-    running = [p for p in proc.list_running()
-               if Path(p.model_path).resolve() == spec.model_path.resolve()]
+    paths = _removal_plan(spec)
+    # Anything running from what would be deleted: this model, or (deleting a
+    # folder) another one inside it.
+    gone = [p.resolve() for p in paths]
+    running = [p for p in proc.list_running() if p.model_path and any(
+        Path(p.model_path).resolve() == g or Path(p.model_path).resolve().is_relative_to(g)
+        for g in gone)]
     if running:
         names = ", ".join(f"{p.name} (pid {p.pid})" for p in running)
         raise click.UsageError(f"'{model}' is running: {names}. `llmctl stop` it first.")
 
-    paths = _removal_plan(spec)
     base = MODELS_DIR.resolve()
     for p in paths:
         # Never reach outside the models dir (e.g. through a symlinked folder).
@@ -5637,6 +5726,13 @@ def rm(model: str | None, yes: bool) -> None:
             shutil.rmtree(p)
         else:
             p.unlink()
+    # The model folder (inkling-2-mini/ around gguf/, checkpoint/) once its
+    # last variant is gone.
+    family = _model_family(spec.model_path)
+    if family is not None and family.is_dir() and \
+            {e.name for e in family.iterdir()} <= _FOLDER_LEFTOVERS:
+        shutil.rmtree(family)
+        click.echo(f"Removed the empty model folder {family}/")
     for s in proc.autostart_list():
         if Path(s.model_path).resolve() == spec.model_path.resolve():
             proc.autostart_remove(s.name)

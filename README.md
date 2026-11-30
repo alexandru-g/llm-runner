@@ -517,6 +517,28 @@ its own folder, with its `mmproj` and/or drafter alongside. A GGUF whose name
 contains `mtp`, `-assistant`, `-draft`, or `-eagle` is treated as a drafter for
 its sibling base model, not as a model in its own right.
 
+**Several formats of one model (1.24).** Give the model one folder and each
+format a subfolder; the top folder is the group every variant joins:
+
+```
+$MODELS_DIR/inkling-2-mini/          ← group inkling-2-mini
+├── gguf/          Inkling-2-Mini-UD-Q4_K_XL.gguf, mmproj-F16.gguf, dspark-…gguf
+├── checkpoint/    config.json, *.safetensors, mtp.safetensors   (vllm/sglang)
+└── cv/            an ONNX model                                  (onnx/triton)
+```
+
+`llmctl download REPO --into inkling-2-mini` (and `import`/`install --into`)
+puts a GGUF repo in `gguf/`, a checkpoint (vllm, decider, diffusers) in
+`checkpoint/` and an ONNX model in `cv/`. GGUFs keep their file names as ids
+(`inkling-2-mini-ud-q4_k_xl`); a directory model inside a model folder is
+named by its path (`inkling-2-mini-checkpoint`), so every model's
+`checkpoint/` differs. The old layout (GGUFs right in the model folder) is
+the same group as before, and the two can mix. Each format keeps its own
+download record, labels, `generation_config.json` and caches; `llmctl rm`
+deletes one format's subfolder, then the model folder when it's empty, and
+refuses while anything inside it is running. Don't put two formats in one
+folder: they'd share and overwrite all of that.
+
 ### Reuse an existing collection
 
 ```bash

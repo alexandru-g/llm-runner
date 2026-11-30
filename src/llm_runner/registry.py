@@ -257,7 +257,7 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
     for p in candidates:
         by_key.setdefault(p.stem.lower(), []).append(p)
     for d in hf_dirs:
-        by_key.setdefault(d.name.lower(), []).append(d)
+        by_key.setdefault(dir_key(d, base), []).append(d)
 
     specs: dict[str, ModelSpec] = {}
     for stem, paths in by_key.items():
@@ -287,19 +287,53 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
     return dict(sorted(specs.items()))
 
 
+def dir_key(d: Path, base: Path) -> str:
+    """A directory model's key: its folder's name, or for one inside a model
+    folder (``inkling-2-mini/checkpoint``) the path joined by '-'
+    (``inkling-2-mini-checkpoint``), so every model's ``checkpoint/`` differs."""
+    try:
+        rel = d.resolve().relative_to(base.resolve())
+    except ValueError:
+        return d.name.lower()
+    return "-".join(part.lower() for part in rel.parts) or d.name.lower()
+
+
 def default_group(model_path: Path, models_dir: Path | None = None) -> str:
-    """The group a model joins by default: its folder under MODELS_DIR, which
-    by the layout convention holds the quants of one model
-    (``gemma-4-26b-a4b-it/…-Q4_K_M.gguf`` and ``…-Q8_0.gguf``). "" for a GGUF
-    directly in MODELS_DIR, or a checkpoint directory (its name is its key)."""
+    """The group a model joins by default: the top folder under MODELS_DIR,
+    which by the layout convention holds the variants of one model, as files
+    (``gemma-4-26b-a4b-it/…-Q4_K_M.gguf``, ``…-Q8_0.gguf``) or as one subfolder
+    per format (``inkling-2-mini/gguf/…``, ``inkling-2-mini/checkpoint/``,
+    ``…/cv/``). "" for a model right in MODELS_DIR: a GGUF there has no
+    folder, and a top-level directory model's name is its key."""
     base = (models_dir or MODELS_DIR).resolve()
-    path = Path(model_path)
-    if path.is_dir() or path.suffix != ".gguf":
+    path = Path(model_path).resolve()
+    if not path.is_relative_to(base) or path == base:
         return ""
-    folder = path.resolve().parent
-    if folder == base or not folder.is_relative_to(base):
+    rel = path.relative_to(base).parts
+    if len(rel) < 2:
         return ""
-    return folder.name.lower()
+    return rel[0].lower()
+
+
+def legacy_keys(specs: dict) -> dict[str, str]:
+    """``{bare folder name: key}`` for directory models inside a model folder,
+    whose key before 1.24 was their folder's own name (``hf-text`` is now
+    ``winnow-12b-hf-text``), so the old name keeps working."""
+    out: dict[str, list[str]] = {}
+    for key, spec in specs.items():
+        if spec.model_path.is_dir() and key != spec.model_path.name.lower():
+            out.setdefault(spec.model_path.name.lower(), []).append(key)
+    return {old: keys[0] for old, keys in out.items() if len(keys) == 1 and old not in specs}
+
+
+def resolve_key(name: str, specs: dict) -> tuple[str | None, str | None]:
+    """``(key, note)`` for a model name: a key as is, an old name with a note."""
+    if name in specs:
+        return name, None
+    new = legacy_keys(specs).get(name.lower())
+    if new:
+        return new, f"note: '{name}' is now '{new}' (the model folder is part of its name)"
+    return None, None
 
 
 def split_groups(group: str | None) -> list[str]:
