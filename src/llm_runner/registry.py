@@ -262,7 +262,7 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
     specs: dict[str, ModelSpec] = {}
     for stem, paths in by_key.items():
         for p in paths:
-            key = stem if len(paths) == 1 else f"{p.parent.name.lower()}/{stem}"
+            key = stem if len(paths) == 1 else f"{_owner(p, base)}/{stem}"
             if p.is_dir():
                 backend = backends.infer_backend(p)
                 cv_model = backend == backends.ONNX
@@ -285,6 +285,16 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
                     decision=backends.is_decision_model(p),
                 )
     return dict(sorted(specs.items()))
+
+
+def _owner(p: Path, base: Path) -> str:
+    """What tells two same-named models apart: the model folder holding the
+    file (``qwen3.5-4b`` for ``qwen3.5-4b/gguf/x.gguf``, not ``gguf``)."""
+    try:
+        rel = p.resolve().relative_to(base.resolve()).parts
+    except ValueError:
+        return p.parent.name.lower()
+    return (rel[0] if len(rel) > 1 else p.parent.name).lower()
 
 
 def dir_key(d: Path, base: Path) -> str:
