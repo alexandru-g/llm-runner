@@ -1758,7 +1758,7 @@ the host's CUDA. `llmctl setup` handles all of it on an Orin with JetPack 6:
 ```bash
 llmctl setup vllm                  # vLLM 0.33 as a uv tool
 llmctl setup omni                  # vLLM-Omni 0.32 in ~/.venvs/vllm-omni
-llmctl setup vllm --runtime docker # or vLLM in a container, built on the Orin
+llmctl setup vllm --runtime docker # or a vLLM nightly in a container, built on the Orin
 ```
 
 Each one unpacks the package under `~/.local/share/llm-runner/cuda-compat-orin`
@@ -1769,8 +1769,10 @@ libraries on `LD_LIBRARY_PATH` for vLLM and Omni only. llama.cpp and everything
 else keep the host's CUDA 12.6.
 
 The container route builds `llmctl/vllm-orin:<version>` from the Dockerfile
-shipped with llmctl (about 8 minutes, a 14.7 GB image) and pins the runtime to it
-by ID. There's no published image that runs on an Orin. An offline host can use
+shipped with llmctl (about 6 minutes; it downloads prebuilt wheels) and pins the
+runtime to it by ID. Since 1.28 the image runs a vLLM nightly (commit 09cfb1a6,
+from that commit's own wheel index) rather than the host's 0.33, for models only
+vLLM main serves, such as Inkling 2's official checkpoint. There's no published image that runs on an Orin. An offline host can use
 `--find-links DIR` for the host install, with the wheels and the `.deb` in `DIR`.
 Omni has no container runtime.
 

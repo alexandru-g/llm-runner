@@ -177,9 +177,10 @@ def image_status(backend: str, state_dir: Path, configured: dict) -> Status:
     if built and (not ref or ref.split("@")[0] == built["tag"].split(":")[0]):
         found = images.local_image(ref, state_dir) if ref and containers.docker_bin() else None
         if found is None:
-            return Status(backend, "missing", tested=pin["version"],
+            return Status(backend, "missing", tested=built.get("vllm", pin["version"]),
                           note=f"llmctl setup {backend} --runtime docker")
-        return Status(backend, "ok", pin["version"], pin["version"], built["tag"])
+        version = built.get("vllm", pin["version"])
+        return Status(backend, "ok", version, version, built["tag"])
     entry = containers.expected_images().get(containers.image_key(backend)) or {}
     if not ref:
         return Status(backend, "missing", note="no image in images.json")
@@ -370,8 +371,11 @@ def _plan_built_image(backend: str, pin: dict, state_dir: Path, cfg: dict,
     tag = built["tag"]
     steps = []
     if upgrade or containers.inspect_image(tag) is None:
-        args = {"VLLM_VERSION": pin["version"], "UV_VERSION": built["uv"],
-                "COMPAT_URL": c["url"], "COMPAT_SHA256": c["sha256"]}
+        # The image may run a newer vLLM than the host tool (a nightly, from
+        # its own per-commit wheel index), e.g. for a model only main serves.
+        args = {"VLLM_VERSION": built.get("vllm", pin["version"]), "UV_VERSION": built["uv"],
+                "COMPAT_URL": c["url"], "COMPAT_SHA256": c["sha256"],
+                **({"VLLM_INDEX": built["index"]} if built.get("index") else {})}
         steps.append(Step(f"build {tag} here (about 8 minutes; downloads about 10 GB)",
                           [containers.docker_bin(), "build", "-t", tag,
                            *[a for k, v in args.items() for a in ("--build-arg", f"{k}={v}")],

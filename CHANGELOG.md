@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The Orin's vLLM image runs a vLLM nightly:** `llmctl/vllm-orin` is now
+  built from vLLM commit 09cfb1a6 (0.34.1rc1.dev389), taken from that
+  commit's own wheel index on wheels.vllm.ai, so the build stays
+  reproducible. It serves models 0.33 can't, such as Inkling 2's official
+  checkpoint (`Inkling2LoopForConditionalGeneration`). The host install on
+  the Orin stays vLLM 0.33. `llmctl setup vllm --runtime docker --upgrade`
+  builds the new image; the 0.33 image is left in place.
+
 ## [1.27.0] - 2026-11-30
 
 ### Added

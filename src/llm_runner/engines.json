@@ -23,7 +23,9 @@
         "packages": ["vllm==0.33.0"],
         "with": [],
         "version": "0.33.0",
-        "image": {"tag": "llmctl/vllm-orin:0.33.0", "dockerfile": "vllm-orin", "uv": "0.12.17"}
+        "image": {"tag": "llmctl/vllm-orin:0.34.1rc1.dev389-g09cfb1a60", "dockerfile": "vllm-orin",
+                  "uv": "0.12.17", "vllm": "0.34.1rc1.dev389+g09cfb1a60",
+                  "index": "https://wheels.vllm.ai/09cfb1a6033f453bbb666fe01eb94127b5965b32/"}
       }
     },
     "sglang": {
