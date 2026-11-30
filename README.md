@@ -969,7 +969,9 @@ counts) and a compute buffer; a DFlash/DSpark drafter's per-token cost and
 the compute buffer are calibrated against measured servers, about ±3%. vllm
 and sglang take their `--gpu-mem` share. `--json` gives `mib`, `parts`,
 `context`, `slots`, `kv_type`, `layout`, `free_mib`, `total_mib`,
-`fits_now` and `fits_empty`.
+`fits_now` and `fits_empty`, plus `run_args` (the resolved launch, as
+`ps --json` shows it) and `binary` (the llama-server it would run), to start
+exactly this launch later.
 
 ### Fitting large models into limited VRAM
 
