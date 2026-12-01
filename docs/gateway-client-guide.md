@@ -1,15 +1,20 @@
 # Calling models through the llmctl gateway
 
-This guide is for code (or an agent) that calls local models. It explains how
-to move from one base URL per model (`http://host:8080/v1`,
-`http://host:8081/v1`, ...) to the single gateway, which reaches every running
-model on every machine in the cluster.
+This guide is for code (or an agent) that calls local models through llmctl:
+how to reach them, find and name them, what they can do, how to get one
+started, and how to handle errors in a client that runs for a long time. One
+gateway per machine reaches every running model on every machine in the
+cluster.
 
 ## The short version
 
 - **One base URL:** `http://<machine>:9000/v1`. Any machine works:
   - `lab` (192.168.8.213) is always on and a good default;
-  - `pc` (192.168.8.232) and `orin` (192.168.8.115) work too.
+  - `ws` (192.168.8.232, hostname `pc`; the RTX 4090) and `orin`
+    (192.168.8.115; a Jetson AGX Orin) work too. Calling the machine that runs
+    the model saves a hop.
+- **The API is OpenAI's:** `/v1/chat/completions`, `/v1/completions`,
+  `/v1/embeddings`, `/v1/responses`, ... Use any OpenAI client.
 - **Discover models:** `GET /v1/models` lists every model running anywhere in
   the cluster.
 - **Pick a model:** put its name in the request's `"model"` field. A model's
@@ -22,6 +27,9 @@ model on every machine in the cluster.
 
 The gateway chooses the machine and forwards the request. The response is the
 model server's own response, streamed through unchanged.
+
+**The gateway never starts a model.** A name that isn't running gets 404
+`model_not_found`. See [Getting a model running](#getting-a-model-running).
 
 ```python
 from openai import OpenAI
@@ -57,12 +65,12 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
   {"id": "gemma-4-26b-a4b-it-ud-q4_k_m", "object": "model", "created": 1791646300,
    "owned_by": "llmctl",
    "llmctl": {
-     "node": "rtx", "local": false, "status": "ready",
+     "node": "ws", "local": false, "status": "ready",
      "api": "openai", "backend": "llama", "group": "gemma-4-26b-a4b-it",
      "context": 4096, "vision": true, "embeddings": false, "decision": false,
      "parallel": 1, "path_prefix": "/m/gemma-4-26b-a4b-it-ud-q4_k_m",
      "nodes": [
-       {"node": "rtx",  "priority": 0, "local": false, "status": "ready", "port": 8080, "context": 4096,  "vision": true},
+       {"node": "ws",   "priority": 0, "local": false, "status": "ready", "port": 8080, "context": 4096,  "vision": true},
        {"node": "orin", "priority": 1, "local": true,  "status": "ready", "port": 8080, "context": 32768, "vision": true}]}},
   {"id": "quyet-1.0-large.q8_0.decide", "llmctl": {"api": "systemone", "decision": true, "...": "..."}}
 ]}
@@ -147,10 +155,77 @@ Each machine receives the request under its own exact id, so vLLM accepts it.
 The response's `model` field is that machine's id. Models launched by llmctl
 older than 0.8 report their GGUF path here until they are restarted.
 
+## Getting a model running
+
+The gateway only routes to models that are already running. A model runs
+because someone started it with `llmctl run` on one machine: the operator (the
+models that are always up), or a development job that serves it for a while.
+
+- **A project's runtime** (its service, pipeline or app) only calls the
+  gateway. It never starts, queues or stops models: it uses the models the
+  operator keeps running, by group or id. If it needs one that isn't kept
+  running, ask the operator to serve it.
+- **Development and testing** may serve a model temporarily, through whatever
+  the machine uses to share its GPU (not a bare `llmctl run`). Such a copy is
+  usually `dedicated` and goes away when the job ends, so nothing in the
+  runtime may depend on it.
+
+Before asking for a model, size it:
+
+```bash
+llmctl list --json                    # the models on disk: key, backend, size, labels
+llmctl run MODEL --ctx-size 65536 --dedicated --estimate --json
+```
+
+`--estimate` resolves the launch exactly as a start would (profile, defaults,
+drafter, slots) and starts nothing. Its JSON has:
+
+- `mib`: the GPU memory the launch takes (llama: from the GGUF's own layout,
+  about ±3%; vLLM/SGLang: their `--gpu-mem` share);
+- `parts`: weights, KV cache, projector, drafter, compute;
+- `context`, `slots`, `kv_type`;
+- `run_args`: the exact `llmctl run` arguments, a profile expanded into its
+  flags, to start exactly this launch later;
+- `binary`: the llama-server build it would run.
+
+Context is cheap on some models and expensive on others (sliding windows,
+loops), so estimate the context you'll use instead of guessing.
+
+A model can stop under you: its job ends, the operator stops it, a bigger job
+takes the GPU, or the machine restarts. Plan for 404 `model_not_found` at any
+time (see [Errors in a long-running client](#errors-in-a-long-running-client)).
+
+## What models can do
+
+`/v1/models` says what each running model can do, in `llmctl.labels` and the
+flags beside them. `llmctl list --json` shows the same labels for models that
+aren't running.
+
+| Need | How | Which models |
+|---|---|---|
+| Chat | `POST /v1/chat/completions` | label `chat` |
+| Tool calls | OpenAI `tools` / `tool_choice` on chat completions; calls come back in `message.tool_calls` with `finish_reason: "tool_calls"` | label `tools`: the chat template takes tools. llama-server parses them with the template; vLLM needs a `--tool-parser` at launch |
+| JSON output | `response_format`: `{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {...}}`; llama-server turns the schema into a grammar | any llama chat model; vLLM through its structured-output backend |
+| Reasoning | Thinking comes back apart from the answer: `message.reasoning_content` from llama-server, `message.reasoning` from recent vLLM (the same names on `delta` when streaming). Read both | label `reasoning`. On llama it follows the chat template (usually on). vLLM needs a `--reasoning-parser` at launch, or the thinking stays in `content` |
+| Reasoning effort | `"chat_template_kwargs": {"reasoning_effort": "low"}` (or `none`, `minimal`, `medium`, `high`, ...) | templates that take it, e.g. Inkling, gpt-oss |
+| Images in | OpenAI content parts `image_url` / `input_image` | `llmctl.vision: true` (label `vision`). Elsewhere you get 400 `vision_unavailable` |
+| Embeddings | `POST /v1/embeddings` | label `embed` (e.g. bge-m3) |
+| Reranking | `POST /v1/rerank` with `model`, `query`, `documents` (the engine's own endpoint) | label `rerank` |
+| Image generation | `POST /v1/images/generations`, `/v1/images/edits` | `api: "images"` (label `image`) |
+| Decisions | `POST /v1/systemone`; see [Decision endpoints](#decision-endpoints-systemone) | `api: "systemone"` (label `decide`) |
+| Computer vision | `/v2/models/<name>/infer` (KServe) | `api: "kserve"` (label `cv`) |
+| Raw llama-server | `/m/<id>/completion`, `/tokenize`, `/props`, `/slots` | llama models |
+
+Labels are set by the operator as well as detected. A label can be removed on
+purpose to keep a model out of label routing (an abliterated model left out of
+`chat`, say) while the model can still do it: call such a model by its exact
+id. Sampling defaults (temperature, top-p, ...) come from the model's
+`generation_config.json` when it has one; a request's own values win.
+
 ## How a machine is chosen
 
 The candidate copies are ordered as in `nodes`: ready first, then the lowest
-priority number (the RTX is 0, the Orin 1), then the machine you asked. The
+priority number (ws is 0, orin 1, lab 9), then the machine you asked. The
 gateway then sends the request:
 
 - **Spill-over.** If every slot of the first copy is busy, the request goes to
@@ -240,6 +315,66 @@ Any other error is the model server's own response, passed through unchanged.
 A `context_exceeded` on a copy with `context_shared` can succeed on retry,
 once the parallel requests finish.
 
+## Errors in a long-running client
+
+Models start and stop, gateways restart for upgrades (a second or two), and
+GPUs get handed to other work. A client that runs for hours should treat
+these as normal:
+
+| What you get | What it means | What to do |
+|---|---|---|
+| 404 `model_not_found` | Not running (stopped, evicted, never started) | Refresh `/v1/models`; wait and retry, or fall back to another model. Don't retry fast |
+| 503 `busy` (header `X-Llmctl-Busy: 1`) | Every slot of every copy is busy | Retry after a short backoff |
+| 503 `model_unavailable` | Configured but not answering: loading, restarting, crashed | Retry after `Retry-After` if sent, else back off |
+| 503 `no_models` | Nothing of that kind runs anywhere | As for 404 |
+| 502 `upstream_unavailable` | No copy answered (an engine or gateway restarting) | Retry with backoff |
+| Connection refused or reset | The gateway itself restarting | Retry after a second or two |
+| 400 `context_exceeded` | Prompt plus answer don't fit `n_ctx` | Trim the history or lower `max_tokens`. With `X-Llmctl-Context-Shared: 1` a retry can work once parallel requests finish |
+| A streamed `data: {"error": …}` event | The model stopped, or the context ran out, mid-reply | The reply is incomplete: retry the whole request |
+| 400 `vision_unavailable`, `model_ambiguous`, `invalid_*` | A mistake in the request | Fix it; retrying won't help |
+
+The gateway itself has no rate limits; how many requests run at once is the
+model's slots (`llmctl.routing.slots`). More wait in the engine's queue.
+
+A starting point in Python:
+
+```python
+import time
+import openai
+
+client = openai.OpenAI(base_url="http://lab:9000/v1", api_key="unused",
+                       max_retries=0, timeout=600)
+RETRY = {404, 502, 503}          # see the table above; everything else is final
+
+def chat(model, messages, tries=8, **kw):
+    for attempt in range(tries):
+        try:
+            return client.chat.completions.create(model=model, messages=messages, **kw)
+        except openai.APIStatusError as e:   # e.code is the gateway's `code`
+            if e.status_code not in RETRY:
+                raise
+            wait = float(e.response.headers.get("Retry-After") or min(60, 2 ** attempt))
+        except (openai.APIConnectionError, openai.APITimeoutError):
+            wait = min(60, 2 ** attempt)
+        time.sleep(wait)
+    raise RuntimeError(f"{model}: still unavailable after {tries} tries")
+```
+
+Log the `X-Llmctl-Node` and `X-Llmctl-Model` headers with each reply
+(`client.chat.completions.with_raw_response.create(...)` gives them): they say
+which copy answered, which matters when results differ.
+
+## Known engine issues
+
+- **Tool schemas with a top-level `oneOf`/`anyOf`** (llama.cpp b11804 up to at
+  least b12818): the parameters beside the combinator are dropped, and calls
+  come back with `{}` arguments. Seen with Qwen3.5/3.8's templates; Gemma has its
+  own parser. Keep each tool's `parameters` a plain object (`type`,
+  `properties`, `required`), without a top-level combinator.
+- **Gemma 4 can lose its answer after a stray `<channel|>`** when launched with
+  thinking forced off; the reply looks complete (`finish_reason: stop`) but
+  is cut short. Details in [known-issues.md](known-issues.md).
+
 ## Don'ts
 
 - Don't send `X-Llmctl-Hop`, `X-Llmctl-Token` or `X-Llmctl-Spill`. They are for
@@ -249,3 +384,8 @@ once the parallel requests finish.
   names.
 - Don't assume the model list is fixed. Models start and stop; refresh
   `/v1/models` when you get `model_not_found`.
+- Don't pick a `dedicated` model from the list unless it's yours: it's
+  someone's test or private copy.
+- Don't change labels, profiles or other models' launches (`llmctl label`,
+  `restart`, `stop`) to suit your client. They're the operator's, and other
+  clients route by them.
