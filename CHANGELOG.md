@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **docs/gateway-client-guide.md is now the client reference:** besides
+  finding, naming and routing, it covers getting a model started and sizing
+  it (`run --estimate --json`; a project's runtime uses only the models the
+  operator keeps running), what models can do (tools, JSON output,
+  reasoning and its effort, vision, embeddings, rerank, images, decisions, CV),
+  a retry policy for long-running clients with a Python starting point, and
+  known engine issues. Machine names updated (ws, orin, lab).
+
 ## [1.28.0] - 2026-11-30
 
 ### Changed
