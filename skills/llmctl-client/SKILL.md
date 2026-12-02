@@ -1,0 +1,75 @@
+---
+name: llmctl-client
+description: Use a local LLM served by llmctl on the home cluster (lab, ws, orin) from any project: chat, tool calls, JSON output, reasoning, embeddings, reranking, image generation, decision or CV models. Use whenever code or an agent needs a locally served model, calls the llmctl gateway (http://lab:9000/v1 or any node's :9000), has to pick or name a model, get one started, size its VRAM or context, or handle its errors (404 model_not_found, 503, context_exceeded). Read it before writing client code against a local model.
+---
+
+# Calling local models through llmctl
+
+The home cluster serves local models with llmctl. Every machine runs a gateway on
+port 9000 that reaches every running model on every machine, with an
+OpenAI-compatible API.
+
+**Read the client guide before writing client code:** `gateway-client-guide.md`,
+next to this file. It is the reference for `/v1/models`, naming, capabilities,
+endpoints, errors and retries, and it is installed together with llmctl, so it
+matches the version that's deployed. This skill adds only the cluster and its rules.
+For decision models, the SystemOne request format is in `systemone-client-guide.md`,
+also next to this file (the guide's link to it points into the llm-runner repo).
+
+## The cluster
+
+| Machine | Address | What it is |
+|---|---|---|
+| lab | 192.168.8.213 | Always on; the cluster registry. The default base URL: `http://lab:9000/v1` |
+| ws | 192.168.8.232 (hostname `pc`) | Workstation, one RTX 4090 (24 GB), shared through the gpuq queue |
+| orin | 192.168.8.115 | Jetson AGX Orin, 64 GB unified memory: big contexts fit, generation is slower |
+
+- No API key on the LAN (any string works as the client's `api_key`).
+- On ws itself, `http://127.0.0.1:9000/v1` saves a hop.
+- What runs changes all the time: always read `GET /v1/models`; don't hardcode
+  models, ports or machines.
+
+## Getting a model you need
+
+Two different situations:
+
+**A project's normal runtime** (its service, pipeline, app or scheduled runs) only
+ever calls the gateway. It never starts, queues or stops models, and never uses
+gpuq. It relies on models the user keeps running:
+- Call them by group or id from `/v1/models` (not `dedicated` ones).
+- If the project needs a model that isn't kept running, or a different context or
+  quant, ask the user to have it served. Say which model, the context, how many
+  parallel requests and on which machine if it matters.
+
+**Development and testing by an agent** (trying a model, evals, tests, a benchmark)
+may get a temporary model on ws through gpuq:
+1. **Look first:** `GET /v1/models`. If it's running and not `dedicated` to someone
+   else, use it.
+2. **Size it:** `llmctl run MODEL --ctx-size N --dedicated --estimate --json` gives
+   the VRAM (`mib`) and the exact `run_args`. `llmctl list --json` lists the models
+   on disk.
+3. **Queue it:** `gpuq serve --vram <mib + ~1G> -- llmctl run MODEL …` (the
+   `gpu-queue` skill has the details). Never run `llmctl run`, llama-server or vLLM
+   yourself on ws. gpuq makes the model `--dedicated`: call it by the exact name
+   `gpuq serve` prints. Stop it (`gpuq stop <job>`) when you're done.
+4. orin and lab aren't self-service even for development: ask the user.
+
+Nothing built for the runtime may depend on a gpuq-served model, its name, or gpuq
+itself. In both cases, expect models to go away (stopped, evicted, restarted) and
+handle 404 `model_not_found` and 503s as the guide's retry table says.
+
+## Rules
+
+- Don't change what other clients rely on: no `llmctl label`, `config`, `apply`,
+  `restart`, `stop`, `pause` or `rm` on models you didn't start, and no edits to
+  llmctl's state or model folders.
+- A model with labels removed (no `chat`/`tools`, say) is kept out of label routing
+  on purpose; call it by exact id, and don't add the labels back.
+- Don't download new models or install engines and llama.cpp builds; ask the user
+  (disks are nearly full).
+- Keep tool schemas flat: no top-level `oneOf`/`anyOf` in a tool's `parameters`
+  (a llama.cpp bug drops the arguments).
+- Don't send `X-Llmctl-*` request headers; they're for gateway-to-gateway calls.
+- If llmctl can't do what you need (a bug, a missing option, a model that won't
+  load or a capability that doesn't work), stop and tell the user what you tried and
+  what you need. Don't work around llmctl by starting engines directly.

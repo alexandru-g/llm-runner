@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **install.sh installs the `llmctl-client` Claude Code skill:** the skill
+  (now in `skills/llmctl-client/`), the gateway client guide and the
+  SystemOne client guide go to
+  `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/llmctl-client/` on every install,
+  so agents on any llmctl machine read the guide for the deployed version.
+  `./install.sh --skill-only` installs just the skill on a machine that only
+  calls the gateway. Release wheelhouses include it too.
+
 ### Changed
 
 - **docs/gateway-client-guide.md is now the client reference:** besides

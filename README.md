@@ -42,7 +42,12 @@ llmctl --help
 ```
 
 `install.sh` also installs `systemone-proxy` (the decision endpoint behind
-`llmctl decide`, from `packages/systemone-proxy`).
+`llmctl decide`, from `packages/systemone-proxy`), and the `llmctl-client`
+Claude Code skill with the client guides into
+`${CLAUDE_CONFIG_DIR:-~/.claude}/skills/llmctl-client/`, so agents on the
+machine know how to call the gateway. Each install overwrites those files;
+edit them in `skills/` and `docs/`. A machine that only calls the gateway gets
+just the skill with `./install.sh --skill-only`.
 
 To upgrade after pulling changes: re-run `./install.sh`. It restarts a running
 gateway on the new code (`llmctl gateway restart`); models keep running, and
@@ -1464,6 +1469,7 @@ freely; `ps`, `show` and `autostart list` report which one each instance uses.
 ### One port for all of them: the gateway
 
 Writing a client? See the [gateway client guide](docs/gateway-client-guide.md).
+Agents get it through the `llmctl-client` skill that `install.sh` installs.
 
 The first `llmctl run` also starts a gateway on port 9000 that serves every
 running model through one OpenAI-compatible base URL. Each model keeps its
