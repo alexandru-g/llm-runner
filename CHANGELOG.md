@@ -9,6 +9,21 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ### Added
 
+- **`run --cpu-moe N|auto` for mixture-of-experts models bigger than the GPU:**
+  keeps the expert weights of the first N layers in system RAM (llama.cpp's
+  `--n-cpu-moe`), with the attention, shared weights and KV cache on the GPU.
+  `auto` picks the fewest layers that fit the free GPU memory, from the
+  estimate and each layer's expert size in the GGUF's tensor index. The
+  `--estimate` (new `cpu_mib`), the fit check and the run menu (**Experts in
+  RAM**) know about it; bundles take `cpu_moe:`. A dense model is refused
+  (use `--n-gpu-layers`).
+- **`llmctl ps` shows how much of a llama model is on the GPU:** a GPU column
+  after RUNTIME (`100%`, or e.g. `40%` with the rest in system RAM), and
+  `placement` (`{gpu_pct, cpu_mib}`) in `ps --json`. It comes from the
+  launch's own options: llama.cpp's `--fit` never moves layers in an llmctl
+  launch, since llmctl always sets `--n-gpu-layers` and `--ctx-size`. The
+  columns before RUNTIME are unchanged.
+
 - **install.sh installs the `llmctl-client` Claude Code skill:** the skill
   (now in `skills/llmctl-client/`), the gateway client guide and the
   SystemOne client guide go to

@@ -141,6 +141,23 @@ def _takes_effort(t: Target) -> bool:
         return False
 
 
+def _cpu_moe_values(t: Target) -> list[tuple[Any, str]]:
+    """``--cpu-moe``: none, auto, and quarter steps of the layers, each with
+    the expert weights it leaves on the GPU."""
+    from llm_runner import estimate
+    per = estimate.experts(t.spec.model_path)
+    if not per:
+        return []
+    n_layers, total = len(per), sum(per)
+    vals: list[tuple[Any, str]] = [(None, "none (every expert on the GPU)"),
+                                   ("auto", "auto (the fewest that fit the free GPU memory)")]
+    for n in sorted({max(1, n_layers * k // 4) for k in (1, 2, 3, 4)}):
+        left = (total - sum(per[:n])) / (1 << 30)
+        vals.append((str(n), f"{n} of {n_layers} layers ({left:.1f} GiB of experts "
+                             "left on the GPU)"))
+    return vals
+
+
 def _reasoning_values(t: Target) -> list[tuple[Any, str]]:
     auto = "model default (off: decision model)" if t.decision else "model default"
     return [(None, auto), (True, "on"), (False, "off")]
@@ -191,6 +208,9 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend not in (OMNI, *CV_BACKENDS)),
     Setting("group_name", "Group", _group_values, lambda t: True,
             custom="Group name (letters, digits, . _ -):"),
+    Setting("cpu_moe", "Experts in RAM", _cpu_moe_values,
+            lambda t: t.backend == LLAMA and bool(_cpu_moe_values(t)),
+            custom="Layers whose experts stay in system RAM (a number, or auto):"),
     Setting("llama_bin", "llama.cpp build", _llama_values,
             lambda t: t.backend == LLAMA and len(_llama_values(t)) > 1),
     Setting("dedicated", "Routing",
@@ -237,8 +257,9 @@ PROFILES: list[Profile] = [
 ]
 RESERVED = {"last", "default"} | {p.name for p in PROFILES}
 # Who the model is and what serves it, not how it runs: profiles neither set
-# nor reset these (``last`` restores them).
-KEEP = {"group_name", "backend", "dedicated", "llama_bin"}
+# nor reset these (``last`` restores them). ``cpu_moe`` is what this machine
+# needs to hold the model at all, so a profile leaves it too.
+KEEP = {"group_name", "backend", "dedicated", "llama_bin", "cpu_moe"}
 
 
 def _load(path) -> dict:

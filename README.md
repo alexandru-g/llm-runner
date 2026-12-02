@@ -1006,6 +1006,32 @@ llmctl run gemma-4-31b-it-q4_k_m --ngl 48
 For a 17 GB Q4 weight file on a 24 GB card, `--kv-quant q8_0 -c 16384`
 (optionally `--no-vision`) is usually enough to fit comfortably.
 
+**Mixture-of-experts models bigger than the GPU: `--cpu-moe` (1.29).** Each
+token reads only a few experts, so a MoE model can keep its expert weights in
+system RAM and the rest (attention, shared weights, the KV cache) on the GPU,
+at a fraction of the speed loss of `--ngl`. `--cpu-moe N` keeps the experts of
+the first N layers in RAM (llama.cpp's `--n-cpu-moe N`); `--cpu-moe auto`
+picks the fewest that fit the free GPU memory, by the estimate, with 512 MiB
+to spare:
+
+```bash
+llmctl run inkling-2-mini-ud-q4_k_xl --cpu-moe auto --ctx-size 16384 --estimate   # what it picks
+llmctl run inkling-2-mini-ud-q4_k_xl --cpu-moe auto --ctx-size 16384
+```
+
+`auto` decides at each start: `llmctl restart`, a rerun or `--profile last`
+pick again for the memory free then, while the supervisor's restarts and
+`llmctl restore` keep the number it chose. It
+moves nothing on a Jetson, whose memory is shared anyway. The run menu has it
+as **Experts in RAM** for MoE models; profiles leave it as it is. A dense
+model has no experts: use `--ngl` there. The fit check and `--estimate` count
+only what stays on the GPU, and `llmctl ps` shows the share of the weights on
+the GPU in its GPU column (`100%`, or `40%` with the rest in RAM).
+
+llmctl always passes `--n-gpu-layers` and `--ctx-size`, so llama.cpp's own
+`--fit` never moves layers by itself: a llama model is all on the GPU, or
+where these options put it, or it fails to start with out-of-memory.
+
 ### Labels
 
 A label says what a model is or can do. llmctl detects these from the files,
@@ -1977,7 +2003,7 @@ Keys: `model`, `port`, `args`, `env`, and the `run` options `backend`,
 `reasoning_parser`, `trust_remote_code`, `reasoning` (`true`/`false`; leave it
 out for the model's default), `sampling`, `embeddings`,
 `no_vision`, `no_mmproj_offload`, `draft`, `no_draft`, `spec_type`, `spec_n_max`,
-`n_gpu_layers`, `kv_unified`, `ctx_checkpoints`, `cache_ram`, `batch_size`,
+`n_gpu_layers`, `cpu_moe` (a number or `auto`), `kv_unified`, `ctx_checkpoints`, `cache_ram`, `batch_size`,
 `ubatch_size`, `restart`, `restart_max`, `owner`.
 
 `decide:` starts the entry's decision endpoint (`<name>.decide`) as

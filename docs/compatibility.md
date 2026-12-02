@@ -48,7 +48,9 @@ against it.
   for llama models `llama_bin` (the launch's own choice or null), `build`
   (e.g. `b12818`, from the running binary), `binary` (its path) and
   `build_on_restart` (the build a restart would run, when it differs; else
-  null). Non-llama rows have nulls.
+  null). Non-llama rows have nulls. Since 1.29 `placement`: for a running
+  llama model `{gpu_pct, cpu_mib}` (the share of its weights on the GPU, and
+  the MiB in system RAM from `--cpu-moe` or `--n-gpu-layers`), else null.
 - (since 1.18) `llmctl list --json` prints `{"models_dir", "models": [...]}`,
   each with `key`, `backend`, `size` (bytes), `last_used` (epoch seconds or
   null), `vision`, `draft`, `decision` and `path`, in the order `--sort` asks.

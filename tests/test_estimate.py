@@ -129,3 +129,4 @@ def test_hf_engines_take_their_share(host, monkeypatch):  # noqa: F811
 
 def test_estimate_runs_remotely():
     control.check_argv(["run", "inkling", "--profile", "last", "--estimate", "--json"])
+

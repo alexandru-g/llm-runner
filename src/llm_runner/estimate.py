@@ -18,6 +18,8 @@ drafter at 32k and 143k, Gemma 4 31B at 32k. Expect about ±3%.
 """
 from __future__ import annotations
 
+import functools
+import re
 from pathlib import Path
 
 from llm_runner import backends
@@ -123,6 +125,13 @@ def llama(cmd: list[str]) -> dict:
     if lay and ngl and ngl.isdigit() and int(ngl) < lay["layers"] + 1:
         share = int(ngl) / (lay["layers"] + 1)
         out["notes"].append(f"{ngl} of {lay['layers'] + 1} layers on the GPU")
+    per = experts(model) if model.is_file() else ()
+    n_cpu = cpu_moe_layers(cmd, len(per)) if per else 0
+    if n_cpu:
+        moved = sum(per[:n_cpu])
+        weights -= moved
+        out["notes"].append(f"the experts of {n_cpu} of {len(per)} layers in system RAM "
+                            f"({moved / (1 << 30):.1f} GiB)")
     out["parts"]["weights"] = weights * share
     if mmproj and "--no-mmproj-offload" not in cmd and Path(mmproj).is_file():
         out["parts"]["projector"] = Path(mmproj).stat().st_size
@@ -148,7 +157,85 @@ def llama(cmd: list[str]) -> dict:
     out["parts"]["compute"] = COMPUTE_MIB * MIB
     out["mib"] = round(sum(out["parts"].values()) / MIB)
     out["parts"] = {k: round(v / MIB) for k, v in out["parts"].items()}
+    if model.is_file() and out["parts"]["weights"] < round(model.stat().st_size / MIB):
+        # Weights left in system RAM (--n-gpu-layers below all, --cpu-moe).
+        out["cpu_mib"] = round(model.stat().st_size / MIB) - out["parts"]["weights"]
     return out
+
+
+# llama.cpp's --n-cpu-moe N keeps these tensors of blocks 0..N-1 in system RAM.
+_EXPERTS = re.compile(r"blk\.(\d+)\.ffn_(up|down|gate|gate_up)_(ch|)exps")
+# What `--cpu-moe auto` leaves free on the GPU beyond the estimate.
+AUTO_MARGIN_MIB = 512
+
+
+@functools.lru_cache(maxsize=32)
+def _experts(path: str, mtime: float) -> tuple[int, ...]:
+    tensors = backends.gguf_tensors(Path(path))
+    per: dict[int, int] = {}
+    for name, size in tensors.items():
+        m = _EXPERTS.match(name)
+        if m:
+            per[int(m.group(1))] = per.get(int(m.group(1)), 0) + size
+    return tuple(per.get(i, 0) for i in range(max(per) + 1)) if per else ()
+
+
+def experts(path: Path) -> tuple[int, ...]:
+    """Bytes of MoE expert weights in each block, by block index (1.29); empty
+    for a dense model (or no GGUF)."""
+    try:
+        return _experts(str(path), path.stat().st_mtime)
+    except OSError:
+        return ()
+
+
+def cpu_moe_layers(cmd: list[str], n_layers: int) -> int:
+    """How many blocks' experts a llama-server command keeps in RAM."""
+    if "--cpu-moe" in cmd or "-cmoe" in cmd:
+        return n_layers
+    n = _flag(cmd, "--n-cpu-moe", "-ncmoe")
+    return min(int(n), n_layers) if n and n.isdigit() else 0
+
+
+def pick_cpu_moe(cmd: list[str], free_mib: int) -> int | None:
+    """``--cpu-moe auto``: the fewest blocks whose experts must go to RAM for
+    the launch (``cmd`` without any) to fit ``free_mib`` with
+    :data:`AUTO_MARGIN_MIB` to spare. None if even all of them aren't enough."""
+    model = Path(_flag(cmd, "--model", "-m") or "")
+    per = experts(model)
+    need = llama(cmd)["mib"] + AUTO_MARGIN_MIB
+    moved = 0
+    for n in range(len(per) + 1):
+        if need - moved / MIB <= free_mib:
+            return n
+        if n < len(per):
+            moved += per[n]
+    return None
+
+
+def placement(cmd: list[str]) -> dict | None:
+    """How much of a llama model's weights its command puts on the GPU (1.29):
+    ``{"gpu_pct", "cpu_mib"}``; None without the GGUF.
+
+    llmctl always passes ``--n-gpu-layers`` and ``--ctx-size``, and llama.cpp's
+    ``--fit`` moves nothing when they're set (it aborts on a user-set layer
+    count), so the command says it exactly: ``--n-gpu-layers`` below all
+    layers, ``--n-cpu-moe``/``--cpu-moe`` for MoE experts."""
+    model = Path(_flag(cmd, "--model", "-m") or "")
+    try:
+        total = model.stat().st_size
+    except OSError:
+        return None
+    if total <= 0:
+        return None
+    cpu = llama(cmd).get("cpu_mib", 0)
+    return {"gpu_pct": 100 if not cpu else min(99, int(100 - 100 * cpu * MIB / total)),
+            "cpu_mib": cpu}
+
+
+def placement_text(p: dict | None) -> str:
+    """``ps``'s GPU column: 100%, 35%, or - (not a host llama model)."""
+    return "-" if p is None else f"{p['gpu_pct']}%"
 
 
 def fits(mib: int, runtime: dict | None) -> dict:

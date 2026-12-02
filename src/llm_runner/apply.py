@@ -54,7 +54,7 @@ class ApplyError(Exception):
         self.problems = problems
 
 
-# key: (`run` option, kind). kind: str, int, float, bool, gpu (str or int),
+# key: (`run` option, kind). kind: str, int, float, bool, gpu (str or int, as a str),
 # dns (a list of addresses, or one "IP[,IP]" string).
 OPTIONS: dict[str, tuple[str, str]] = {
     "backend": ("--backend", "str"),
@@ -85,6 +85,7 @@ OPTIONS: dict[str, tuple[str, str]] = {
     "spec_type": ("--spec-type", "str"),
     "spec_n_max": ("--spec-draft-n-max", "int"),
     "n_gpu_layers": ("--n-gpu-layers", "int"),
+    "cpu_moe": ("--cpu-moe", "gpu"),
     "kv_unified": ("--kv-unified/--no-kv-unified", "bool"),
     "ctx_checkpoints": ("--ctx-checkpoints", "int"),
     "batch_size": ("--batch-size", "int"),

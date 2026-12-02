@@ -597,6 +597,61 @@ def gguf_metadata(path: Path, want) -> dict:
     return out
 
 
+def gguf_tensors(path: Path) -> dict[str, int]:
+    """``{tensor name: bytes in the file}`` from a GGUF's tensor index, in file
+    order (1.29). A tensor's size is the gap to the next one's offset (so it
+    includes alignment padding). Empty if it isn't a GGUF; a split model's
+    first file only lists its own tensors."""
+    import struct
+    skip = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            def read(fmt: str):
+                return struct.unpack(fmt, f.read(struct.calcsize(fmt)))
+
+            def value(t: int):
+                if t == 8:
+                    (n,) = read("<Q")
+                    f.seek(n, 1)
+                elif t == 9:
+                    et, n = read("<IQ")
+                    if et in skip:
+                        f.seek(skip[et] * n, 1)
+                    else:
+                        for _ in range(n):
+                            value(et)
+                else:
+                    f.seek(skip[t], 1)
+
+            if f.read(4) != b"GGUF" or read("<I")[0] < 2:
+                return {}
+            n_tensors, n_kv = read("<QQ")
+            align = 32
+            for _ in range(n_kv):
+                (n,) = read("<Q")
+                key = f.read(n)
+                (t,) = read("<I")
+                if key == b"general.alignment" and t == 4:
+                    (align,) = read("<I")
+                else:
+                    value(t)
+            infos = []
+            for _ in range(n_tensors):
+                (n,) = read("<Q")
+                name = f.read(n).decode("utf-8", "replace")
+                (dims,) = read("<I")
+                f.seek(8 * dims + 4, 1)                 # the shape, then the type
+                (offset,) = read("<Q")
+                infos.append((offset, name))
+            data = -(-f.tell() // align) * align
+    except (OSError, struct.error, KeyError, ValueError):
+        return {}
+    infos.sort()
+    ends = [o for o, _ in infos[1:]] + [size - data]
+    return {name: end - off for (off, name), end in zip(infos, ends)}
+
+
 def gguf_is_noncausal(path: Path) -> bool:
     """A model that attends to the whole prompt at once (``<arch>.attention.causal``
     false, e.g. vllm-d3): llama-server must take each prompt in one batch."""

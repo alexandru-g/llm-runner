@@ -293,7 +293,7 @@ def _require_backend(backend: str) -> str:
 _LLAMA_ONLY_PARAMS = {
     "reasoning": "--reasoning/--no-reasoning", "sampling": "--sampling",
     "reasoning_effort": "--reasoning-effort",
-    "n_gpu_layers": "--n-gpu-layers",
+    "n_gpu_layers": "--n-gpu-layers", "cpu_moe": "--cpu-moe",
     "no_vision": "--no-vision", "no_mmproj_offload": "--no-mmproj-offload",
     "kv_unified": "--kv-unified/--no-kv-unified",
     "cache_ram": "--cache-ram", "ctx_checkpoints": "--ctx-checkpoints",
@@ -1686,6 +1686,11 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 @click.option("--n-gpu-layers", "--ngl", "n_gpu_layers", type=int, default=999,
               help="Layers to offload to GPU (default: all). Lower it to spill "
                    "the rest onto CPU when VRAM is tight (slower, but it fits).")
+@click.option("--cpu-moe", "cpu_moe", default=None, metavar="N|auto",
+              help="MoE models: keep the expert weights of the first N layers in system "
+                   "RAM (llama.cpp's --n-cpu-moe), so a model bigger than the GPU runs. "
+                   "auto picks the fewest that fit the free GPU memory. Slower than all "
+                   "on the GPU; the attention and shared weights stay there.")
 @click.option("--no-vision", is_flag=True, default=False,
               help="Skip the vision projector (mmproj) to free ~1-1.5 GB of VRAM "
                    "on vision models you only use for text.")
@@ -1764,7 +1769,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         reasoning: bool | None, reasoning_effort: str | None, sampling: str,
         kv_quant: str, gpu_mem: float | None, tool_parser: str | None,
         reasoning_parser: str | None, trust_remote_code: bool,
-        n_gpu_layers: int, no_vision: bool, no_mmproj_offload: bool,
+        n_gpu_layers: int, cpu_moe: str | None, no_vision: bool, no_mmproj_offload: bool,
         embeddings: bool | None, pooling: str, batch_size: int | None,
         ubatch_size: int | None, draft_spec: str | None, no_draft: bool,
         spec_type: str | None, spec_n_max: int, n_parallel: int | None,
@@ -2058,6 +2063,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         # does) instead of the GGUF path, so it matches the gateway's /v1/models.
         if not any(a in ("--alias", "-a") for a in extra_args):
             cmd += ["--alias", name]
+        if cpu_moe is not None:
+            cmd += _cpu_moe_args(cpu_moe, cmd, model_path, extra_args, runtime)
         # Decision endpoints never reuse the prompt cache (cache_prompt off), but
         # llama-server still saves up to 32 context checkpoints per slot, each
         # tens to hundreds of MB on a long prompt. That OOM-killed Quyet on the
@@ -2089,7 +2096,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                                run_args=run_args, binary=binary if host_llama else None)
     if backend == LLAMA and not force:
         _fit_check(model_path, mmproj if not no_mmproj_offload else None, draft_path,
-                   n_gpu_layers, runtime)
+                   n_gpu_layers, runtime, cmd=cmd)
     rec = proc.start(name=name, cmd=cmd, port=chosen_port,
                      model_path=str(model_path), run_args=run_args,
                      backend=backend, env=env, group=group, runtime=runtime,
@@ -2212,6 +2219,8 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
         spec = specs.get(r["name"])
         r["run_args"] = list(spec.run_args) if spec is not None and spec.run_args \
             and r["backend"] != GATEWAY else None
+    for r in rows:
+        r["placement"] = _placement(r, launches.get(r["name"]))
     if as_json:
         from llm_runner import gpu
         live_pids = [r["pid"] for r in rows if r["pid"]]
@@ -2236,10 +2245,11 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
     tags = {r["name"]: ",".join(r["labels"]) or "-" for r in rows}
     tag_w = max(6, max(len(t) for t in tags.values()))
     built = {r["name"]: _build_text(r) for r in rows}
+    from llm_runner import estimate as est
     click.echo(f"{'PID':<8} {'PORT':<6} {'BACKEND':<8} {'STARTED':<20} {'NAME':<28} "
-               f"{'STATE':<11} {'RESTARTS':<8} {'OWNER':<10} {'RUNTIME':<{rt_w}} "
+               f"{'STATE':<11} {'RESTARTS':<8} {'OWNER':<10} {'RUNTIME':<{rt_w}} {'GPU':<5} "
                f"{'GROUPS':<{grp_w}} {'LABELS':<{tag_w}} BUILD")
-    click.echo("-" * (127 + rt_w + grp_w + tag_w))
+    click.echo("-" * (133 + rt_w + grp_w + tag_w))
     for r in rows:
         started = (dt.datetime.fromtimestamp(r["started_at"]).strftime("%Y-%m-%d %H:%M:%S")
                    if r["started_at"] else "-")
@@ -2248,11 +2258,16 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
             state += f" ({r['next_restart_in']:.0f}s)"
         click.echo(f"{r['pid'] or '-':<8} {r['port']:<6} {r['backend']:<8} {started:<20} "
                    f"{r['name']:<28} {state:<11} {r['restarts']:<8} {r['owner'] or '-':<10} "
-                   f"{_runtime_label(r['runtime']):<{rt_w}} {grp[r['name']] or '-':<{grp_w}} "
+                   f"{_runtime_label(r['runtime']):<{rt_w}} "
+                   f"{est.placement_text(r.get('placement')):<5} "
+                   f"{grp[r['name']] or '-':<{grp_w}} "
                    f"{tags[r['name']]:<{tag_w}} {built[r['name']]}".rstrip())
     if any(r.get("build_on_restart") for r in rows):
         click.echo("\n→ = a restart moves it to that build (the machine's default, or its "
                    "own --llama-bin). `llmctl llama list` shows the builds.")
+    if any((r.get("placement") or {}).get("cpu_mib") for r in rows):
+        click.echo("\nGPU = the share of the weights on the GPU; the rest are in system RAM "
+                   "(--cpu-moe, --n-gpu-layers), which is slower.")
     gw = _gateway_record()
     if gw:
         click.echo(f"\nAll models: {_gateway_url(gw.port)}  (GET /v1/models lists them)")
@@ -2314,10 +2329,12 @@ def _print_estimate(name: str, backend: str, cmd: list[str], runtime: dict | Non
 
 
 def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
-               n_gpu_layers: int, runtime: dict | None) -> None:
+               n_gpu_layers: int, runtime: dict | None, cmd: list[str] | None = None) -> None:
     """Refuse a llama start whose weights alone exceed the free GPU memory
     (warn when less than 1 GiB would be left for KV cache and buffers). Best
-    effort: no GPU information, or layers kept on the CPU, skips it."""
+    effort: no GPU information, or layers kept on the CPU, skips it. Experts
+    kept in RAM (--cpu-moe) don't count."""
+    from llm_runner import estimate as est
     from llm_runner import gpu
     if n_gpu_layers < 999:
         return
@@ -2327,6 +2344,10 @@ def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
         return
     parts = [("weights", model_path), ("projector", mmproj), ("drafter", draft)]
     sizes = [(what, p.stat().st_size >> 20) for what, p in parts if p is not None and p.exists()]
+    per = est.experts(model_path) if cmd else ()
+    in_ram = sum(per[:est.cpu_moe_layers(cmd, len(per))]) >> 20 if per else 0
+    if in_ram:
+        sizes[0] = ("weights", sizes[0][1] - in_ram)
     need, have = sum(mib for _, mib in sizes), sum(free)
     where = (" (shared with the system)" if seen[0].unified else "") + \
         (f" on GPU {','.join(str(g.index) for g in seen)}" if len(seen) > 1 else "")
@@ -2335,7 +2356,8 @@ def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
         raise click.ClickException(
             f"won't fit: {need / 1024:.1f} GiB to load ({detail}), {have / 1024:.1f} GiB free"
             f"{where}. Free some memory, or use --no-vision, --no-mmproj-offload, --no-draft, "
-            "--n-gpu-layers N or a smaller quant; --force starts it anyway.")
+            + ("--cpu-moe auto, " if est.experts(model_path) else "")
+            + "--n-gpu-layers N or a smaller quant; --force starts it anyway.")
     if need + 1024 > have:
         click.echo(f"warning: tight fit: {need / 1024:.1f} GiB to load ({detail}), "
                    f"{have / 1024:.1f} GiB free{where}; the KV cache and buffers need more.",
@@ -2366,6 +2388,59 @@ def _build_fields(row: dict, launch) -> dict:
     if then and (not now or os.path.realpath(then) != os.path.realpath(now)):
         out["build_on_restart"] = llama_builds.label(then)
     return out
+
+
+def _cpu_moe_args(value: str, cmd: list[str], model_path: Path, extra_args: list[str],
+                  runtime: dict | None) -> list[str]:
+    """`run --cpu-moe N|auto`: the llama-server arguments that keep the experts
+    of the first N layers in system RAM (1.29). auto: the fewest that fit the
+    free GPU memory now, by the estimate; none on shared memory (a Jetson)."""
+    from llm_runner import estimate as est
+    from llm_runner import gpu
+    value = value.strip().lower()
+    if value != "auto" and not value.isdigit():
+        raise click.BadParameter("a number of layers, or auto.", param_hint="--cpu-moe")
+    if any(a in ("--n-cpu-moe", "-ncmoe", "--cpu-moe", "-cmoe") for a in extra_args):
+        raise click.UsageError("--cpu-moe and -X with llama.cpp's own --n-cpu-moe/--cpu-moe "
+                               "set the same thing; use one.")
+    per = est.experts(model_path)
+    if not per:
+        raise click.UsageError(f"{model_path.name} isn't a mixture-of-experts model, so "
+                               "--cpu-moe has nothing to move; --n-gpu-layers N keeps "
+                               "layers in system RAM instead.")
+    if value == "auto":
+        seen = gpu.visible(gpu.gpus(), (runtime or {}).get("gpus"))
+        free = [g.free_mib for g in seen if g.free_mib is not None]
+        if not free or seen[0].unified:
+            why = "shares its memory with the system" if free else "has no GPU information"
+            click.echo(f"--cpu-moe auto: this machine {why}; every expert stays on the GPU.")
+            return []
+        n = est.pick_cpu_moe(cmd, sum(free))
+        if n is None:
+            raise click.ClickException(
+                f"won't fit even with every expert in system RAM: {sum(free):,} MiB free on "
+                "the GPU. Lower --ctx-size, or use --no-vision/--no-draft.")
+    else:
+        n = min(int(value), len(per))
+    if n == 0:
+        if value == "auto":
+            click.echo("--cpu-moe auto: it fits; every expert stays on the GPU.")
+        return []
+    moved = sum(per[:n]) / (1 << 30)
+    click.echo(f"Experts: the first {n} of {len(per)} layers' experts in system RAM "
+               f"({moved:.1f} GiB; llama.cpp --n-cpu-moe {n}).")
+    return ["--n-cpu-moe", str(n)]
+
+
+def _placement(row: dict, launch) -> dict | None:
+    """``ps``'s placement of a running llama model: how much of its weights its
+    command puts on the GPU (estimate.placement). None for other engines and
+    for models that aren't running."""
+    from llm_runner import estimate as est
+    cmd = getattr(launch, "cmd", None)
+    if row.get("backend") != LLAMA or not row.get("pid") or not cmd:
+        return None
+    return est.placement(cmd)
 
 
 def _model_fields(p: proc.RunningProcess) -> dict:
