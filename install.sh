@@ -12,14 +12,47 @@ cd "$REPO_DIR"
 
 # --offline DIR: install from a release wheelhouse (wheels for llm-runner and
 # every dependency), with no package index. Used on air-gapped hosts.
+# --skill-only: install just the Claude Code skill and client guides (below),
+# for a machine that only calls the gateway and doesn't run llmctl.
 OFFLINE_DIR=""
-if [[ "${1:-}" == "--offline" ]]; then
-    [[ -n "${2:-}" && -d "$2" ]] || { echo "usage: $0 [--offline WHEELHOUSE_DIR]" >&2; exit 2; }
-    OFFLINE_DIR="$(cd "$2" && pwd)"
-fi
+SKILL_ONLY=0
+case "${1:-}" in
+    --offline)
+        [[ -n "${2:-}" && -d "$2" ]] || { echo "usage: $0 [--offline WHEELHOUSE_DIR | --skill-only]" >&2; exit 2; }
+        OFFLINE_DIR="$(cd "$2" && pwd)" ;;
+    --skill-only) SKILL_ONLY=1 ;;
+    "") ;;
+    *) echo "usage: $0 [--offline WHEELHOUSE_DIR | --skill-only]" >&2; exit 2 ;;
+esac
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
+
+# The llmctl-client Claude Code skill, with the client guides it points to,
+# copied into the user's skills folder so agents on this machine find them.
+# The installed files are overwritten on every install: edit them in the repo.
+install_client_skill() {
+    local src="$REPO_DIR/skills/llmctl-client"
+    local guide="$REPO_DIR/docs/gateway-client-guide.md"
+    local s1guide="$REPO_DIR/packages/systemone-proxy/docs/client-guide.md"
+    if [[ ! -f "$src/SKILL.md" || ! -f "$guide" ]]; then
+        warn "No llmctl-client skill in $REPO_DIR; skipping it"
+        return 0
+    fi
+    local dest="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/llmctl-client"
+    say "Installing the llmctl-client skill and client guide into $dest"
+    mkdir -p "$dest"
+    cp "$src/SKILL.md" "$dest/SKILL.md"
+    cp "$guide" "$dest/gateway-client-guide.md"
+    if [[ -f "$s1guide" ]]; then
+        cp "$s1guide" "$dest/systemone-client-guide.md"
+    fi
+}
+
+if [[ "$SKILL_ONLY" -eq 1 ]]; then
+    install_client_skill
+    exit 0
+fi
 
 # What to install: this checkout, or (offline) the wheel in the wheelhouse.
 src_args() {  # $1 = package name, $2 = source dir
@@ -99,6 +132,8 @@ else
     "$venv/bin/pip" install --quiet --upgrade "$PROXY_DIR"
     ln -sf "$venv/bin/systemone-proxy" "$HOME/.local/bin/systemone-proxy"
 fi
+
+install_client_skill
 
 if ! command -v llmctl >/dev/null 2>&1; then
     warn "'llmctl' is not on your PATH yet."

@@ -52,6 +52,11 @@ for py in "${PYTHONS[@]}"; do
             --require-hashes -r "$work/requirements.txt" -d "$dir"
         cp "$OUT"/llm_runner-"$VERSION"-py3-none-any.whl "$dir/"
         cp install.sh src/llm_runner/images.json LICENSE "$work/requirements.txt" "$dir/"
+        # The client skill and guides, at the paths install.sh looks for them.
+        mkdir -p "$dir/skills/llmctl-client" "$dir/docs" "$dir/packages/systemone-proxy/docs"
+        cp skills/llmctl-client/SKILL.md "$dir/skills/llmctl-client/"
+        cp docs/gateway-client-guide.md "$dir/docs/"
+        cp packages/systemone-proxy/docs/client-guide.md "$dir/packages/systemone-proxy/docs/"
         cat > "$dir/README.txt" <<EOF
 llm-runner $VERSION offline install (Python $py, $arch)
 
