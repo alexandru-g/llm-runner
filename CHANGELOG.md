@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.31.0] - 2026-12-03
+
 ### Added
 
 - `run --draft builtin` (vllm): draft with the checkpoint's own layers, as its
@@ -852,6 +854,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.31.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.31.0
 [1.30.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.30.0
 [1.29.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.29.0
 [1.28.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.28.0
