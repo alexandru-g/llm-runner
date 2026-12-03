@@ -292,7 +292,6 @@ def _require_backend(backend: str) -> str:
 # dropping it.
 _LLAMA_ONLY_PARAMS = {
     "reasoning": "--reasoning/--no-reasoning", "sampling": "--sampling",
-    "reasoning_effort": "--reasoning-effort",
     "n_gpu_layers": "--n-gpu-layers", "cpu_moe": "--cpu-moe",
     "no_vision": "--no-vision", "no_mmproj_offload": "--no-mmproj-offload",
     "kv_unified": "--kv-unified/--no-kv-unified",
@@ -305,6 +304,9 @@ _HF_ENGINE_PARAMS = {
     "reasoning_parser": "--reasoning-parser",
     "trust_remote_code": "--trust-remote-code",
 }
+# llama-server (--reasoning-effort) and vllm (--default-chat-template-kwargs)
+# both take these; sglang has no server-side default for them.
+_LLAMA_VLLM_PARAMS = {"reasoning_effort": "--reasoning-effort"}
 
 
 # Text-model options an image pipeline has no use for.
@@ -328,6 +330,8 @@ def _warn_foreign_flags(ctx: click.Context, backend: str) -> None:
                   "text-model": _TEXT_MODEL_PARAMS}
     else:
         groups = {hf: _HF_ENGINE_PARAMS} if backend == LLAMA else {LLAMA: _LLAMA_ONLY_PARAMS}
+    if backend not in (LLAMA, VLLM):
+        groups["llama/vllm"] = _LLAMA_VLLM_PARAMS
     for other, foreign in groups.items():
         used = [flag for name, flag in foreign.items()
                 if ctx.get_parameter_source(name) == src]
@@ -1655,8 +1659,10 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               type=click.Choice(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
               default=None,
               help="How hard a model whose chat template takes an effort (e.g. Inkling) "
-                   "thinks by default: llama-server --reasoning-effort. Requests can still "
-                   "set their own (chat_template_kwargs). Default: the template's. llama only.")
+                   "thinks by default: llama-server --reasoning-effort, vllm "
+                   "--default-chat-template-kwargs. Requests can still set their own "
+                   "(reasoning_effort, chat_template_kwargs). Default: the template's. "
+                   "llama and vllm.")
 @click.option("--sampling", type=click.Choice(["model", "server"]), default="model",
               help="Default sampling for requests that don't set their own. model (the "
                    "default): the model's generation_config.json, which `download` saves "
@@ -2001,7 +2007,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             spec_n_max=spec_n_max, tool_parser=tool_parser,
             reasoning_parser=reasoning_parser,
             trust_remote_code=trust_remote_code, host=config_mod.get_bind_host(),
-            extra=extra_args)
+            extra=extra_args,
+            **({"reasoning_effort": _vllm_effort(reasoning_effort, extra_args)}
+               if backend == VLLM else {}))
         if kv_cache_mem is not None:
             cmd += ["--kv-cache-memory-bytes", kv_cache_mem]
         if backend == VLLM and kv_cache_mem is None and "--kv-cache-memory-bytes" not in \
@@ -2388,6 +2396,18 @@ def _build_fields(row: dict, launch) -> dict:
     if then and (not now or os.path.realpath(then) != os.path.realpath(now)):
         out["build_on_restart"] = llama_builds.label(then)
     return out
+
+
+def _vllm_effort(value: str | None, extra_args: list[str]) -> str | None:
+    """``--reasoning-effort`` for vllm, which takes it as a chat-template
+    default. -X's own --default-chat-template-kwargs would replace it (the
+    last one wins), so refuse both rather than drop one quietly."""
+    if value is not None and any(a.split("=", 1)[0] == "--default-chat-template-kwargs"
+                                 for a in extra_args):
+        raise click.UsageError("--reasoning-effort and -X --default-chat-template-kwargs "
+                               "set the same thing; put reasoning_effort in the -X JSON, "
+                               "or use one.")
+    return value
 
 
 def _cpu_moe_args(value: str, cmd: list[str], model_path: Path, extra_args: list[str],

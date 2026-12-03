@@ -837,6 +837,7 @@ def build_vllm_cmd(vllm_bin: str, model_path: Path, *, name: str, port: int,
                    spec_type: str = "draft-mtp", spec_n_max: int = 3,
                    tool_parser: str | None = None,
                    reasoning_parser: str | None = None,
+                   reasoning_effort: str | None = None,
                    trust_remote_code: bool = False,
                    host: str = "0.0.0.0",
                    extra: list[str] | None = None) -> list[str]:
@@ -862,6 +863,12 @@ def build_vllm_cmd(vllm_bin: str, model_path: Path, *, name: str, port: int,
             cmd += ["--enable-auto-tool-choice", "--tool-call-parser", tool_parser]
         if reasoning_parser:
             cmd += ["--reasoning-parser", reasoning_parser]
+        # The effort a template that takes one (Inkling's) thinks with when a
+        # request doesn't say; a request's reasoning_effort or
+        # chat_template_kwargs still wins.
+        if reasoning_effort is not None:
+            cmd += ["--default-chat-template-kwargs",
+                    json.dumps({"reasoning_effort": reasoning_effort}, separators=(",", ":"))]
         spec = _speculative_config(draft_path, spec_type, spec_n_max)
         if spec:
             cmd += ["--speculative-config", json.dumps(spec, separators=(",", ":"))]

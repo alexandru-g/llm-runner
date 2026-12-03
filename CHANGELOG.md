@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `run --reasoning-effort` works on vllm too: it becomes
+  `--default-chat-template-kwargs '{"reasoning_effort":...}'`, the default a
+  template that takes an effort (Inkling's) thinks with; requests can still set
+  their own. The launch menu shows the Reasoning effort row for vllm targets,
+  and serving files' `reasoning_effort` reaches vllm. Combined with `-X
+  --default-chat-template-kwargs` it's refused (vllm would keep only one); on
+  sglang it's ignored with a warning.
+
 ## [1.29.0] - 2026-12-03
 
 ### Added
