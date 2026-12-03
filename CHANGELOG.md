@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `run --draft builtin` (vllm): draft with the checkpoint's own layers, as its
+  `config.json` describes them. MTP layers (Qwen3.5/3.6/3.8, DeepSeek, GLM)
+  become `{"method": "mtp"}`, and Inkling 2's DSpark drafter (`mtp_config`,
+  `mtp.safetensors`) becomes `{"method": "dspark", "model": <the checkpoint>}`
+  with vLLM's required block size (7 for Inkling 2 Mini). The launch menu shows
+  a Drafter row for such checkpoints. Off by default: on orin, Inkling 2 Mini
+  with the drafter wrote code at 36.9 t/s instead of 23.6, but prose and
+  translation came out at 22.6-22.8 t/s instead of 23.6, and random text at 21.5.
+
 ## [1.30.0] - 2026-12-03
 
 ### Added

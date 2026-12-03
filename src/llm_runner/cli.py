@@ -156,6 +156,23 @@ def _build_llama_cmd(model_path: Path, mmproj: Path | None, port: int, ctx_size:
     return cmd
 
 
+def _builtin_draft(model_path: Path, backend: str,
+                   spec_type: str | None) -> tuple[Path, str]:
+    """``--draft builtin``: the checkpoint's own drafter, and vLLM's method
+    for it (``mtp`` or ``dspark``)."""
+    if backend != VLLM:
+        raise click.UsageError("--draft builtin drafts with a checkpoint's own MTP layers "
+                               "on vllm; for llama, a drafter GGUF beside the model is "
+                               "attached on its own, or pass --draft PATH.")
+    method = registry.builtin_drafter(model_path)
+    if method is None:
+        raise click.UsageError(f"{model_path.name} has no drafter of its own (no MTP layers "
+                               "in its config.json); pass one with --draft PATH.")
+    if spec_type is not None and spec_type != method:
+        raise click.UsageError(f"--draft builtin drafts with {method}; drop --spec-type.")
+    return model_path, method
+
+
 def _resolve_draft(draft_spec: str | None, auto_spec: ModelSpec | None,
                    backend: str = LLAMA) -> Path | None:
     """Resolve the speculative drafter (llama ``--model-draft`` / vllm
@@ -1708,7 +1725,8 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
                    "generation (llama-server --model-draft). Accepts a path to "
                    "a GGUF or a registry key. If omitted, a drafter sitting "
                    "beside the model (*-MTP / *-assistant / *-draft) is "
-                   "auto-attached.")
+                   "auto-attached. vllm: 'builtin' drafts with the checkpoint's "
+                   "own MTP layers (Qwen3.5, Inkling 2, DeepSeek, GLM).")
 @click.option("--no-draft", is_flag=True, default=False,
               help="Don't use a speculative drafter even if one is auto-detected "
                    "next to the model.")
@@ -1961,7 +1979,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             click.echo("Ignoring --draft: speculative decoding doesn't apply to "
                        "embedding servers.", err=True)
     elif not no_draft and backend != OMNI and backend not in CV_BACKENDS:
-        draft_path = _resolve_draft(draft_spec, spec, backend)
+        if draft_spec == registry.BUILTIN_DRAFT:
+            draft_path, spec_type = _builtin_draft(model_path, backend, spec_type)
+        else:
+            draft_path = _resolve_draft(draft_spec, spec, backend)
     if spec_type is None:
         spec_type = registry.draft_spec_type(draft_path) if draft_path else "draft-mtp"
 
@@ -2131,7 +2152,11 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     if env:
         click.echo("Env:     " + " ".join(f"{k}={v}" for k, v in env.items()))
     if draft_path:
-        if backend in HF_ENGINES:
+        if backend in HF_ENGINES and draft_spec == registry.BUILTIN_DRAFT:
+            n = ("the drafter's block size" if spec_type == "dspark"
+                 else f"num_speculative_tokens={spec_n_max}")
+            click.echo(f"Speculative drafter: the checkpoint's own ({spec_type}, {n})")
+        elif backend in HF_ENGINES:
             click.echo(f"Speculative drafter: {draft_path.name}  "
                        f"(num_speculative_tokens={spec_n_max})")
         else:

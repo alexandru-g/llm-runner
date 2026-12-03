@@ -78,6 +78,34 @@ def _looks_like_draft(stem: str) -> bool:
     return any(hint in low for hint in _DRAFT_NAME_HINTS)
 
 
+# `run --draft builtin`: draft with the checkpoint's own MTP layers (vllm).
+BUILTIN_DRAFT = "builtin"
+
+
+def builtin_drafter(model_path: Path) -> str | None:
+    """vLLM's speculative method for the drafter a checkpoint carries itself:
+    ``dspark`` for Inkling 2's block drafter (``mtp_config`` with the weights in
+    ``mtp.safetensors``), ``mtp`` for MTP layers (Qwen3.5's
+    ``mtp_num_hidden_layers``, DeepSeek/GLM's ``num_nextn_predict_layers``).
+    None for a GGUF, or a checkpoint without one."""
+    if not model_path.is_dir():
+        return None
+    try:
+        cfg = json.loads((model_path / "config.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("model_type") in ("inkling2", "inkling2_loop") and cfg.get("mtp_config"):
+        return "dspark"
+    for d in (cfg, cfg.get("text_config"), cfg.get("mtp_config")):
+        if isinstance(d, dict) and any(
+                isinstance(d.get(k), int) and d[k] > 0
+                for k in ("mtp_num_hidden_layers", "num_nextn_predict_layers")):
+            return "mtp"
+    return None
+
+
 def draft_spec_type(draft: Path) -> str:
     """llama-server's ``--spec-type`` for a drafter file: a DSpark block
     drafter needs ``draft-dspark``; MTP heads and the rest take ``draft-mtp``."""
