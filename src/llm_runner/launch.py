@@ -35,7 +35,7 @@ from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import process as proc
 from llm_runner.backends import CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LLAMA, OMNI, VLLM
-from llm_runner.registry import (ModelSpec, default_group, generation_config,
+from llm_runner.registry import (ModelSpec, builtin_drafter, default_group, generation_config,
                                  looks_like_embedding_model, sampling_summary)
 
 CHOICES_FILE = proc.STATE_DIR / "launch.json"
@@ -168,6 +168,11 @@ def _sampling_values(t: Target) -> list[tuple[Any, str]]:
             ("server", "llama-server defaults")]
 
 
+def _builtin_drafter(t: Target) -> str | None:
+    """vLLM's method for the checkpoint's own drafter (`--draft builtin`)."""
+    return builtin_drafter(t.spec.model_path)
+
+
 def _draft_title(t: Target) -> str:
     return f"on ({t.spec.draft_path.name})" if t.spec.draft_path else "on"
 
@@ -184,6 +189,11 @@ SETTINGS: list[Setting] = [
     Setting("no_draft", "Drafter",
             lambda t: [(False, _draft_title(t)), (True, "off")],
             lambda t: t.backend in (LLAMA, *HF_ENGINES) and t.spec.has_draft),
+    Setting("draft_spec", "Drafter",
+            lambda t: [(None, "off"),
+                       ("builtin", f"the checkpoint's own ({_builtin_drafter(t)})")],
+            lambda t: t.backend == VLLM and not t.spec.has_draft
+            and _builtin_drafter(t) is not None),
     Setting("reasoning", "Reasoning", _reasoning_values,
             lambda t: t.backend == LLAMA),
     Setting("reasoning_effort", "Reasoning effort",

@@ -1430,10 +1430,23 @@ How the shared `run` flags map:
 | `--embeddings`      | `--embeddings --pooling ...`  | `--runner pooling`                 | `--is-embedding` |
 | `--draft M`         | `--model-draft M`             | `--speculative-config {draft_model}` | `--speculative-algorithm STANDALONE` (`EAGLE`/`EAGLE3` with `--spec-type eagle`/`eagle3`) |
 | `--spec-type mtp`   | —                             | `--speculative-config {mtp}`       | `--speculative-algorithm NEXTN` |
+| `--draft builtin`   | —                             | `--speculative-config {mtp}`, or `{dspark}` from the checkpoint (Inkling 2) | — |
 | `--spec-type ngram` | (llama types)                 | `--speculative-config {ngram}`     | `--speculative-algorithm NGRAM` |
 | `--tool-parser P`   | —                             | `--enable-auto-tool-choice --tool-call-parser P` | `--tool-call-parser P` |
 | `--name X`          | display name only             | also `--served-model-name X`       | also `--served-model-name X` |
 | `-X ARGS` / `-E K=V`| appended / env                | appended / env                     | appended / env |
+
+`--draft builtin` drafts with the checkpoint's own layers, as its
+`config.json` describes them: MTP layers (Qwen3.5/3.6/3.8's
+`mtp_num_hidden_layers`, DeepSeek/GLM's `num_nextn_predict_layers`) become
+`{"method": "mtp"}`, and Inkling 2's block drafter (`mtp_config`, weights in
+`mtp.safetensors`) becomes `{"method": "dspark", "model": <the checkpoint>}`,
+which needs a vLLM with Inkling 2 support (orin's nightly image). The launch
+menu shows a Drafter row for such checkpoints. `--spec-n-max` sets
+`num_speculative_tokens` for MTP layers (default 3); a DSpark drafter drafts its
+own block (Inkling 2 Mini: 7, which vLLM requires). Off by default: whether it
+pays depends on the text. Inkling 2 Mini on orin drafts code at 37 t/s instead
+of 24, but prose and translation run 3-4% slower than without it.
 
 `--gpu-mem`, `--tool-parser`, `--reasoning-parser` and `--trust-remote-code`
 are vllm/sglang-only; `--n-gpu-layers`, `--no-vision`, `--no-mmproj-offload`, `--kv-unified`, `--cache-ram`,

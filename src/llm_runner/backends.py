@@ -882,6 +882,13 @@ def build_vllm_cmd(vllm_bin: str, model_path: Path, *, name: str, port: int,
 def _speculative_config(draft_path: Path | None, spec_type: str,
                         n: int) -> dict | None:
     if draft_path is not None:
+        # The checkpoint's own drafter (run --draft builtin): MTP layers draft
+        # from the target itself; Inkling 2's DSpark weights sit in its folder.
+        if spec_type == "mtp":
+            return {"method": "mtp", "num_speculative_tokens": n}
+        if spec_type == "dspark":
+            # The block size is the checkpoint's (vLLM requires exactly it).
+            return {"method": "dspark", "model": str(draft_path)}
         method = spec_type if spec_type in ("eagle", "eagle3") else "draft_model"
         return {"method": method, "model": str(draft_path),
                 "num_speculative_tokens": n}
