@@ -34,7 +34,7 @@ import click
 from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import process as proc
-from llm_runner.backends import CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LLAMA, OMNI
+from llm_runner.backends import CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LLAMA, OMNI, VLLM
 from llm_runner.registry import (ModelSpec, default_group, generation_config,
                                  looks_like_embedding_model, sampling_summary)
 
@@ -189,7 +189,7 @@ SETTINGS: list[Setting] = [
     Setting("reasoning_effort", "Reasoning effort",
             lambda t: [(None, "model default")] + [
                 (lv, lv) for lv in ("none", "minimal", "low", "medium", "high", "xhigh", "max")],
-            lambda t: t.backend == LLAMA and not t.decision and _takes_effort(t)),
+            lambda t: t.backend in (LLAMA, VLLM) and not t.decision and _takes_effort(t)),
     Setting("sampling", "Sampling", _sampling_values,
             lambda t: t.backend == LLAMA and not t.decision
             and bool(generation_config(t.spec.model_path))),
