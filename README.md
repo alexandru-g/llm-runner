@@ -1381,6 +1381,14 @@ id or group keeps the priority order. Models never evaluated go after
 evaluated ones, so with no evals nothing changes. `label prefer` still comes
 first. The client guide has the details.
 
+**Tool schemas for llama.cpp (1.34).** llama.cpp (b11804 to at least b12977)
+drops a tool's parameters when its schema has a top-level `oneOf`/`anyOf`, and
+the call arrives as `{}`. The gateway reshapes such a schema before a llama.cpp
+model sees it: one object with every alternative's parameters, and a sentence
+in the tool's description naming the sets it may give. `llmctl eval` sends
+tools the same way, so `ss6m-F01` scores what clients get. A client can opt out
+with `X-Llmctl-Tool-Schemas: as-is`.
+
 ### Chatting with a running model
 
 ```bash

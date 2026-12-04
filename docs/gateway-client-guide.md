@@ -429,10 +429,18 @@ which copy answered, which matters when results differ.
 ## Known engine issues
 
 - **Tool schemas with a top-level `oneOf`/`anyOf`** (llama.cpp b11804 up to at
-  least b12818): the parameters beside the combinator are dropped, and calls
-  come back with `{}` arguments. Seen with Qwen3.5/3.8's templates; Gemma has its
-  own parser. Keep each tool's `parameters` a plain object (`type`,
-  `properties`, `required`), without a top-level combinator.
+  least b12977): llama.cpp drops the parameters beside the combinator, and
+  calls come back with `{}` arguments. Seen with Qwen3.5/3.8/4's templates;
+  Gemma has its own parser. Since llmctl 1.34 the gateway reshapes such a
+  schema for a llama.cpp model: the alternatives become one object with all
+  their parameters, what every alternative requires stays required, and the
+  tool's description gets a sentence naming the parameter sets (`Give exactly
+  one of these parameter sets: (run_id, measure); or (series).`). Alternatives
+  that aren't plain objects (a `$ref`, a string) are sent as they are, and
+  nested combinators work anyway. The model may then send a mix the original
+  schema forbids, so check calls against your full schema.
+  `X-Llmctl-Tool-Schemas: as-is` turns the reshaping off for a request.
+  Before 1.34, or with `as-is`, keep each tool's `parameters` a plain object.
 - **Gemma 4 can lose its answer after a stray `<channel|>`** when launched with
   thinking forced off; the reply looks complete (`finish_reason: stop`) but
   is cut short. Details in [known-issues.md](known-issues.md).
