@@ -7,6 +7,33 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Split GGUFs (`…-00001-of-00002.gguf`, …) are one model: `list` shows the set
+  once, keyed without the suffix, with the size of every file; `rm` deletes
+  every file; `--estimate`, the fit check and `ps`'s GPU column count them all.
+  `download` offers a split quant as one entry and fetches every file, and
+  `--file` takes any file of the set or the quant's name alone (`UD-IQ4_XS`).
+- Engrams (Qwen4): the per-layer token embedding table stays in system RAM, as
+  llama.cpp keeps it, so the estimate no longer counts it on the GPU (Gemma's
+  PLE too). `run --engram NAME|PATH` loads another precision of it (llama.cpp's
+  `--ple`), and `download --file engram/…gguf_file` fetches one.
+- `run --engram-in auto|ram|disk`: an engram over 4 GiB is read into RAM at the
+  start (`--lazy-mode off`) when it fits with 16 GiB of free memory to spare,
+  else read from disk as needed; a Jetson always reads it from disk. On ws,
+  Qwen4 decoded prose at 125-128 t/s from RAM and 116-120 from a warm disk cache.
+- `run --draft builtin` on llama: a GGUF with MTP layers
+  (`<arch>.nextn_predict_layers`, Qwen4) drafts with them (`--spec-type
+  draft-mtp`, no drafter file). On ws, Qwen4-35B-A3B UD-IQ4_XS wrote code at
+  167-184 t/s instead of 127, and prose at the same 125-129 t/s.
+
+### Fixed
+
+- The estimate counted the linear-attention layers of a hybrid model (Qwen3.5,
+  Qwen4: `attention.recurrent_layers` or `full_attention_interval`) as if each
+  kept the whole context. They keep a small fixed state, now counted as such:
+  Qwen4-35B-A3B at 64k came out at 22.3 GiB, against 21.5 GiB measured.
+
 ## [1.32.0] - 2026-12-04
 
 ### Added

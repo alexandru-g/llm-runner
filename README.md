@@ -417,6 +417,18 @@ When a repo has such mainline copies of quants, drafters or projectors,
 llmctl download unsloth/Inkling-2-Mini-GGUF     # → Inkling-2-Mini-UD-Q4_K_XL.gguf, …
 ```
 
+A quant split into several files (`…-00001-of-00002.gguf`, `…-00002-of-00002.gguf`)
+is one entry in the picker, with the size of all of them, and `download` fetches
+every file. `llmctl list`, `rm`, `--estimate` and the fit check treat the set as
+one model, keyed without the suffix: `qwen4-35b-a3b-ud-iq4_xs`. `--file` takes any
+file of the set, or the quant's name alone when only one quant has it:
+
+```bash
+llmctl download unsloth/Qwen4-35B-A3B-GGUF --file UD-IQ4_XS --into qwen4-35b-a3b
+llmctl download unsloth/Qwen4-35B-A3B-GGUF --into qwen4-35b-a3b \
+    --file engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file      # another engram table
+```
+
 Skip the picker for scripting with `--file` (the repo path, or the name it is
 saved as):
 
@@ -1030,6 +1042,32 @@ as **Experts in RAM** for MoE models; profiles leave it as it is. A dense
 model has no experts: use `--ngl` there. The fit check and `--estimate` count
 only what stays on the GPU, and `llmctl ps` shows the share of the weights on
 the GPU in its GPU column (`100%`, or `40%` with the rest in RAM).
+
+**Engrams: `--engram` (1.33).** Qwen4 carries an engram: a 20B-parameter
+n-gram embedding table, about 30% of a 4-bit quant, from which each token reads
+only a few rows. llama.cpp keeps it with the input layer in system RAM (and,
+over 4 GiB, reads its rows from disk on demand), so it costs no GPU memory:
+Qwen4-35B-A3B UD-IQ4_XS puts 20.5 GB on the GPU and its 11.5 GB engram in RAM.
+`--estimate`, the fit check and `ps`'s GPU column count it that way. Unsloth ships
+the quant's engram as its last file, and other precisions of it in `engram/`;
+`--engram` loads one of those instead (llama.cpp's `--ple`), by a part of its name
+in the model folder or by path. A better table costs RAM, not VRAM:
+
+```bash
+llmctl run qwen4-35b-a3b-ud-iq4_xs --engram q8_0     # Qwen4-35B-A3B-engram-Q8_0.gguf_file
+```
+
+Where the table lives is `--engram-in`: `ram` reads it in at the start, `disk`
+reads its rows from the GGUF as they're needed (they then stay in the page
+cache while memory allows). `auto`, the default, picks RAM when the table fits
+with 16 GiB of free memory to spare, except on a Jetson, whose memory the GPU
+shares. On ws, Qwen4 wrote prose at 125-128 t/s with the table in RAM and
+116-120 from disk.
+
+Qwen4's GGUF also carries its own MTP layer: `--draft builtin --spec-n-max 2`
+drafts with it (llama.cpp's `--spec-type draft-mtp`, no drafter file, about
+1 GB more VRAM). On ws it wrote code at 167-184 t/s instead of 127; prose stayed
+at 125-129 t/s.
 
 llmctl always passes `--n-gpu-layers` and `--ctx-size`, so llama.cpp's own
 `--fit` never moves layers by itself: a llama model is all on the GPU, or

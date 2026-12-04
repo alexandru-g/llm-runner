@@ -53,7 +53,10 @@ def layout(path: Path) -> dict | None:
                                 ".attention.value_length", ".attention.key_length_swa",
                                 ".attention.value_length_swa", ".attention.sliding_window",
                                 ".attention.sliding_window_pattern",
-                                ".attention.shared_kv_layers", ".target_layers")))
+                                ".attention.shared_kv_layers", ".target_layers",
+                                ".attention.recurrent_layers", ".full_attention_interval",
+                                ".ssm.conv_kernel", ".ssm.state_size", ".ssm.group_count",
+                                ".ssm.inner_size")))
     arch = meta.get("general.architecture")
     if not arch:
         return None
@@ -76,8 +79,25 @@ def layout(path: Path) -> dict | None:
         swa = [(i + 1) % pattern != 0 for i in range(n)]
     else:
         swa = [False] * n          # no pattern: every layer attends to the whole context
-    return {"arch": arch, "layers": n, "embd": embd, "kv_heads": _per_layer(
-                get("attention.head_count_kv", heads[0]), n),
+    kv_heads = _per_layer(get("attention.head_count_kv", heads[0]), n)
+    # A hybrid (Qwen3.5/3.6, Qwen4): its linear-attention layers keep a small
+    # fixed state instead of a KV cache. The GGUF flags them, or says every
+    # Nth layer is a full-attention one.
+    recurrent = get("attention.recurrent_layers")
+    interval = get("full_attention_interval")
+    if isinstance(recurrent, list) and len(recurrent) == n:
+        rec = [bool(x) for x in recurrent]
+    elif isinstance(interval, int) and interval > 1 and get("ssm.state_size"):
+        rec = [(i + 1) % interval != 0 for i in range(n)]
+    else:
+        rec = [False] * n
+    kv_heads = [0 if r else h for h, r in zip(kv_heads, rec)]
+    inner, state = get("ssm.inner_size") or 0, get("ssm.state_size") or 0
+    groups, conv = get("ssm.group_count") or 1, get("ssm.conv_kernel") or 0
+    # f32 per sequence: the recurrent state, and the convolution's last tokens.
+    state_bytes = 4 * (inner * state + max(conv - 1, 0) * (inner + 2 * groups * state))
+    return {"arch": arch, "layers": n, "embd": embd, "kv_heads": kv_heads,
+            "recurrent_layers": sum(rec), "recurrent_state": state_bytes * sum(rec),
             "k": k_full, "v": v_full,
             "k_swa": get("attention.key_length_swa") or k_full,
             "v_swa": get("attention.value_length_swa") or v_full,
@@ -120,8 +140,14 @@ def llama(cmd: list[str]) -> dict:
     out: dict = {"context": ctx, "slots": slots, "kv_type": k_type if k_type == v_type
                  else f"{k_type}/{v_type}", "parts": {}, "notes": []}
     lay = layout(model) if model.is_file() else None
-    weights = model.stat().st_size if model.is_file() else 0
+    files = [f for f in model_files(cmd) if f.is_file()] if model.is_file() else []
+    total = sum(f.stat().st_size for f in files)
+    weights = total
     share = 1.0
+    if files and engram_in_ram(cmd) and (eb := engram_bytes(files)):
+        weights -= eb
+        out["notes"].append(f"the per-layer embedding table (engram) in system RAM "
+                            f"({eb / (1 << 30):.1f} GiB)")
     if lay and ngl and ngl.isdigit() and int(ngl) < lay["layers"] + 1:
         share = int(ngl) / (lay["layers"] + 1)
         out["notes"].append(f"{ngl} of {lay['layers'] + 1} layers on the GPU")
@@ -138,9 +164,13 @@ def llama(cmd: list[str]) -> dict:
     if lay:
         kv = kv_bytes(lay, ctx, slots, ubatch, k_type, v_type)
         out["parts"]["kv_cache"] = (kv["full"] + kv["sliding"]) * share
+        if lay["recurrent_state"]:
+            out["parts"]["recurrent_state"] = lay["recurrent_state"] * slots * share
         out["layout"] = {"arch": lay["arch"], "layers": lay["layers"],
                          "full_attention_layers": kv["full_layers"],
-                         "sliding_layers": kv["sliding_layers"], "window": lay["window"]}
+                         "sliding_layers": kv["sliding_layers"], "window": lay["window"],
+                         **({"recurrent_layers": lay["recurrent_layers"]}
+                            if lay["recurrent_layers"] else {})}
     else:
         out["notes"].append("no GGUF layout: the KV cache isn't counted")
     if draft and Path(draft).is_file():
@@ -157,9 +187,9 @@ def llama(cmd: list[str]) -> dict:
     out["parts"]["compute"] = COMPUTE_MIB * MIB
     out["mib"] = round(sum(out["parts"].values()) / MIB)
     out["parts"] = {k: round(v / MIB) for k, v in out["parts"].items()}
-    if model.is_file() and out["parts"]["weights"] < round(model.stat().st_size / MIB):
-        # Weights left in system RAM (--n-gpu-layers below all, --cpu-moe).
-        out["cpu_mib"] = round(model.stat().st_size / MIB) - out["parts"]["weights"]
+    if model.is_file() and out["parts"]["weights"] < round(total / MIB):
+        # Weights left in system RAM (--n-gpu-layers below all, --cpu-moe, an engram).
+        out["cpu_mib"] = round(total / MIB) - out["parts"]["weights"]
     return out
 
 
@@ -169,15 +199,71 @@ _EXPERTS = re.compile(r"blk\.(\d+)\.ffn_(up|down|gate|gate_up)_(ch|)exps")
 AUTO_MARGIN_MIB = 512
 
 
+# A per-layer token embedding table: Qwen4's engram (n-gram embeddings),
+# Gemma's PLE. One big lookup table read a few rows per token; llama.cpp keeps
+# it with the input layer in system RAM (and, over 4 GiB, reads it from disk on
+# demand), so it takes no GPU memory unless an -ot sends it there (1.33).
+ENGRAM_TENSOR = "per_layer_token_embd"
+
+
+def model_files(cmd: list[str]) -> list[Path]:
+    """The GGUF files a llama-server command loads: the model, then the files
+    of its split set, or the ones ``--ple``/``--shard`` names instead."""
+    from llm_runner.registry import split_files
+    model = Path(_flag(cmd, "--model", "-m") or "")
+    extra = [Path(x) for i, a in enumerate(cmd[:-1]) if a in ("--ple", "--shard")
+             for x in cmd[i + 1].split(",") if x]
+    return [model, *extra] if extra else split_files(model)
+
+
+@functools.lru_cache(maxsize=32)
+def _tensors(files: tuple[str, ...], mtimes: tuple[float, ...]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for f in files:
+        out.update(backends.gguf_tensors(Path(f)))
+    return out
+
+
+def tensors(files: list[Path]) -> dict[str, int]:
+    """``{tensor: bytes}`` over every file of a (split) GGUF."""
+    try:
+        return _tensors(tuple(str(f) for f in files), tuple(f.stat().st_mtime for f in files))
+    except OSError:
+        return {}
+
+
+
+def engram_bytes(files: list[Path]) -> int:
+    """Bytes of the engram table in these files (0 without one)."""
+    return sum(size for name, size in tensors(files).items() if name.startswith(ENGRAM_TENSOR))
+
+
+def engram_in_ram(cmd: list[str]) -> bool:
+    """Whether the command leaves the engram in system RAM: always, unless an
+    ``-ot``/``--override-tensor`` puts it on a GPU."""
+    for i, a in enumerate(cmd[:-1]):
+        if a in ("-ot", "--override-tensor"):
+            for rule in cmd[i + 1].split(","):
+                pattern, _, where = rule.partition("=")
+                if ENGRAM_TENSOR in pattern and where.upper() != "CPU":
+                    return False
+    return True
+
+
 @functools.lru_cache(maxsize=32)
 def _experts(path: str, mtime: float) -> tuple[int, ...]:
-    tensors = backends.gguf_tensors(Path(path))
+    tensors = tensors_of_split(Path(path))
     per: dict[int, int] = {}
     for name, size in tensors.items():
         m = _EXPERTS.match(name)
         if m:
             per[int(m.group(1))] = per.get(int(m.group(1)), 0) + size
     return tuple(per.get(i, 0) for i in range(max(per) + 1)) if per else ()
+
+
+def tensors_of_split(path: Path) -> dict[str, int]:
+    from llm_runner.registry import split_files
+    return tensors(split_files(path))
 
 
 def experts(path: Path) -> tuple[int, ...]:
@@ -221,9 +307,8 @@ def placement(cmd: list[str]) -> dict | None:
     ``--fit`` moves nothing when they're set (it aborts on a user-set layer
     count), so the command says it exactly: ``--n-gpu-layers`` below all
     layers, ``--n-cpu-moe``/``--cpu-moe`` for MoE experts."""
-    model = Path(_flag(cmd, "--model", "-m") or "")
     try:
-        total = model.stat().st_size
+        total = sum(f.stat().st_size for f in model_files(cmd))
     except OSError:
         return None
     if total <= 0:
