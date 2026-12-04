@@ -107,6 +107,179 @@ def order(cands: list[Instance]) -> list[Instance]:
                                         not i.local, i.node))
 
 
+# ------------------------------------------------------ routing by evals --
+# A client says what matters to it (1.32): the best answers, the fastest, or
+# both (balanced: the fastest of those as good as the best, within its
+# measurement's 95% interval). Scores come from `llmctl eval`, published per
+# instance in ``llmctl.eval``; an instance never measured goes after the
+# measured ones. A label (``chat``) is routed balanced unless the client says
+# otherwise; a model id or group keeps the priority order.
+
+ROUTE_HEADER = "X-Llmctl-Route"
+SUITES_HEADER = "X-Llmctl-Suites"
+MIN_SCORE_HEADER = "X-Llmctl-Min-Score"
+ROUTES = ("balanced", "best", "fastest", "priority")
+
+
+@dataclass(frozen=True)
+class Route:
+    """How a request wants its instances ordered and filtered."""
+    mode: str | None = None                       # None: balanced for a label, else priority
+    suites: tuple[str, ...] = ()                  # score on these suites (their mean)
+    min_score: float | None = None                # a floor on that score
+    floors: tuple[tuple[str, float], ...] = ()    # a floor per suite
+
+    @property
+    def filters(self) -> bool:
+        return self.min_score is not None or bool(self.floors)
+
+
+def _fraction(text: str, what: str) -> float:
+    try:
+        x = float(text.strip().rstrip("%"))
+    except ValueError:
+        raise Unroutable(400, "invalid_route", f"{what}: \"{text}\" is not a score "
+                         "(0 to 1, or a percentage).") from None
+    if text.strip().endswith("%") or x > 1:
+        x /= 100
+    if not 0 <= x <= 1:
+        raise Unroutable(400, "invalid_route", f"{what}: \"{text}\" is out of range.")
+    return x
+
+
+def parse_route(mode: str | None, suites: str | None, min_score: str | None) -> Route:
+    """The route headers of a request (all optional). ``min_score`` is one
+    floor (``0.7`` or ``70%``) on the chosen score, or per suite
+    (``pa=0.7,tools=0.8``). Raises :class:`Unroutable` (400) when malformed."""
+    m = (mode or "").strip().lower() or None
+    if m is not None and m not in ROUTES:
+        raise Unroutable(400, "invalid_route", f"{ROUTE_HEADER}: \"{mode}\" is not one of "
+                         + ", ".join(ROUTES) + ".")
+    names = tuple(x.strip() for x in (suites or "").split(",") if x.strip())
+    floor, floors = None, []
+    for part in (x.strip() for x in (min_score or "").split(",") if x.strip()):
+        if "=" in part:
+            k, _, v = part.partition("=")
+            floors.append((k.strip(), _fraction(v, MIN_SCORE_HEADER)))
+        else:
+            floor = _fraction(part, MIN_SCORE_HEADER)
+    return Route(m, names, floor, tuple(floors))
+
+
+def _wilson_hi(passed: int, n: int, z: float = 1.96) -> float:
+    if n <= 0:
+        return 1.0
+    p = passed / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return min(1.0, c + h)
+
+
+def eval_score(i: Instance, suites: tuple[str, ...] = ()) -> tuple[float, float] | None:
+    """``(score, upper 95% bound)`` of ``i``'s eval, on ``suites`` (their mean;
+    every one must have been run) or overall; None when it has none."""
+    ev = i.info.get("eval")
+    if not isinstance(ev, dict):
+        return None
+    table = ev.get("suites") or {}
+    names = suites or tuple(table)
+    rows = [table.get(n) for n in names]
+    if not rows or any(not isinstance(r, dict) or r.get("score") is None for r in rows):
+        return None
+    score = ev.get("score") if not suites and ev.get("score") is not None else \
+        sum(r["score"] for r in rows) / len(rows)
+    hi = _wilson_hi(sum(r.get("passed") or 0 for r in rows), sum(r.get("ran") or 0 for r in rows))
+    return score, max(hi, score)
+
+
+def eval_speed(i: Instance) -> float | None:
+    """Seconds per eval item, while the measurement holds for how it runs now."""
+    ev = i.info.get("eval")
+    if not isinstance(ev, dict) or not ev.get("speed_current"):
+        return None
+    s = ev.get("seconds_per_item")
+    return s if isinstance(s, (int, float)) and s > 0 else None
+
+
+def meets(i: Instance, route: Route) -> bool:
+    """Whether ``i``'s eval clears the route's floors (never, unmeasured)."""
+    if route.min_score is not None:
+        sc = eval_score(i, route.suites)
+        if sc is None or sc[0] < route.min_score:
+            return False
+    for name, floor in route.floors:
+        sc = eval_score(i, (name,))
+        if sc is None or sc[0] < floor:
+            return False
+    return True
+
+
+def _floor_view(i: Instance, route: Route) -> str:
+    """``id@node`` and its scores on what the floors are about."""
+    if not isinstance(i.info.get("eval"), dict):
+        return f"{i.id}@{i.node} not evaluated"
+    parts = []
+    if route.min_score is not None:
+        sc = eval_score(i, route.suites)
+        parts.append(("+".join(route.suites) or "score") + " "
+                     + (f"{round(100 * sc[0])}%" if sc else "not run"))
+    for name, _ in route.floors:
+        sc = eval_score(i, (name,))
+        parts.append(f"{name} " + (f"{round(100 * sc[0])}%" if sc else "not run"))
+    return f"{i.id}@{i.node} " + ", ".join(parts)
+
+
+def _route_keys(cands: list[Instance], mode: str, suites: tuple[str, ...]) -> list[tuple]:
+    """A sort key per candidate (same order) for ``mode``; ties keep the
+    priority order."""
+    scores = [eval_score(c, suites) for c in cands]
+    speeds = [eval_speed(c) for c in cands]
+    if mode == "best":
+        return [(0, -s[0]) if s else (1, 0) for s in scores]
+    if mode == "fastest":
+        return [(0, t) if t is not None else (1, 0) for t in speeds]
+    # balanced: within each status, the ones as good as the best (their upper
+    # bound reaches its score) by speed, then the others by score.
+    keys: list[tuple] = []
+    tops: dict[int, float] = {}
+    for c, s in zip(cands, scores):
+        if s:
+            r = _STATUS_RANK.get(c.status, 2)
+            tops[r] = max(tops.get(r, 0.0), s[0])
+    inf = float("inf")
+    for c, s, t in zip(cands, scores, speeds):
+        if not s:
+            keys.append((2, 0, 0))
+        elif s[1] >= tops[_STATUS_RANK.get(c.status, 2)]:
+            keys.append((0, t if t is not None else inf, -s[0]))
+        else:
+            keys.append((1, -s[0], 0))
+    return keys
+
+
+def rank(cands: list[Instance], route: Route | None = None, by_label: bool = False,
+         names: list[str] | None = None) -> list[Instance]:
+    """``cands`` best first: by status, then a label's preferred names, then
+    the route (balanced for a label, priority otherwise), then priority,
+    locality and node. Floors drop instances first; raises
+    :class:`Unroutable` when none is left."""
+    route = route or Route()
+    base = order(cands)
+    if route.filters:
+        kept = [c for c in base if meets(c, route)]
+        if not kept:
+            raise Unroutable(404, "no_model_meets_floor",
+                             f"No instance meets {MIN_SCORE_HEADER}: "
+                             + "; ".join(_floor_view(c, route) for c in base) + ".")
+        base = kept
+    mode = route.mode or ("balanced" if by_label else "priority")
+    keys = [()] * len(base) if mode == "priority" else _route_keys(base, mode, route.suites)
+    at = {id(c): n for n, c in enumerate(base)}
+    return sorted(base, key=lambda c: (_STATUS_RANK.get(c.status, 2),
+                                       _preferred(c, names or []), keys[at[id(c)]]))
+
+
 def split_pin(requested: str) -> tuple[str, str | None]:
     name, at, node = requested.rpartition("@")
     return (name, node) if at and name and node else (requested, None)
@@ -147,7 +320,8 @@ def _preferred(i: Instance, names: list[str]) -> int:
 
 def pick(instances: list[Instance], requested: object, api: str,
          needs_vision: bool = False,
-         prefer: dict[str, list[str]] | None = None) -> list[Instance]:
+         prefer: dict[str, list[str]] | None = None,
+         route: Route | None = None) -> list[Instance]:
     """The instances a request may go to, best first. Raises :class:`Unroutable`.
 
     ``requested`` is a model id, a group (any of its members will do), a
@@ -157,7 +331,8 @@ def pick(instances: list[Instance], requested: object, api: str,
     ``prefer`` orders a label's models: ``{label: [model or group, ...]}``,
     the ones named first in that order, then the rest as a group's are.
     A dedicated instance (``run --dedicated``) is reached by its exact id
-    only: no group, label, prefix or empty ``model`` leads to it."""
+    only: no group, label, prefix or empty ``model`` leads to it.
+    ``route`` orders and filters by eval scores (see :func:`rank`)."""
     pool = [i for i in instances if i.api == api]
     shared = [i for i in pool if not i.dedicated]
     kind = {SYSTEMONE: "decision endpoint", IMAGES: "image model",
@@ -229,10 +404,7 @@ def pick(instances: list[Instance], requested: object, api: str,
                              "start one with its mmproj).")
         cands = seeing
     names = (prefer or {}).get(chosen) if by_label else None
-    if names:
-        return sorted(order(cands), key=lambda i: (_STATUS_RANK.get(i.status, 2),
-                                                   _preferred(i, names)))
-    return order(cands)
+    return rank(cands, route, by_label, names)
 
 
 # ------------------------------------------------------- routing limits --
@@ -281,9 +453,7 @@ def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None 
                     continue
                 if kind == "labels":
                     pool = chat_first(pool, name, lambda i: i.labels)
-                    names_first = (prefer or {}).get(name) or []
-                    pool = sorted(order(pool), key=lambda i: (_STATUS_RANK.get(i.status, 2),
-                                                              _preferred(i, names_first)))
+                    pool = rank(pool, None, True, (prefer or {}).get(name))
                 else:
                     pool = order(pool)
                 by_api[api] = {**limits(pool), "api": api,

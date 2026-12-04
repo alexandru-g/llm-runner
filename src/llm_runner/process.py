@@ -578,9 +578,12 @@ def holds(state_dir: Path | None = None) -> dict[str, dict]:
 
 
 def hold(name: str, reason: str, *, group: str | None = None,
-         ttl: float = HOLD_TTL) -> None:
+         ttl: float = HOLD_TTL, **extra) -> None:
+    """``extra``: ``by`` (who holds it: stop, eval) and ``pid`` (the engine
+    it's about), and anything that kind of hold wants to say."""
     held = holds()
-    held[name] = {"reason": reason, "group": group or None, "until": time.time() + ttl}
+    held[name] = {"reason": reason, "group": group or None, "until": time.time() + ttl,
+                  **{k: v for k, v in extra.items() if v is not None}}
     _write_holds(held)
 
 

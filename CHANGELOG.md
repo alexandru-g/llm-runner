@@ -7,6 +7,34 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `llmctl eval NAME [--full]` scores a running chat model on how well it
+  answers and how fast. Suites: knowledge (MMLU-Pro), math (GSM8K), coding
+  (HumanEval, run with no network), instructions (IFEval), tools (BFCL), json,
+  long_context, vision, and two project suites written with their agents: `pa`
+  (the household assistant) and `ss6m` (the Romanian analytics assistant). Your
+  own suites go in `<config dir>/evals/*.yaml`. Answers are checked by code.
+  The light tier stops starting items after 10 minutes (30 for a model that
+  reasons before answering); `--full` runs every item. While it runs the
+  model is held: the gateway routes its traffic to other models and answers
+  503 to requests for it by name.
+- `llmctl evals` lists the results kept on the node, with per-suite scores,
+  decode speed, seconds per correct answer, and whether the running model is
+  still what was measured (`current`, `speed stale`, `stale`).
+- The gateway reports a model being evaluated as `status: "evaluating"` in
+  `/v1/models`, so other nodes route around it too.
+- Routing by eval scores. `/v1/models` publishes each copy's latest eval that
+  still holds as `llmctl.eval` (scores per suite, seconds per item). Clients
+  choose with request headers: `X-Llmctl-Route: best | fastest | balanced |
+  priority`, `X-Llmctl-Suites: pa,tools` (score on those suites), and
+  `X-Llmctl-Min-Score: 0.7` or `pa=0.8,tools=0.9` (floors; 404
+  `no_model_meets_floor` when nothing meets them). `balanced` takes the fastest
+  of the copies as good as the best within its 95% interval. A label (`chat`)
+  is routed `balanced` by default; ids and groups keep the priority order.
+  Copies never evaluated go after evaluated ones, so nothing changes until a
+  model is evaluated.
+
 ## [1.31.0] - 2026-12-03
 
 ### Added

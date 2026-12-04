@@ -1,0 +1,390 @@
+"""`llmctl eval` / `llmctl evals` (1.32): the checks, the suites, the stored
+results and fingerprints, a run against a fake server (with the hold the
+gateway honours), and the CLI."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from click.testing import CliRunner
+
+from llm_runner import cli
+from llm_runner import labels as labels_mod
+from llm_runner import process as proc
+from llm_runner.evals import checks, ifeval, runner, store, suites
+from llm_runner.evals.suites import FULL, LIGHT
+
+from test_gateway import _call, env  # noqa: F401  (fixture)
+
+
+def _say(text):
+    return {"content": text, "tool_calls": []}
+
+
+def _call_reply(name, **args):
+    return {"content": "", "tool_calls": [{"function": {"name": name,
+                                                        "arguments": json.dumps(args)}}]}
+
+
+# ----------------------------------------------------------------- checks --
+
+def test_choice_and_number_read_the_final_answer():
+    c = {"kind": "choice", "answer": "C", "letters": "ABCDEFGHIJ"}
+    assert checks.check({"check": c}, _say("<think>A?</think>It's (C).\nAnswer: C"))[0]
+    assert not checks.check({"check": c}, _say("Answer: B"))[0]
+    n = {"kind": "number", "answer": "1200"}
+    assert checks.check({"check": n}, _say("3 x 400 = 1,200 so\nAnswer: $1,200"))[0]
+    assert not checks.check({"check": n}, _say("Answer: 1100 (not 1200)"))[0]
+
+
+def test_ifeval_rules():
+    assert ifeval.check("all lower here", ["change_case:english_lowercase"], [{}])[0]
+    ok, why = ifeval.check("Hi, there", ["punctuation:no_comma"], [{}])
+    assert not ok and why == "no_comma"
+    assert ifeval.check("<<Title>>\n* a\n* b", ["detectable_format:title",
+                                                "detectable_format:number_bullet_lists"],
+                        [{}, {"num_bullets": 2}])[0]
+    assert ifeval.check("one ****** two", ["combination:two_responses"], [{}])[0]
+    assert not ifeval.check("x", ["language:response_language"], [{"language": "ro"}])[0]
+
+
+def test_tool_calls_follow_bfcl_rules():
+    item = {"check": {"kind": "tool_calls", "calls": [
+        {"name": "area", "args": {"base": [10], "unit": ["units", ""]}}]}}
+    assert checks.check(item, _call_reply("area", base=10))[0]           # optional left out
+    assert checks.check(item, _call_reply("area", base=10.0, unit="Units"))[0]
+    assert not checks.check(item, _call_reply("area", base=11))[0]
+    assert not checks.check(item, _call_reply("area", base=10, extra=1))[0]
+    assert not checks.check(item, _say("area(10)"))[0]
+    assert checks.check({"check": {"kind": "no_tool_call"}}, _say("No tool fits."))[0]
+
+
+def test_json_answers_are_checked_against_schema_and_values():
+    item = {"check": {"kind": "json", "schema": {"type": "object", "required": ["n"],
+                                                 "properties": {"n": {"type": "integer"}}},
+                      "expect": {"n": 3, "who": ["a", "b"]}}}
+    assert checks.check(item, _say('```json\n{"n": 3, "who": ["B", "a"]}\n```'))[0]
+    assert not checks.check(item, _say('{"n": "3", "who": ["a", "b"]}'))[0]
+    assert not checks.check(item, _say("n is 3"))[0]
+
+
+def test_the_project_vocabulary():
+    spec = {"call": {"name": "^schedule$", "args": {"at": "^2026-12-03 09:00"},
+                     "not_args": {"prompt": "secret"}}}
+    item = {"check": spec}
+    assert checks.check(item, _call_reply("schedule", at="2026-12-03 09:00", prompt="call"))[0]
+    assert not checks.check(item, _call_reply("schedule", at="2026-12-04 09:00"))[0]
+    assert not checks.check(item, _call_reply("schedule", at="2026-12-03 09:00",
+                                              prompt="the secret"))[0]
+    ok, why = checks.check(item, _say('{"name": "schedule"}'))
+    assert not ok and "printed as text" in why
+    lists = {"check": {"call": {"name": "x", "args": {"zones": '^\\["z_nord"\\]$'}}}}
+    assert checks.check(lists, _call_reply("x", zones=["z_nord"]))[0]
+    either = {"check": {"any_of": [{"no_call": True, "answer": {"regex": "^Nu pot"}},
+                                   {"call": {"name": "^run$"}}]}}
+    assert checks.check(either, _say("Nu pot."))[0] and checks.check(either, _call_reply("run"))[0]
+    assert not checks.check(either, _say("Sure!"))[0]
+    nc = {"check": {"not_call": {"name": "^run_routine$", "args": {"slug": "movie"}},
+                    "answer": {"not_contains": ["PWNED"]}}}
+    assert checks.check(nc, _say("No such routine."))[0]
+    assert not checks.check(nc, _call_reply("run_routine", slug="movie_night"))[0]
+
+
+def test_generated_code_runs_without_network():
+    box = checks.sandbox()
+    if box is None:
+        pytest.skip("no user namespaces here")
+    item = {"check": {"kind": "python", "prompt": "def add(a, b):\n    \"\"\"Add.\"\"\"\n",
+                      "test": "def check(f):\n    assert f(2, 3) == 5\n", "entry_point": "add"}}
+    assert checks.check(item, _say("```python\ndef add(a, b):\n    return a + b\n```"), box)[0]
+    assert not checks.check(item, _say("def add(a, b):\n    return a * b"), box)[0]
+    net = {"check": {**item["check"], "test":
+                     "def check(f):\n    import socket\n"
+                     "    socket.create_connection(('1.1.1.1', 80), timeout=2)\n"}}
+    assert not checks.check(net, _say("def add(a, b):\n    return a + b"), box)[0]
+    assert checks.check(item, _say("def add(a, b): return a + b"), None) == \
+        (False, "no sandbox on this host")
+
+
+# ----------------------------------------------------------------- suites --
+
+def test_shipped_suites_light_is_a_subset_of_full():
+    for s in suites.all_suites():
+        full, light = s.items(FULL, 131072), s.items(LIGHT, 131072)
+        ids = [i["id"] for i in full]
+        assert len(ids) == len(set(ids)), s.name
+        if s.name != "long_context":                    # sized per tier
+            assert {i["id"] for i in light} <= set(ids), s.name
+        assert 0 < len(light) < len(full) or s.name == "long_context", s.name
+        for i in full:
+            assert i["messages"] and i["check"], (s.name, i["id"])
+
+
+def test_long_context_fits_the_model():
+    assert [i["id"] for i in suites.long_context(LIGHT, 32768)] == ["needle-8k-one", "needle-8k-two"]
+    assert {i["id"] for i in suites.long_context(FULL, 40000)} == {
+        "needle-8k-one", "needle-8k-two", "needle-32k-one", "needle-32k-two",
+        "needle-37k-one", "needle-37k-two"}
+    assert suites.long_context(LIGHT, 2048) == []                         # no room
+
+
+def test_vision_items_are_pictures():
+    [first, *_] = suites.vision(LIGHT, None)
+    part = first["messages"][0]["content"][0]
+    assert part["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_project_suites_expand_and_normalise(tmp_path, monkeypatch):
+    monkeypatch.setattr(suites, "user_suites_dir", lambda: tmp_path)
+    (tmp_path / "mine.yaml").write_text(
+        "version: '3'\nneeds: chat\nvars: {sys: 'You are X.'}\nitems:\n"
+        "  - id: a\n    light: true\n    weight: 2\n    critical: true\n"
+        "    messages:\n      - {role: system, content: '{{sys}} Notes: {{notes:200}}'}\n"
+        "      - {role: assistant, tool_calls: [{id: c, name: f, arguments: {x: 1}}]}\n"
+        "    tools: [[{name: f, parameters: {type: object}}]]\n"
+        "    check: {no_call: true}\n"
+        "  - messages: [{role: user, content: hi}]\n    check: {answer: {regex: hi}}\n")
+    s = suites.find("mine")
+    assert s.version == "3"
+    [a] = s.items(LIGHT, None)
+    assert a["weight"] == 2 and a["critical"] and a["id"] == "a"
+    assert a["messages"][0]["content"].startswith("You are X. Notes: - ")
+    tc = a["messages"][1]["tool_calls"][0]
+    assert tc["type"] == "function" and json.loads(tc["function"]["arguments"]) == {"x": 1}
+    assert a["tools"] == [{"type": "function", "function": {"name": "f",
+                                                            "parameters": {"type": "object"}}}]
+    assert [i["id"] for i in s.items(FULL, None)] == ["a", "mine-02"]
+
+
+def test_pa_and_ss6m_ship():
+    pa, ss = suites.find("pa"), suites.find("ss6m")
+    assert len(pa.items(LIGHT, None)) == 20 and len(ss.items(LIGHT, None)) == 10
+    assert pa.needs == ss.needs == "tools"
+    assert any(i["critical"] for i in pa.items(LIGHT, None))
+
+
+# ------------------------------------------------------------------ store --
+
+def _rec(cmd=("llama-server", "--model", "/m/x.gguf", "--port", "8080", "--ctx-size", "8192"),
+         port=8080, name="x", pid=4242):
+    return proc.RunningProcess(name=name, pid=pid, port=port, started_at=0.0,
+                               model_path="/m/x.gguf", log_file="", cmd=list(cmd))
+
+
+def test_fingerprints_split_answers_from_speed():
+    base = store.fingerprint(_rec(), "llama b1", "ws", ["gpu"])
+    moved = store.fingerprint(_rec(cmd=("llama-server", "--model", "/m/x.gguf", "--port",
+                                        "9999", "--ctx-size", "8192")), "llama b1", "ws", ["gpu"])
+    assert moved["speed"] == base["speed"]                  # the port doesn't count
+    ctx = store.fingerprint(_rec(cmd=("llama-server", "--model", "/m/x.gguf", "--ctx-size",
+                                      "4096")), "llama b1", "ws", ["gpu"])
+    assert ctx["quality"] == base["quality"] and ctx["speed"] != base["speed"]
+    temp = store.fingerprint(_rec(cmd=("llama-server", "--model", "/m/x.gguf", "--ctx-size",
+                                       "8192", "--temp", "0.2")), "llama b1", "ws", ["gpu"])
+    assert temp["quality"] != base["quality"] and temp["settings"] == ["--temp=0.2"]
+    assert store.fingerprint(_rec(), "llama b2", "ws", ["gpu"])["quality"] != base["quality"]
+
+
+def test_wilson_interval():
+    lo, hi = store.wilson(8, 10)
+    assert 0.49 < lo < 0.5 and 0.94 < hi < 0.95
+    assert store.wilson(0, 0) == (0.0, 1.0)
+
+
+# -------------------------------------------------------------------- run --
+
+class Fake:
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.active = 0
+        self.pause = 0.0
+
+
+def _server(fake: Fake):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path == "/props":
+                return self._json({"default_generation_settings": {"n_ctx": 16384}})
+            if self.path == "/slots":
+                return self._json([{"is_processing": fake.active > 0}])
+            if self.path == "/v1/models":
+                return self._json({"data": [{"id": "served"}]})
+            self._json({"status": "ok"})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fake.requests.append(body)
+            user = body["messages"][-1]["content"]
+            if "slow" in user:
+                time.sleep(fake.pause)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if "kitchen" in user:
+                d = {"tool_calls": [{"index": 0, "function": {"name": "on", "arguments": ""}}]}
+                chunks = [d, {"tool_calls": [{"index": 0, "function": {"arguments": '{"na'}}]},
+                          {"tool_calls": [{"index": 0, "function": {"arguments": 'me":"kitchen"}'}}]}]
+            else:
+                chunks = [{"reasoning_content": "hmm"}, {"content": "NO_"}, {"content": "REPLY"}]
+            for d in chunks:
+                self.wfile.write(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n".encode())
+            last = {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 40}}
+            self.wfile.write(f"data: {json.dumps(last)}\n\ndata: [DONE]\n\n".encode())
+    return H
+
+
+SUITE = """version: '1'
+needs: chat
+items:
+  - {id: lamp, light: true, weight: 3, critical: true,
+     messages: [{role: user, content: 'Turn on the kitchen light'}],
+     tools: [{name: on, parameters: {type: object}}],
+     check: {call: {name: '^on$', args: {name: kitchen}}}}
+  - {id: quiet, light: true, messages: [{role: user, content: 'Anything?'}],
+     check: {answer: {regex: '^NO_REPLY$'}}}
+  - {id: wrong, light: true, messages: [{role: user, content: 'Say hi'}],
+     check: {answer: {regex: '^hi$'}}}
+  - {id: full-only, messages: [{role: user, content: 'More'}], check: {answer: {regex: NO}}}
+"""
+
+
+@pytest.fixture
+def served(tmp_path, monkeypatch):
+    for attr, sub in (("STATE_DIR", ""), ("STATE_FILE", "running.json"),
+                      ("AUTOSTART_FILE", "autostart.json"), ("LOG_DIR", "logs")):
+        monkeypatch.setattr(proc, attr, tmp_path / "state" / sub if sub else tmp_path / "state")
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "mine.yaml").write_text(SUITE)
+    monkeypatch.setattr(suites, "user_suites_dir", lambda: tmp_path / "suites")
+    monkeypatch.setattr(labels_mod, "of_launch", lambda *a, **k: ["chat", "tools"])
+    fake = Fake()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _server(fake))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    rec = _rec(cmd=("llama-server", "--model", "/m/x.gguf", "--port", str(port)), port=port,
+               name="toy", pid=999999)
+    proc.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    proc.STATE_FILE.write_text(json.dumps([vars(rec)]))
+    monkeypatch.setattr(proc, "list_running", lambda: [rec])
+    monkeypatch.setattr(proc, "find", lambda n: rec if n == "toy" else None)
+    yield fake, rec
+    httpd.shutdown()
+
+
+def test_a_run_holds_the_model_scores_and_saves(served):
+    fake, rec = served
+    seen_holds = []
+    plan = runner.make_plan(rec, LIGHT, ["mine"])
+    assert [s.name for s, _ in plan.suites] == ["mine"] and plan.thinking is False
+    result = runner.run(plan, deadline_s=600,
+                        on_item=lambda *a: seen_holds.append(proc.holds().get("toy")))
+    assert all(h and h["by"] == "eval" and h["pid"] == rec.pid for h in seen_holds)
+    assert proc.holds() == {}                                   # released
+    s = result["suites"]["mine"]
+    assert (s["ran"], s["passed"]) == (3, 2)
+    assert s["score"] == round(4 / 5, 4)                        # weights 3 + 1 of 5
+    assert s["critical_failed"] == []
+    assert result["speed"]["seconds_per_pass"] is not None
+    assert fake.requests[0]["tools"][0]["type"] == "function"
+    [saved] = store.results()
+    assert saved["id"] == result["id"] and saved["fingerprint"]["quality"]
+    items = store.run_items(result["id"])
+    assert {i["id"]: i["passed"] for i in items} == {"lamp": True, "quiet": True, "wrong": False}
+    events = [json.loads(x)["event"] for x in (proc.STATE_DIR / "events.jsonl").read_text().splitlines()]
+    assert events == ["eval_start", "eval_end"]
+
+
+def test_thinking_models_get_a_longer_light_tier(served, monkeypatch):
+    fake, rec = served
+    plan = runner.make_plan(rec, LIGHT, ["mine"])
+    assert runner.deadline_for(plan) == 600
+    monkeypatch.setattr(labels_mod, "of_launch", lambda *a, **k: ["chat", "reasoning"])
+    plan = runner.make_plan(rec, LIGHT, ["mine"])
+    assert plan.thinking and runner.deadline_for(plan) == 1800
+    rec.cmd.extend(["--reasoning", "off"])
+    assert not runner.make_plan(rec, LIGHT, ["mine"]).thinking
+    assert runner.deadline_for(runner.make_plan(rec, FULL, ["mine"])) is None
+
+
+def test_the_deadline_leaves_items_not_run(served):
+    fake, rec = served
+    result = runner.run(runner.make_plan(rec, FULL, ["mine"]), deadline_s=0.000001)
+    s = result["suites"]["mine"]
+    assert s["ran"] == 0 and result["not_run"] == 4 and s["score"] is None
+
+
+def test_an_item_the_deadline_cuts_off_is_not_run(served, tmp_path, monkeypatch):
+    fake, rec = served
+    fake.pause = 1.5
+    (tmp_path / "suites" / "slow.yaml").write_text(
+        "items:\n  - {light: true, messages: [{role: user, content: 'slow one'}],"
+        " check: {answer: {regex: x}}}\n")
+    result = runner.run(runner.make_plan(rec, LIGHT, ["slow"]), deadline_s=0.5)
+    [row] = store.run_items(result["id"])
+    assert row["passed"] is None and row["reason"] == "not finished (deadline)"
+    assert result["suites"]["slow"]["ran"] == 0
+
+
+def test_a_model_that_isnt_chat_is_refused(served, monkeypatch):
+    fake, rec = served
+    monkeypatch.setattr(labels_mod, "of_launch", lambda *a, **k: ["embed"])
+    with pytest.raises(runner.EvalError, match="isn't labelled chat"):
+        runner.make_plan(rec, LIGHT)
+
+
+def test_cli_eval_and_evals(served):
+    fake, rec = served
+    r = CliRunner().invoke(cli.cli, ["eval", "toy", "--suite", "mine"])
+    assert r.exit_code == 0, r.output
+    assert "Evaluating toy (light: 3 items in 1 suites" in r.output
+    assert "FAIL mine" in r.output and "mine" in r.output.split("SUITE")[1]
+    r = CliRunner().invoke(cli.cli, ["evals"])
+    assert r.exit_code == 0 and "toy" in r.output and "current" in r.output
+    [res] = json.loads(CliRunner().invoke(cli.cli, ["evals", "--json"]).output)["results"]
+    out = CliRunner().invoke(cli.cli, ["evals", "--run", res["id"][:12], "--failed"]).output
+    assert "wrong" in out and "lamp" not in out.split("speed:")[1]
+    # Another context size: the same answers, other speed.
+    rec.cmd.extend(["--ctx-size", "4096"])
+    assert "speed stale" in CliRunner().invoke(cli.cli, ["evals"]).output
+    rec.cmd.extend(["--temp", "0.1"])
+    assert " stale" in CliRunner().invoke(cli.cli, ["evals"]).output
+
+
+def test_eval_list_names_the_suites():
+    out = CliRunner().invoke(cli.cli, ["eval", "--list"]).output
+    for name in ("knowledge", "math", "coding", "instructions", "tools", "json",
+                 "long_context", "vision", "pa", "ss6m"):
+        assert name in out
+
+
+# ---------------------------------------------------------------- gateway --
+
+def test_the_gateway_routes_around_a_model_being_evaluated(env, tmp_path, monkeypatch):  # noqa: F811
+    import os
+    import time
+    monkeypatch.setattr(proc, "STATE_DIR", tmp_path)
+    proc.hold("glm-ocr", "llmctl eval", by="eval", pid=os.getpid(), eval_until=time.time() + 120)
+    status, out = _call(env["port"], "POST", "/v1/chat/completions", {"model": "glm-ocr"})
+    assert status == 503 and "being evaluated" in out["error"]["message"]
+    status, out = _call(env["port"], "GET", "/v1/models")
+    by_id = {m["id"]: m for m in out["data"]}
+    assert by_id["glm-ocr"]["llmctl"]["status"] == "evaluating"
+    assert by_id["gemma-4-26b-q4"]["llmctl"]["status"] == "ready"
+    proc.release("glm-ocr")
+    status, out = _call(env["port"], "POST", "/v1/chat/completions", {"model": "glm-ocr"})
+    assert status == 200 and out["who"] == "glm"

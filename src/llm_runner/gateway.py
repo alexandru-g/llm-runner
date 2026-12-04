@@ -60,11 +60,13 @@ from llm_runner import usage as usage_mod
 from llm_runner import process as proc
 from llm_runner import supervisor as sup_mod
 from llm_runner import tracing
+from llm_runner.evals.published import Published
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SGLANG, VLLM,
                                  health_path, hf_has_vision, is_decision_model)
-from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE, OPENAI,
-                                PROTOCOL, SPILL_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
-                                Instance, RegistryTable, reachable,
+from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
+                                MIN_SCORE_HEADER, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
+                                SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
+                                Instance, RegistryTable, Route, parse_route, rank, reachable,
                                 Unroutable, has_images, is_context_error, limits, order, pick,
                                 request_context, rewrite_context_body, rewrite_context_events,
                                 routing_maps,
@@ -249,6 +251,8 @@ class LocalModels:
         self._props_asked: dict[int, float] = {}
         # When each model last served a request (`llmctl list --sort used`).
         self.usage = usage_mod.Tracker(state_file.parent)
+        # The eval results that hold for each running model (`llmctl eval`).
+        self.evals = Published()
 
     def note_used(self, name: str) -> None:
         """A request reached ``name`` on this machine (directly, or forwarded
@@ -257,19 +261,18 @@ class LocalModels:
             path = next((m.model_path for m in self._records if m.name == name), "")
         self.usage.note(path, name)
 
-    def stopping(self, name: str, pid: int | None) -> bool:
-        """`llmctl stop` (or `apply`) is taking down ``name``'s engine ``pid``:
-        its requests are ended and new ones refused. Matched by pid, so the
-        new instance of a planned restart is not."""
+    def _hold(self, name: str, pid: int | None) -> dict | None:
+        """The live hold on ``name``'s engine ``pid`` (holds.json, read again
+        only when it changes), or None."""
         if pid is None:
-            return False
+            return None
         with self._holds_lock:
             try:
                 st = self.holds_file.stat()
                 key = (st.st_mtime_ns, st.st_size)
             except OSError:
                 self._holds_key, self._holds = None, {}
-                return False
+                return None
             if key != self._holds_key:
                 try:
                     raw = json.loads(self.holds_file.read_text())
@@ -277,7 +280,26 @@ class LocalModels:
                     raw = {}
                 self._holds_key, self._holds = key, raw if isinstance(raw, dict) else {}
             h = self._holds.get(name)
-        return isinstance(h, dict) and h.get("pid") == pid and h.get("until", 0) > time.time()
+        if isinstance(h, dict) and h.get("pid") == pid and h.get("until", 0) > time.time():
+            return h
+        return None
+
+    def stopping(self, name: str, pid: int | None) -> bool:
+        """`llmctl stop` (or `apply`) is taking down ``name``'s engine ``pid``:
+        its requests are ended and new ones refused. Matched by pid, so the
+        new instance of a planned restart is not."""
+        h = self._hold(name, pid)
+        return h is not None and h.get("by") != "eval"
+
+    def evaluating(self, name: str, pid: int | None) -> int | None:
+        """`llmctl eval` has engine ``pid`` to itself (its requests already
+        running finish): the seconds until its deadline, as a Retry-After, or
+        None when it isn't being evaluated."""
+        h = self._hold(name, pid)
+        if h is None or h.get("by") != "eval":
+            return None
+        until = h.get("eval_until")
+        return max(1, int(until - time.time())) if until else HELD_RETRY_AFTER
 
     @contextlib.contextmanager
     def relaying(self, name: str, pid: int | None):
@@ -517,9 +539,22 @@ class LocalModels:
                   for n in wanted or models}
         return bool(states) and all(s == "ready" for s in states.values()), states
 
+    def eval_of(self, m: Model) -> dict | None:
+        """Its latest eval on this node that still holds (`llmctl eval`), or None."""
+        kind, image, digest, _ = m.runtime
+        try:
+            return self.evals.of(m.pid, list(m.cmd), m.model_path, m.backend,
+                                 {"kind": kind, "image": image, "digest": digest})
+        except Exception as e:      # noqa: BLE001 - never in a request's way
+            logs.emit(f"evals: can't read results for {m.name}: {e}")
+            return None
+
     def describe(self, m: Model, models: list[Model] | None = None) -> dict:
+        status = self.status(m)
+        if status == "ready" and self.evaluating(m.name, m.pid) is not None:
+            status = "evaluating"           # `llmctl eval` has it: routed to last
         info: dict = {"backend": m.backend, "api": m.api, "port": m.port,
-                      "path_prefix": f"/m/{m.name}", "status": self.status(m),
+                      "path_prefix": f"/m/{m.name}", "status": status,
                       "group": (m.groups or [None])[0], "owner": m.owner,
                       "model_path": m.model_path,
                       "runtime": m.runtime[0], "image": m.runtime[1],
@@ -552,6 +587,7 @@ class LocalModels:
                         "--max-running-requests")
             info["parallel"] = int(par) if par and par.isdigit() else None
             info.update(self._slots(m, info["context"], info["parallel"]))
+            info["eval"] = self.eval_of(m)
         if m.backend == "llama" and m.runtime[0] != "docker" and m.pid:
             info["build"] = _build_of(m.pid)
         info["labels"] = labels_mod.of_instance(
@@ -749,7 +785,8 @@ class Gateway:
                                       "runtime": c.info.get("runtime") or "host",
                                       "image": c.info.get("image"),
                                       "image_digest": c.info.get("image_digest"),
-                                      "image_id": c.info.get("image_id")}
+                                      "image_id": c.info.get("image_id"),
+                                      "eval": c.info.get("eval")}
                                      for c in cands]}}
 
     def model_list(self, local_only: bool = False) -> list[dict]:
@@ -1018,6 +1055,10 @@ def make_handler(gw: Gateway):
                 if name == held or name in _groups(h.get("group")):
                     if h.get("by") == "stop":       # not coming back: no Retry-After
                         return "it is being stopped (llmctl stop)", None
+                    if h.get("by") == "eval":
+                        left = int(h["eval_until"] - time.time()) if h.get("eval_until") else 0
+                        return ("it is being evaluated (llmctl eval)",
+                                max(1, left) if left > 0 else HELD_RETRY_AFTER)
                     return f"it is being restarted ({h.get('reason')})", HELD_RETRY_AFTER
             return None
 
@@ -1253,6 +1294,10 @@ def make_handler(gw: Gateway):
                     return self._error(404, "model_not_found",
                                        f"No running model named \"{name}\"{where}. Running: "
                                        + (", ".join(sorted({i.id for i in insts})) or "(none)"))
+                try:
+                    cands = rank(cands, None if hop else self._route_wanted())
+                except Unroutable as e:
+                    return self._error(e.status, e.code, e.message)
                 local_path = "/" + rest + ("?" + query if query else "")
                 return self._forward(cands, lambda c: local_path if c.local
                                      else f"/m/{c.id}{local_path}", lambda c: body)
@@ -1296,7 +1341,8 @@ def make_handler(gw: Gateway):
                 # An image pipeline takes its input images itself (edits).
                 cands = pick(gw.instances(local_only=hop), requested, api,
                              needs_vision=api != IMAGES and has_images(payload),
-                             prefer=labels_mod.preferences())
+                             prefer=labels_mod.preferences(),
+                             route=None if hop else self._route_wanted())
             except Unroutable as e:
                 name, pin = split_pin(requested) if isinstance(requested, str) else (None, None)
                 if e.code == "model_not_found" and pin is None and \
@@ -1320,6 +1366,14 @@ def make_handler(gw: Gateway):
             if by_header and requested is not None:
                 self.headers.replace_header("X-Model", cands[0].id)
             return self._forward(cands, lambda c: self.path, body_for)
+
+        def _route_wanted(self) -> Route | None:
+            """The client's X-Llmctl-Route/-Suites/-Min-Score (raises Unroutable)."""
+            h = self.headers
+            if not any(h.get(k) for k in (ROUTE_HEADER, SUITES_HEADER, MIN_SCORE_HEADER)):
+                return None
+            return parse_route(h.get(ROUTE_HEADER), h.get(SUITES_HEADER),
+                               h.get(MIN_SCORE_HEADER))
 
         def _kserve(self, path: str, query: str, body: bytes, hop: bool) -> None:
             """Triton's HTTP API (``/v2/models/<m>/...``) for CV models: routed by
@@ -1503,6 +1557,14 @@ def make_handler(gw: Gateway):
                     gw.metrics.failovers.inc(model=c.id, from_node=c.node, reason="stopping")
                     return "failed"
                 self._unavailable(c.id, self._held(c.id) or ("it is being stopped", None))
+                return "done"
+            if c.local and (wait := gw.local.evaluating(c.id, pid)) is not None:
+                # `llmctl eval` has it to itself: another model, or 503 until it's done.
+                if not last:
+                    self._obs["failovers"] += 1
+                    gw.metrics.failovers.inc(model=c.id, from_node=c.node, reason="evaluating")
+                    return "failed"
+                self._unavailable(c.id, ("it is being evaluated (llmctl eval)", wait))
                 return "done"
             if c.local:
                 host, port, extra = config_mod.local_host(), c.info["port"], {}

@@ -1265,6 +1265,84 @@ llama-server's `/slots`, vLLM/SGLang metrics, or the llama-server behind a
 decision endpoint), `speedtest` asks before running, or refuses without
 `--force` when it isn't on a terminal.
 
+### Evaluate a running model
+
+```bash
+llmctl eval inkling-2-mini-ud-q4_k_xl            # light: at most 10 minutes
+llmctl eval inkling-2-mini-ud-q4_k_xl --full     # every item, about an hour at ~20 t/s
+llmctl eval gemma-4-12b-it-qat-ud-q4_k_xl --suite pa,tools
+llmctl eval --list                               # the suites and their sizes
+llmctl evals                                     # results on this node, latest per model
+llmctl evals --run 20261203-1840-inkling --failed
+```
+
+`eval` scores a running chat model on how well it answers and how fast. Every
+answer is checked by code, never by another model:
+
+| suite | what | items (light / full) |
+|---|---|---|
+| knowledge | MMLU-Pro multiple choice, 14 subjects | 10 / 70 |
+| math | GSM8K word problems | 8 / 50 |
+| coding | HumanEval; the tests run with no network (`unshare -rn`) | 6 / 40 |
+| instructions | IFEval's checkable instructions | 8 / 50 |
+| tools | BFCL function calls: simple, multiple, irrelevant | 10 / 55 |
+| json | extraction into a JSON schema | 6 / 24 |
+| long_context | access codes hidden in 8k (light) to 64k tokens | 2 / 6 |
+| vision | reading generated tables and labels (vision models only) | 3 / 12 |
+| pa | PA, the household assistant: home control, dates, untrusted text | 20 / 26 |
+| ss6m | SS6M's Romanian analytics assistant: report choice, numbers, refusals | 10 / 21 |
+
+The public sets are small fixed subsets shipped with llmctl (licences in
+`evals/data/NOTICE`; `scripts/build-eval-data.py` rebuilds them). The light
+tier is a subset of the full one. `pa` and `ss6m` were written with those
+projects' agents, from failures they saw. Your own suites go in
+`<config dir>/evals/NAME.yaml`, in the same format as `evals/data/pa.yaml`:
+messages, tools, and a check made of `call` (a tool name and argument
+patterns), `no_call`, `not_call`, `answer` (regexes and strings) and `any_of`.
+An item can carry a `weight` and be `critical` (its failures are listed apart,
+in the results and in `/v1/models`).
+
+While it runs, the model is **held**: the gateway sends requests for a group
+or label to other models, and answers a request for it by name with 503 and a
+Retry-After. Requests already running finish first. Items go one at a time,
+interleaved across the suites, and the light tier starts no item after 10
+minutes (`--deadline MIN` to change it), so a slow model gets fewer items in
+every suite rather than none in the last ones. An item the deadline cuts off
+counts as not run. A model that reasons before it answers is measured that
+way, as served, with 4k extra tokens per item (8k full), and its light tier
+gets 30 minutes: on the Orin, Gemma 4 12B answered all 83 light items in 6.3
+minutes with reasoning off, but took about 50 s per item with it on.
+
+Each run is kept on the node (`<state>/evals/`), with every answer, and with
+what was measured: the weights, the engine and build, and the launch settings.
+`evals` says whether a running model is still that: `current`, `speed stale`
+(other context, slots, drafter or hardware: the scores hold, the speed may
+not) or `stale` (other weights, engine, or settings that change answers, like
+sampling, KV quant or reasoning). Light scores rest on few items each: the
+95% intervals in `evals --run ID` show how far to trust them.
+
+**Routing by scores.** The gateway publishes each model's latest result that
+still holds as `llmctl.eval` in `/v1/models` (other nodes see it too), and
+uses it to order the copies a request may go to. A client picks how with
+headers:
+
+```bash
+curl lab:9000/v1/chat/completions -H 'X-Llmctl-Route: best' \
+     -H 'X-Llmctl-Suites: pa' -H 'X-Llmctl-Min-Score: 0.7' -d '{"model": "chat", ...}'
+```
+
+- `X-Llmctl-Route`: `best` (highest score), `fastest` (fewest seconds per
+  item), `balanced` (the fastest of those as good as the best, within the
+  best's measurement error), or `priority` (the node order, as before).
+- `X-Llmctl-Suites`: score on these suites instead of overall.
+- `X-Llmctl-Min-Score`: a floor, `0.7` or per suite `pa=0.8,tools=0.9`;
+  nothing above it gives 404 `no_model_meets_floor`.
+
+A label like `chat` is routed `balanced` unless the client says otherwise; an
+id or group keeps the priority order. Models never evaluated go after
+evaluated ones, so with no evals nothing changes. `label prefer` still comes
+first. The client guide has the details.
+
 ### Chatting with a running model
 
 ```bash

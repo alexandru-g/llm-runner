@@ -69,7 +69,12 @@ handle 404 `model_not_found` and 503s as the guide's retry table says.
   (disks are nearly full).
 - Keep tool schemas flat: no top-level `oneOf`/`anyOf` in a tool's `parameters`
   (a llama.cpp bug drops the arguments).
-- Don't send `X-Llmctl-*` request headers; they're for gateway-to-gateway calls.
+- Don't send `X-Llmctl-Hop`, `X-Llmctl-Token` or `X-Llmctl-Spill`; they're for
+  gateway-to-gateway calls. The routing headers `X-Llmctl-Route`, `X-Llmctl-Suites`
+  and `X-Llmctl-Min-Score` are for clients: they pick a copy by eval scores (the
+  guide's "Choosing by eval scores"). A plain label like `chat` is already balanced.
+- Don't run `llmctl eval` on models you didn't start: it takes the model out of
+  routing for up to 30 minutes. Ask the user.
 - If llmctl can't do what you need (a bug, a missing option, a model that won't
   load or a capability that doesn't work), stop and tell the user what you tried and
   what you need. Don't work around llmctl by starting engines directly.

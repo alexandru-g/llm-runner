@@ -81,7 +81,7 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `id` | The model's exact name. Two machines running the same file report the same id. |
 | `llmctl.node` | Where a call goes right now: the first entry of `nodes`. |
 | `llmctl.local` | Whether the machine you asked also runs this model. |
-| `llmctl.status` | `ready`, `loading` or `down`, for the best copy. A running model that hasn't answered yet is `loading` (vLLM and Omni don't listen until they've loaded), and one too busy to answer its health check stays `ready` for up to 60 s. |
+| `llmctl.status` | `ready`, `loading` or `down`, for the best copy. A running model that hasn't answered yet is `loading` (vLLM and Omni don't listen until they've loaded), and one too busy to answer its health check stays `ready` for up to 60 s. `evaluating` (1.32+): `llmctl eval` has it to itself; requests go to other copies, or get a 503 if there's none. |
 | `llmctl.api` | `openai` (chat, completions, embeddings), `images` (image generation: `/v1/images/*`, e.g. FLUX.1), `kserve` (CV models: Triton's HTTP API, `/v2/models/<m>/...`), or `systemone` (decision endpoints, see below). |
 | `llmctl.group` | Another name that also reaches this model (see Groups). |
 | `llmctl.context`, `vision`, `embeddings`, `decision`, `parallel` | What the best copy can do. Per-machine values are in `nodes`. |
@@ -90,6 +90,7 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `llmctl.dedicated` | Started with `run --dedicated` (llmctl 1.20+): only its exact id reaches it, never a group, label or prefix. It's someone's test or private copy, so don't pick it from the list unless you mean to. |
 | `llmctl.build` | The llama.cpp build a llama model runs (llmctl 1.21+), e.g. `b12818` or `b12776 unsloth`. Informational. |
 | `llmctl.labels` | What it is or can do (llmctl 1.19+): `chat`, `vision`, `reasoning`, `tools`, `embed`, `image`, `decide`, ... and any the operator added. |
+| `llmctl.eval` | Its eval scores (llmctl 1.32+), or `null` if it hasn't been evaluated as it runs now. See [Choosing by eval scores](#choosing-by-eval-scores). Each copy in `nodes` has its own. |
 
 A group gets its own entry in the list once two or more different models
 belong to it. Every model entry carries its `group` either way.
@@ -140,7 +141,7 @@ The `"model"` field accepts these forms:
 | `"gemma-4-26b-a4b-it-ud-q4_k_m"` | Exactly this model, on whichever machine is best. |
 | `"gemma-4-26b-a4b-it"` | The group: any of its members, typically every quant of one model. The best member answers. |
 | `"gemma-4-26b"` | A prefix. Unique prefixes work. A prefix matching several quants of one group means the group. |
-| `"chat"` | A label (llmctl 1.19+): any running model labelled so (`chat`, `vision`, `embed`, `image`, ...), when no model or group has that name. Never matched by prefix. The node's `llmctl label prefer` order goes first. A capability (`vision`, `reasoning`, `tools`) goes only to chat models while any has it. Not for `/m/<name>/` paths. |
+| `"chat"` | A label (llmctl 1.19+): any running model labelled so (`chat`, `vision`, `embed`, `image`, ...), when no model or group has that name. Never matched by prefix. The node's `llmctl label prefer` order goes first, then eval scores (1.32+, see [Choosing by eval scores](#choosing-by-eval-scores)). A capability (`vision`, `reasoning`, `tools`) goes only to chat models while any has it. Not for `/m/<name>/` paths. |
 | `"quyet@orin"` | Pins a machine. Works with ids, groups, labels and prefixes. |
 | no `model` | Allowed only when exactly one model serves that kind of request. |
 
@@ -225,7 +226,9 @@ id. Sampling defaults (temperature, top-p, ...) come from the model's
 ## How a machine is chosen
 
 The candidate copies are ordered as in `nodes`: ready first, then the lowest
-priority number (ws is 0, orin 1, lab 9), then the machine you asked. The
+priority number (ws is 0, orin 1, lab 9), then the machine you asked. For a
+label, eval scores come before the priority (1.32+; see [Choosing by eval
+scores](#choosing-by-eval-scores)). The
 gateway then sends the request:
 
 - **Spill-over.** If every slot of the first copy is busy, the request goes to
@@ -243,6 +246,63 @@ gateway then sends the request:
 - **Prompt cache.** Two calls can land on different machines, so
   llama-server's prompt cache isn't guaranteed to be reused. Pin with `@node`
   if that matters.
+
+## Choosing by eval scores
+
+`llmctl eval` (1.32+) measures a running chat model on general benchmarks
+(knowledge, math, coding, instructions, tool calls, JSON, long context, vision)
+and on project suites (`pa`, `ss6m`), and how fast it answers. Each machine
+keeps its own results. A copy's `llmctl.eval` holds them while it still runs
+as it was measured:
+
+```json
+"eval": {"score": 0.84, "tier": "light", "run": "20261203-…", "measured": 1796305000,
+         "suites": {"pa": {"score": 0.72, "passed": 15, "ran": 20, "critical_failed": 1},
+                    "tools": {"…": "…"}},
+         "critical_failed": 2, "seconds_per_item": 4.6, "speed_current": true,
+         "decode_tps": 46.6, "ttft_s": 0.31}
+```
+
+`score` is the mean of the suite scores. `critical_failed` counts failed
+items their suite marks critical (a project's must-pass cases). `seconds_per_item` is the mean time
+per answer, on the work every chat model gets (long-context and vision items
+left out). `speed_current` is false when the copy now runs with other launch
+settings than it was timed with (context, drafter, ...); its scores still hold
+then, its speed doesn't count. A copy started with other weights, engine,
+reasoning or sampling settings has no `eval` until it's evaluated again.
+
+Three optional request headers say what matters to you:
+
+| Header | Values | Effect |
+|---|---|---|
+| `X-Llmctl-Route` | `balanced`, `best`, `fastest`, `priority` | How the copies are ordered (below). |
+| `X-Llmctl-Suites` | `pa,tools` | Score on these suites (their mean) instead of the overall score. A copy that didn't run all of them counts as not evaluated. |
+| `X-Llmctl-Min-Score` | `0.7` or `70%`, or per suite: `pa=0.8,tools=0.9` | Only copies at or above it. A copy never evaluated never meets a floor. |
+
+- **`best`**: the highest score first.
+- **`fastest`**: the fewest seconds per item first (only current speeds).
+- **`balanced`**: the fastest of the copies as good as the best one (whose
+  score's 95% interval reaches the best score), then the others by score. A
+  light eval has about 80 items, so a few points apart is a tie and speed
+  decides; a large gap isn't.
+- **`priority`**: as before 1.32: ready first, then the node priority.
+
+A label (`chat`, `tools`, ...) is `balanced` by default; an id or a group is
+`priority` by default. In `balanced`, `best` and `fastest`, copies never
+evaluated come after evaluated ones; ties keep the priority order. Status
+still comes first (ready before loading), then the node's `llmctl label
+prefer` list, then the scores. Spill-over and failover then
+work through that order as above. With no evals anywhere, nothing changes.
+
+```python
+client.chat.completions.create(model="chat", messages=msgs,
+    extra_headers={"X-Llmctl-Route": "best", "X-Llmctl-Min-Score": "pa=0.7"})
+```
+
+The response says which copy answered (see [Which copy answered](#which-copy-answered)).
+If a floor leaves nothing, the answer is 404 `no_model_meets_floor`, with each
+copy's scores in the message. Floors and `X-Llmctl-Route` work on `/m/<name>/`
+paths too.
 
 ## Streaming and cancelling
 
@@ -304,7 +364,9 @@ The gateway's own errors use the OpenAI shape,
 | 400 | `model_ambiguous` | The prefix matches several models; the message lists them. |
 | 400 | `vision_unavailable` | Images sent, but no copy of that model reads them. |
 | 400 | `invalid_json`, `invalid_model` | Malformed body, or `model` isn't a string. |
+| 400 | `invalid_route` | A malformed `X-Llmctl-Route` or `X-Llmctl-Min-Score` (1.32+). |
 | 404 | `model_not_found` | No such model running, or not on the pinned node. The message lists what is running. |
+| 404 | `no_model_meets_floor` | No copy meets `X-Llmctl-Min-Score` (1.32+). The message gives each copy's scores. |
 | 401 | `invalid_api_key` | A call from outside the local networks without a valid key. |
 | 413 | `body_too_large` | Body over 256 MiB. |
 | 502 | `upstream_unavailable` | No copy answered. |
@@ -325,7 +387,7 @@ these as normal:
 |---|---|---|
 | 404 `model_not_found` | Not running (stopped, evicted, never started) | Refresh `/v1/models`; wait and retry, or fall back to another model. Don't retry fast |
 | 503 `busy` (header `X-Llmctl-Busy: 1`) | Every slot of every copy is busy | Retry after a short backoff |
-| 503 `model_unavailable` | Configured but not answering: loading, restarting, crashed | Retry after `Retry-After` if sent, else back off |
+| 503 `model_unavailable` | Configured but not answering: loading, restarting, crashed, or being evaluated (`llmctl eval`, up to 30 min; asked by exact id with no other copy) | Retry after `Retry-After` if sent, else back off |
 | 503 `no_models` | Nothing of that kind runs anywhere | As for 404 |
 | 502 `upstream_unavailable` | No copy answered (an engine or gateway restarting) | Retry with backoff |
 | Connection refused or reset | The gateway itself restarting | Retry after a second or two |
