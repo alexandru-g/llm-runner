@@ -142,8 +142,8 @@ against it.
   labels listed in the README ("Monitoring and operations"). New metrics
   and label values may appear; the engines' own metrics are theirs.
 - In `GET /v1/models`, each model's `llmctl` object: `backend`, `api`,
-  `port`, `path_prefix`, `status` (`ready`, `loading`, `down`, and since 1.2
-  `restarting`, `crashed`), `restarts` (1.2), `group`, `model_path`, `runtime`,
+  `port`, `path_prefix`, `status` (`ready`, `loading`, `down`, since 1.2
+  `restarting`, `crashed`, and since 1.32 `evaluating`: `llmctl eval` holds it), `restarts` (1.2), `group`, `model_path`, `runtime`,
   `image`, `image_digest`, `context`, `vision`, `embeddings`, `decision`,
   `parallel`, `node`, `local`, and `nodes` (each with `node`, `priority`,
   `local`, `status`, `port`, `context`, `vision`, `runtime`, `image`,
@@ -166,6 +166,17 @@ against it.
   reached only by its exact id (or `id@node`; a shared copy with the same id
   comes first otherwise), never by a group, label, prefix or an empty
   `model`, and is no member of a group entry.
+  Since 1.32 `eval` (and in each of `nodes`): `null`, or the latest `llmctl
+  eval` result on that node that still holds for the copy, with `score`,
+  `tier`, `run`, `measured`, `measured_as`, `suites` (each `score`, `passed`,
+  `ran`, `critical_failed`), `critical_failed`, `not_run`, `speed_current`,
+  `seconds_per_item`, `decode_tps` and `ttft_s`. The request headers
+  `X-Llmctl-Route` (`balanced`, `best`, `fastest`, `priority`),
+  `X-Llmctl-Suites` and `X-Llmctl-Min-Score` order and filter the copies a
+  request may go to, with the errors 400 `invalid_route` and 404
+  `no_model_meets_floor`; with none of them, a label is routed `balanced` and
+  an id or group by priority. How `balanced` weighs a score against speed may
+  be tuned in a minor release.
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
   gateway auth`.
 - Since 1.17: remote control, `POST /control/v1/exec` and `GET
@@ -195,7 +206,7 @@ that bumps the protocol version and is a major release.
 - State files under the state directory (`running.json`, `autostart.json`,
   `usage.json` (1.17), `label-cache.json` (1.19),
   `profiles.json`, `images.json`, `supervisor.json`, `events.jsonl`,
-  `holds.json`, `cache/`) and `config.json`. Use `llmctl ps --json` and `llmctl events
+  `holds.json`, `cache/`, `evals/` (1.32)) and `config.json`. Use `llmctl ps --json` and `llmctl events
   --json`. Use the commands that manage
   them.
 - The exact engine arguments llmctl generates, and the images and engine

@@ -5899,6 +5899,10 @@ def _document_node_option() -> None:
             _node_option(cmd)
 
 
+from llm_runner.evals.commands import eval_cmd, evals_cmd  # noqa: E402
+
+cli.add_command(eval_cmd)
+cli.add_command(evals_cmd)
 _document_node_option()
 
 
