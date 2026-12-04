@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.33.0] - 2026-12-04
+
 ### Added
 
 - Split GGUFs (`…-00001-of-00002.gguf`, …) are one model: `list` shows the set
@@ -911,6 +913,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.33.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.33.0
 [1.32.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.32.0
 [1.31.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.31.0
 [1.30.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.30.0
