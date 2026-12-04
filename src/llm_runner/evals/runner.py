@@ -20,6 +20,8 @@ from llm_runner import gpu as gpu_mod
 from llm_runner import labels as labels_mod
 from llm_runner import process as proc
 from llm_runner import speedtest as st
+from llm_runner import tool_schemas
+from llm_runner.backends import LLAMA
 from llm_runner.evals import checks, store
 from llm_runner.evals.suites import FULL, LIGHT, Suite, all_suites
 
@@ -207,7 +209,9 @@ def ask(t: st.Target, model: str, item: dict, max_tokens: int, timeout: float) -
     body = {"model": model, "messages": item["messages"], "max_tokens": max_tokens,
             "stream": True, "stream_options": {"include_usage": True}, "seed": 1234}
     if item.get("tools"):
-        body["tools"] = item["tools"]
+        # As the gateway sends them, so the scores are what clients get.
+        body["tools"] = (tool_schemas.flatten_tools(item["tools"]) if t.backend == LLAMA
+                         else None) or item["tools"]
     if item.get("tool_choice"):
         body["tool_choice"] = item["tool_choice"]
     start = time.perf_counter()

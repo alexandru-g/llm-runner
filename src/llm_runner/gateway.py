@@ -59,9 +59,10 @@ from llm_runner import metrics as metrics_mod
 from llm_runner import usage as usage_mod
 from llm_runner import process as proc
 from llm_runner import supervisor as sup_mod
-from llm_runner import tracing
+from llm_runner import tool_schemas, tracing
 from llm_runner.evals.published import Published
-from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SGLANG, VLLM,
+from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LLAMA, OMNI, SGLANG,
+                                 VLLM,
                                  health_path, hf_has_vision, is_decision_model)
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
                                 MIN_SCORE_HEADER, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
@@ -1299,8 +1300,20 @@ def make_handler(gw: Gateway):
                 except Unroutable as e:
                     return self._error(e.status, e.code, e.message)
                 local_path = "/" + rest + ("?" + query if query else "")
+                fixed: list[bytes] = []
+
+                def raw_body_for(c: Instance) -> bytes:
+                    if not self._reshape_tools(c):
+                        return body
+                    if not fixed:
+                        try:
+                            doc = tool_schemas.for_llama(json.loads(body)) if body else None
+                        except ValueError:
+                            doc = None
+                        fixed.append(json.dumps(doc).encode() if doc is not None else body)
+                    return fixed[0]
                 return self._forward(cands, lambda c: local_path if c.local
-                                     else f"/m/{c.id}{local_path}", lambda c: body)
+                                     else f"/m/{c.id}{local_path}", raw_body_for)
 
             if path.startswith("/v2/models/"):
                 return self._kserve(path, query, body, hop)
@@ -1355,17 +1368,29 @@ def make_handler(gw: Gateway):
                     return self._busy()
             # A prefix, group, pin or nothing was sent: each instance gets its
             # own exact name (vLLM insists on it; a hop routes by it).
-            bodies: dict[str, bytes] = {}
+            # A llama.cpp model here gets tool schemas it can read (tool_schemas).
+            bodies: dict[tuple[str, bool], bytes] = {}
+            reshaped = None if by_header else tool_schemas.for_llama(payload)
 
             def body_for(c: Instance) -> bytes:
-                if by_header or requested == c.id:
+                use = reshaped if reshaped is not None and self._reshape_tools(c) else None
+                if use is None and (by_header or requested == c.id):
                     return body
-                if c.id not in bodies:
-                    bodies[c.id] = json.dumps({**payload, "model": c.id}).encode()
-                return bodies[c.id]
+                key = (c.id, use is not None)
+                if key not in bodies:
+                    bodies[key] = json.dumps({**(use or payload), "model": c.id}).encode()
+                return bodies[key]
             if by_header and requested is not None:
                 self.headers.replace_header("X-Model", cands[0].id)
             return self._forward(cands, lambda c: self.path, body_for)
+
+        def _reshape_tools(self, c: Instance) -> bool:
+            """Whether a request to ``c`` gets its tool schemas reshaped: only a
+            llama.cpp model on this node (another node does it for its own),
+            unless the client asked for them as they are."""
+            return c.local and c.info.get("backend") == LLAMA and \
+                (self.headers.get(tool_schemas.HEADER) or "").strip().lower() != \
+                tool_schemas.AS_IS
 
         def _route_wanted(self) -> Route | None:
             """The client's X-Llmctl-Route/-Suites/-Min-Score (raises Unroutable)."""

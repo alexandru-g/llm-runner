@@ -177,6 +177,11 @@ against it.
   `no_model_meets_floor`; with none of them, a label is routed `balanced` and
   an id or group by priority. How `balanced` weighs a score against speed may
   be tuned in a minor release.
+  Since 1.34 a request to a llama.cpp model has its tools' top-level
+  `oneOf`/`anyOf` reshaped into one object (`X-Llmctl-Tool-Schemas: as-is`
+  turns it off). Covered: the header and that the parameters reach the model.
+  Not covered: the wording of the sentence added to the description, or which
+  engines get it (it stops once llama.cpp handles such schemas).
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
   gateway auth`.
 - Since 1.17: remote control, `POST /control/v1/exec` and `GET

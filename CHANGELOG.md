@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool calls with a top-level `oneOf`/`anyOf` in their parameters came back as
+  `{}` from llama.cpp models (llama.cpp b11804 up to at least b12977 builds the
+  grammar from the alternatives alone). The gateway now reshapes such a schema
+  for a llama.cpp model into one object with every alternative's parameters,
+  keeps what all of them require, and names the allowed sets in the tool's
+  description. `X-Llmctl-Tool-Schemas: as-is` turns it off. `llmctl eval` sends
+  tools the same way. Checked on b12977 with Qwen3.5-4B on the CPU: `{}` as
+  sent, `{"series": [...], "sensitivity": "medium"}` reshaped.
+
 ## [1.33.0] - 2026-12-04
 
 ### Added
