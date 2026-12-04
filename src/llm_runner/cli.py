@@ -146,8 +146,11 @@ def _build_llama_cmd(model_path: Path, mmproj: Path | None, port: int, ctx_size:
     # MTP head). llama-server runs the drafter to propose up to spec_n_max
     # tokens per step and the base model verifies them in one pass.
     if draft_path and draft_path.exists():
+        # `--draft builtin` (the drafter is the model's own MTP layers): no
+        # separate drafter file; llama.cpp loads the layers for draft-mtp.
+        own = draft_path == model_path
         cmd.extend([
-            "--model-draft", str(draft_path),
+            *(() if own else ("--model-draft", str(draft_path))),
             "--spec-type", spec_type,
             "--spec-draft-n-max", str(spec_n_max),
         ])
@@ -158,16 +161,21 @@ def _build_llama_cmd(model_path: Path, mmproj: Path | None, port: int, ctx_size:
 
 def _builtin_draft(model_path: Path, backend: str,
                    spec_type: str | None) -> tuple[Path, str]:
-    """``--draft builtin``: the checkpoint's own drafter, and vLLM's method
-    for it (``mtp`` or ``dspark``)."""
-    if backend != VLLM:
-        raise click.UsageError("--draft builtin drafts with a checkpoint's own MTP layers "
-                               "on vllm; for llama, a drafter GGUF beside the model is "
-                               "attached on its own, or pass --draft PATH.")
+    """``--draft builtin``: the model's own drafter, and how it's run: vLLM's
+    method (``mtp`` or ``dspark``), or llama-server's ``draft-mtp`` for a GGUF
+    with MTP layers (Qwen4)."""
+    if backend not in (VLLM, LLAMA):
+        raise click.UsageError("--draft builtin drafts with a model's own MTP layers, on "
+                               "vllm or llama.")
     method = registry.builtin_drafter(model_path)
     if method is None:
+        where = "in the GGUF" if backend == LLAMA else "in its config.json"
         raise click.UsageError(f"{model_path.name} has no drafter of its own (no MTP layers "
-                               "in its config.json); pass one with --draft PATH.")
+                               f"{where}); pass one with --draft PATH.")
+    if backend == LLAMA:
+        if spec_type is not None and spec_type != "draft-mtp":
+            raise click.UsageError("--draft builtin drafts with draft-mtp; drop --spec-type.")
+        return model_path, "draft-mtp"
     if spec_type is not None and spec_type != method:
         raise click.UsageError(f"--draft builtin drafts with {method}; drop --spec-type.")
     return model_path, method
@@ -207,6 +215,62 @@ def _resolve_draft(draft_spec: str | None, auto_spec: ModelSpec | None,
     if hf:
         return None
     return auto_spec.draft_path if auto_spec else None
+
+
+def _engram_file(engram: str, model_path: Path) -> Path:
+    """``run --engram``: the engram table file a name or path means, for a
+    model that has one."""
+    from llm_runner import estimate as est
+    if not est.engram_bytes(registry.split_files(model_path)):
+        raise click.BadOptionUsage("--engram", f"{model_path.name} has no engram "
+                                   "(per-layer token embedding table) to swap.")
+    given = Path(engram).expanduser()
+    if given.is_file():
+        return given.resolve()
+    folder = model_path.parent
+    found = sorted({f.resolve() for d in (folder, folder / "engram", folder.parent / "engram")
+                    if d.is_dir() for f in d.iterdir()
+                    if f.is_file() and registry.is_engram_file(f.name)
+                    and engram.lower() in f.name.lower()})
+    if len(found) == 1:
+        return found[0]
+    have = sorted({f.name for d in (folder, folder / "engram") if d.is_dir()
+                   for f in d.iterdir() if registry.is_engram_file(f.name)})
+    raise click.BadOptionUsage("--engram", (
+        f"'{engram}' matches several engram tables: " + ", ".join(f.name for f in found))
+        if found else f"No engram table matching '{engram}' beside {model_path.name}"
+        + (f" (there: {', '.join(have)})" if have else
+           " (`llmctl download REPO --file engram/<file>` fetches one)") + ".")
+
+
+# llama.cpp reads a per-layer embedding table this big from disk on demand
+# (--lazy-mode auto); smaller ones it keeps in RAM anyway.
+_LAZY_MIN = 4 << 30
+# `--engram-in auto` keeps it in RAM when this much would still be free.
+_ENGRAM_RAM_SPARE_MIB = 16384
+
+
+def _engram_residency(engram_in: str, cmd: list[str], extra_args: list[str]) -> list[str]:
+    """``--engram-in``: llama.cpp's ``--lazy-mode`` for a big engram (Qwen4's),
+    unless -X sets it. Says where the table goes."""
+    from llm_runner import estimate as est
+    from llm_runner import gpu
+    if any(a in ("--lazy-mode", "-lzm") for a in extra_args):
+        return []
+    size = est.engram_bytes([f for f in est.model_files(cmd) if f.is_file()])
+    if size < _LAZY_MIN:
+        return []
+    gib = f"{size / (1 << 30):.1f} GiB"
+    where = engram_in
+    if where == "auto":
+        mem = backends._system_memory_mib()
+        where = "ram" if not gpu.is_jetson() and mem and \
+            mem[0] >= size / (1 << 20) + _ENGRAM_RAM_SPARE_MIB else "disk"
+    if where == "ram":
+        click.echo(f"Engram: {gib} kept in RAM (--lazy-mode off).")
+        return ["--lazy-mode", "off"]
+    click.echo(f"Engram: {gib} read from disk as needed (--lazy-mode on).")
+    return ["--lazy-mode", "on"]
 
 
 def _run_option_args(ctx: click.Context) -> list[str]:
@@ -1714,6 +1778,19 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
                    "RAM (llama.cpp's --n-cpu-moe), so a model bigger than the GPU runs. "
                    "auto picks the fewest that fit the free GPU memory. Slower than all "
                    "on the GPU; the attention and shared weights stay there.")
+@click.option("--engram", "engram", default=None, metavar="NAME|PATH",
+              help="Models with an engram (Qwen4): load this engram table instead of the "
+                   "one that came with the quant, e.g. q8_0 for an "
+                   "...-engram-Q8_0.gguf_file in its model folder (or its engram/), or a "
+                   "path. It stays in system RAM like the default one: a better table "
+                   "costs RAM, not GPU memory.")
+@click.option("--engram-in", "engram_in", type=click.Choice(["auto", "ram", "disk"]),
+              default="auto", show_default=True,
+              help="Models with an engram over 4 GiB (Qwen4): keep the table in RAM "
+                   "(read once at start), or read its rows from disk as they're needed "
+                   "(llama.cpp's --lazy-mode). auto: RAM when it fits with 16 GiB of "
+                   "free memory to spare, except on a Jetson, whose memory the GPU "
+                   "shares; disk otherwise.")
 @click.option("--no-vision", is_flag=True, default=False,
               help="Skip the vision projector (mmproj) to free ~1-1.5 GB of VRAM "
                    "on vision models you only use for text.")
@@ -1793,7 +1870,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         reasoning: bool | None, reasoning_effort: str | None, sampling: str,
         kv_quant: str, gpu_mem: float | None, tool_parser: str | None,
         reasoning_parser: str | None, trust_remote_code: bool,
-        n_gpu_layers: int, cpu_moe: str | None, no_vision: bool, no_mmproj_offload: bool,
+        n_gpu_layers: int, cpu_moe: str | None, engram: str | None, engram_in: str,
+        no_vision: bool,
+        no_mmproj_offload: bool,
         embeddings: bool | None, pooling: str, batch_size: int | None,
         ubatch_size: int | None, draft_spec: str | None, no_draft: bool,
         spec_type: str | None, spec_n_max: int, n_parallel: int | None,
@@ -1932,6 +2011,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     else:
         binary = _require_backend(backend)
     _warn_foreign_flags(ctx, backend)
+    if engram is not None and backend != LLAMA:
+        raise click.UsageError("--engram swaps a GGUF's engram table (llama-server).")
     if kv_cache_mem is not None:
         if backend != VLLM:
             raise click.UsageError("--kv-cache-mem is vllm-only (--kv-cache-memory-bytes).")
@@ -2092,6 +2173,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         # does) instead of the GGUF path, so it matches the gateway's /v1/models.
         if not any(a in ("--alias", "-a") for a in extra_args):
             cmd += ["--alias", name]
+        if engram is not None:
+            cmd += ["--ple", str(_engram_file(engram, model_path))]
+        cmd += _engram_residency(engram_in, cmd, extra_args)
         if cpu_moe is not None:
             cmd += _cpu_moe_args(cpu_moe, cmd, model_path, extra_args, runtime)
         # Decision endpoints never reuse the prompt cache (cache_prompt off), but
@@ -2124,7 +2208,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         return _print_estimate(name, backend, cmd, runtime, gpu_mem, json_out,
                                run_args=run_args, binary=binary if host_llama else None)
     if backend == LLAMA and not force:
-        _fit_check(model_path, mmproj if not no_mmproj_offload else None, draft_path,
+        # A built-in drafter is the model's own layers: already in its weights.
+        _fit_check(model_path, mmproj if not no_mmproj_offload else None,
+                   None if draft_path == model_path else draft_path,
                    n_gpu_layers, runtime, cmd=cmd)
     rec = proc.start(name=name, cmd=cmd, port=chosen_port,
                      model_path=str(model_path), run_args=run_args,
@@ -2156,6 +2242,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             n = ("the drafter's block size" if spec_type == "dspark"
                  else f"num_speculative_tokens={spec_n_max}")
             click.echo(f"Speculative drafter: the checkpoint's own ({spec_type}, {n})")
+        elif draft_spec == registry.BUILTIN_DRAFT:
+            click.echo(f"Speculative drafter: the model's own MTP layers (--spec-type "
+                       f"{spec_type} --spec-draft-n-max {spec_n_max})")
         elif backend in HF_ENGINES:
             click.echo(f"Speculative drafter: {draft_path.name}  "
                        f"(num_speculative_tokens={spec_n_max})")
@@ -2376,9 +2465,15 @@ def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
     if not free:
         return
     parts = [("weights", model_path), ("projector", mmproj), ("drafter", draft)]
-    sizes = [(what, p.stat().st_size >> 20) for what, p in parts if p is not None and p.exists()]
+    sizes = [(what, registry.gguf_size(p) >> 20) for what, p in parts
+             if p is not None and p.exists()]
+    files = [f for f in est.model_files(cmd) if f.is_file()] if cmd else []
+    if files and sizes and sizes[0][0] == "weights":
+        sizes[0] = ("weights", sum(f.stat().st_size for f in files) >> 20)
     per = est.experts(model_path) if cmd else ()
     in_ram = sum(per[:est.cpu_moe_layers(cmd, len(per))]) >> 20 if per else 0
+    if files and est.engram_in_ram(cmd):
+        in_ram += est.engram_bytes(files) >> 20
     if in_ram:
         sizes[0] = ("weights", sizes[0][1] - in_ram)
     need, have = sum(mib for _, mib in sizes), sum(free)
@@ -4606,6 +4701,8 @@ def _preprocessor_shapes(folder: Path, graph: str) -> dict[str, str] | None:
 def _gguf_kind(name: str) -> str:
     if "mmproj" in name.lower():
         return "mmproj"
+    if registry.is_engram_file(name):
+        return "engram"
     return "draft" if registry._looks_like_draft(Path(name).stem) else "quant"
 
 
@@ -4622,7 +4719,25 @@ def _gguf_files(rfilenames: list[str]) -> dict[str, str]:
                 if f.endswith(".gguf_file") and "mainline" in f.lower()}
     kinds = {_gguf_kind(n) for n in mainline.values()}
     files = {**{f: n for f, n in plain.items() if _gguf_kind(n) not in kinds}, **mainline}
+    # Engram tables (Qwen4) keep their own name: `run --engram` finds them.
+    files.update({f: Path(f).name for f in rfilenames if registry.is_engram_file(Path(f).name)})
     return {f: n for f, n in files.items() if "imatrix" not in n.lower()}
+
+
+def _split_sets(names: list[str]) -> dict[str, list[str]]:
+    """``{first file: every file of its set}`` for the quants in ``names``; a
+    single-file quant is its own set. A set's later files aren't keys."""
+    sets: dict[str, list[str]] = {}
+    for f in names:
+        part = registry.split_part(Path(f).stem)
+        if part is None:
+            sets[f] = [f]
+        elif part[1] == 1:
+            base, _, n = part
+            rest = [Path(f).with_name(f"{base}-{i:05d}-of-{n:05d}.gguf").as_posix()
+                    for i in range(1, n + 1)]
+            sets[f] = [x for x in rest if x in names]
+    return sets
 
 
 def _fetch_generation_config(info, repo_id: str, target_dir: Path) -> None:
@@ -4714,8 +4829,21 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
     # Drafters may live in an MTP/ subdir (rfilename keeps the path), so match
     # on the local name, not the full rfilename.
     draft_names = sorted(f for f in siblings if _gguf_kind(local_names[f]) == "draft")
-    companions = set(mmproj_names) | set(draft_names)
-    quant_names = sorted(f for f in siblings if f not in companions)
+    engram_names = sorted(f for f in siblings if _gguf_kind(local_names[f]) == "engram")
+    companions = set(mmproj_names) | set(draft_names) | set(engram_names)
+    sets = _split_sets(sorted(f for f in siblings if f not in companions))
+    quant_names = sorted(sets)
+
+    def set_size(name: str) -> int | None:
+        sizes = [getattr(siblings[f], "size", None) for f in sets.get(name, [name])]
+        return sum(sizes) if all(x is not None for x in sizes) else None
+
+    def set_title(name: str) -> str:
+        files = sets.get(name, [name])
+        label = local_names[name]
+        if len(files) > 1:
+            label = f"{registry.split_part(Path(label).stem)[0]}  ({len(files)} files)"
+        return f"{_fmt_size(set_size(name))}  {label}"
     if not quant_names:
         raise click.UsageError(f"No quant .gguf files (non-mmproj) found in {repo_id}.")
 
@@ -4726,14 +4854,8 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
             raise click.UsageError(
                 "questionary not installed. Re-run ./install.sh, or pass --file <name>."
             ) from e
-        choices = [
-            questionary.Choice(
-                title=f"{_fmt_size(getattr(siblings[name], 'size', None))}  "
-                      f"{local_names[name]}",
-                value=name,
-            )
-            for name in quant_names
-        ]
+        choices = [questionary.Choice(title=set_title(name), value=name)
+                   for name in quant_names]
         selected = questionary.select(
             f"Select a quant from {repo_id}:",
             choices=choices,
@@ -4745,17 +4867,26 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
         # The repo path, or the name the file is saved as.
         by_local = {v: k for k, v in local_names.items()}
         if filename not in siblings and filename not in by_local:
+            # A quant's name alone (UD-IQ4_XS), when it picks out one quant.
+            hits = [q for q in quant_names if re.search(
+                rf"(^|[-_/.]){re.escape(filename.lower())}([-_/.]|$)", q.lower())]
+            if len(hits) == 1:
+                filename = hits[0]
+        if filename not in siblings and filename not in by_local:
             raise click.UsageError(
                 f"'{filename}' not found in {repo_id}. Available .gguf files:\n  "
                 + "\n  ".join(sorted(local_names.values()))
             )
         selected = filename if filename in siblings else by_local[filename]
+        # Any file of a split set means the set.
+        selected = next((first for first, files in sets.items() if selected in files),
+                        selected)
 
     # `--file <mmproj> --subdir <folder>` fetches only a vision projector into
     # an existing model folder (e.g. a base model's mmproj for a fine-tune whose
     # GGUF repo ships none): no companion prompts, and the folder keeps
     # recording the repo its quant came from.
-    companion_only = selected in mmproj_names
+    companion_only = selected in mmproj_names or selected in engram_names
     if companion_only:
         no_mmproj = no_draft = True
 
@@ -4810,7 +4941,7 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
     target_dir.mkdir(parents=True, exist_ok=True)
     click.echo(f"Target: {target_dir}")
 
-    to_download = [selected]
+    to_download = list(sets.get(selected, [selected]))
     to_download += [chosen_mmproj] if chosen_mmproj else []
     to_download += [chosen_draft] if chosen_draft else []
     for f in to_download:
@@ -5809,7 +5940,7 @@ def _removal_plan(spec: ModelSpec) -> list[Path]:
     if spec.model_path.is_dir():
         return [spec.model_path]
     folder = spec.model_path.parent
-    paths = [spec.model_path]
+    paths = registry.split_files(spec.model_path)
     siblings = [s for s in discover_models().values()
                 if s.model_path.parent == folder and s.model_path != spec.model_path
                 and not s.model_path.is_dir()]

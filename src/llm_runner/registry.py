@@ -78,6 +78,43 @@ def _looks_like_draft(stem: str) -> bool:
     return any(hint in low for hint in _DRAFT_NAME_HINTS)
 
 
+# A GGUF split into several files (llama.cpp's gguf-split): `x-00001-of-00003.gguf`
+# and so on. llama-server takes the first and finds the rest beside it; llmctl
+# lists the set as one model, keyed without the suffix (1.33).
+_SPLIT = re.compile(r"^(?P<base>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})$")
+
+
+def split_part(stem: str) -> tuple[str, int, int] | None:
+    """``(base stem, index, count)`` of a split GGUF's file, else None."""
+    m = _SPLIT.match(stem)
+    if not m or not 1 <= int(m["i"]) <= int(m["n"]):
+        return None
+    return m["base"], int(m["i"]), int(m["n"])
+
+
+def split_files(path: Path) -> list[Path]:
+    """Every file of the set ``path`` belongs to that is on disk, first to
+    last (just ``[path]`` for a single-file GGUF)."""
+    part = split_part(path.stem)
+    if part is None:
+        return [path]
+    base, _, n = part
+    files = [path.with_name(f"{base}-{i:05d}-of-{n:05d}{path.suffix}") for i in range(1, n + 1)]
+    return [f for f in files if f.exists()]
+
+
+def is_engram_file(name: str) -> bool:
+    """A standalone engram table (Qwen4's ``…-engram-Q8_0.gguf_file``): a
+    model's swappable part (`run --engram`), not a model of its own."""
+    low = name.lower()
+    return "engram" in re.split(r"[-_.]+", low) and low.endswith((".gguf", ".gguf_file"))
+
+
+def gguf_size(path: Path) -> int:
+    """Bytes of a GGUF on disk, every file of a split one."""
+    return sum(f.stat().st_size for f in split_files(path))
+
+
 # `run --draft builtin`: draft with the checkpoint's own MTP layers (vllm).
 BUILTIN_DRAFT = "builtin"
 
@@ -87,7 +124,14 @@ def builtin_drafter(model_path: Path) -> str | None:
     ``dspark`` for Inkling 2's block drafter (``mtp_config`` with the weights in
     ``mtp.safetensors``), ``mtp`` for MTP layers (Qwen3.5's
     ``mtp_num_hidden_layers``, DeepSeek/GLM's ``num_nextn_predict_layers``).
-    None for a GGUF, or a checkpoint without one."""
+    For a GGUF, ``mtp`` when it declares MTP layers
+    (``<arch>.nextn_predict_layers``, Qwen4), which llama-server loads for
+    ``--spec-type draft-mtp``. None without one."""
+    if model_path.is_file() and model_path.suffix == ".gguf":
+        meta = backends.gguf_metadata(model_path, lambda k: k == "general.architecture"
+                                      or k.endswith(".nextn_predict_layers"))
+        n = meta.get(f"{meta.get('general.architecture')}.nextn_predict_layers")
+        return "mtp" if isinstance(n, int) and n > 0 else None
     if not model_path.is_dir():
         return None
     try:
@@ -277,13 +321,15 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
         if "mmproj" not in p.name.lower() and not _looks_like_draft(p.stem)
         # Not in an install that's still being verified (.install-*), etc.
         and not any(part.startswith(".") for part in p.relative_to(base).parts[:-1])
+        # A split GGUF is its first file; the others come with it.
+        and (split_part(p.stem) or ("", 1, 1))[1] == 1 and not is_engram_file(p.name)
     ]
     hf_dirs = _find_hf_dirs(base)
 
     # Group by preferred key so collisions can be disambiguated by parent.
     by_key: dict[str, list[Path]] = {}
     for p in candidates:
-        by_key.setdefault(p.stem.lower(), []).append(p)
+        by_key.setdefault((split_part(p.stem) or (p.stem,))[0].lower(), []).append(p)
     for d in hf_dirs:
         by_key.setdefault(dir_key(d, base), []).append(d)
 
@@ -308,7 +354,7 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
                     key=key,
                     model_path=p,
                     mmproj_path=_find_mmproj(p.parent),
-                    size=p.stat().st_size,
+                    size=gguf_size(p),
                     draft_path=_find_draft(p.parent),
                     decision=backends.is_decision_model(p),
                 )

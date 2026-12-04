@@ -169,7 +169,8 @@ def _sampling_values(t: Target) -> list[tuple[Any, str]]:
 
 
 def _builtin_drafter(t: Target) -> str | None:
-    """vLLM's method for the checkpoint's own drafter (`--draft builtin`)."""
+    """The model's own drafter (`--draft builtin`): vLLM's method for a
+    checkpoint's, or ``mtp`` for a GGUF's MTP layers."""
     return builtin_drafter(t.spec.model_path)
 
 
@@ -191,8 +192,8 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend in (LLAMA, *HF_ENGINES) and t.spec.has_draft),
     Setting("draft_spec", "Drafter",
             lambda t: [(None, "off"),
-                       ("builtin", f"the checkpoint's own ({_builtin_drafter(t)})")],
-            lambda t: t.backend == VLLM and not t.spec.has_draft
+                       ("builtin", f"the model's own ({_builtin_drafter(t)})")],
+            lambda t: t.backend in (VLLM, LLAMA) and not t.spec.has_draft
             and _builtin_drafter(t) is not None),
     Setting("reasoning", "Reasoning", _reasoning_values,
             lambda t: t.backend == LLAMA),
@@ -403,8 +404,9 @@ class _Menu:
         return " · ".join(parts) or "all defaults"
 
     def warning(self, current: dict) -> str | None:
-        if self.target.backend == LLAMA and self.target.spec.has_draft \
-                and current.get("no_draft") is False and current.get("kv_quant", "f16") != "f16":
+        drafting = (self.target.spec.has_draft and current.get("no_draft") is False) or \
+            current.get("draft_spec") == "builtin"
+        if self.target.backend == LLAMA and drafting and current.get("kv_quant", "f16") != "f16":
             return ("quantized KV drops MTP acceptance to ~0%: "
                     "turn the drafter off, or use f16")
         if current.get("no_vision") and current.get("no_mmproj_offload"):
