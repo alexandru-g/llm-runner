@@ -174,6 +174,18 @@ def _builtin_drafter(t: Target) -> str | None:
     return builtin_drafter(t.spec.model_path)
 
 
+def _tool_format(t: Target) -> str | None:
+    """The llama.cpp parser that would drop this model's tool parameters
+    beside a top-level oneOf/anyOf (tool_schemas), or None."""
+    if t.backend != LLAMA:
+        return None
+    from llm_runner import labels
+    try:
+        return labels.template_features(t.spec.model_path).get("tool_format")
+    except Exception:
+        return None
+
+
 def _draft_title(t: Target) -> str:
     return f"on ({t.spec.draft_path.name})" if t.spec.draft_path else "on"
 
@@ -224,6 +236,11 @@ SETTINGS: list[Setting] = [
             custom="Layers whose experts stay in system RAM (a number, or auto):"),
     Setting("llama_bin", "llama.cpp build", _llama_values,
             lambda t: t.backend == LLAMA and len(_llama_values(t)) > 1),
+    Setting("tool_schemas", "Tool schemas",
+            lambda t: [(None, f"reshaped (llama.cpp's {_tool_format(t)} parser drops the "
+                              "parameters beside a top-level oneOf/anyOf)"),
+                       ("as-is", "as sent")],
+            lambda t: _tool_format(t) is not None),
     Setting("dedicated", "Routing",
             lambda t: [(False, "shared (its group and labels reach it)"),
                        (True, "dedicated (only its own name; for tests and one client)")],
@@ -269,8 +286,9 @@ PROFILES: list[Profile] = [
 RESERVED = {"last", "default"} | {p.name for p in PROFILES}
 # Who the model is and what serves it, not how it runs: profiles neither set
 # nor reset these (``last`` restores them). ``cpu_moe`` is what this machine
-# needs to hold the model at all, so a profile leaves it too.
-KEEP = {"group_name", "backend", "dedicated", "llama_bin", "cpu_moe"}
+# needs to hold the model at all, so a profile leaves it too; ``tool_schemas``
+# is what its clients send.
+KEEP = {"group_name", "backend", "dedicated", "llama_bin", "cpu_moe", "tool_schemas"}
 
 
 def _load(path) -> dict:

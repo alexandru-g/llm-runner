@@ -30,6 +30,7 @@ from llm_runner import labels as labels_mod
 from llm_runner import llama_builds
 from llm_runner import config as config_mod
 from llm_runner import process as proc
+from llm_runner import tool_schemas as tool_schemas_mod
 from llm_runner import usage as usage_mod
 from llm_runner import registry
 from llm_runner import cv
@@ -1672,6 +1673,13 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               help="Only its own name reaches it: no group, label or prefix routes "
                    "requests to it, and it never takes over for another copy. For a test "
                    "or one client's model (e.g. an agent's). Kept across restarts.")
+@click.option("--tool-schemas", "tool_schemas", type=click.Choice(["reshape", "as-is"]),
+              default=None,
+              help="llama.cpp models whose tool-call parser drops the parameters beside a "
+                   "top-level oneOf/anyOf (Qwen3-Coder's format: Qwen3.5-4, GLM, DeepSeek, "
+                   "...; calls come back as {}): reshape such schemas into one object "
+                   "before the model sees them (the default for these models), or send "
+                   "them as-is. Other models always get them as sent. Kept across restarts.")
 @click.option("--estimate", is_flag=True, default=False,
               help="Don't start it: print how much GPU memory it would take, and whether "
                    "it fits (llama: weights, projector, drafter, the KV cache from the "
@@ -1861,7 +1869,7 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         ctx_size: int | None, ft_path: Path | None, ft_name: str | None,
         group_name: str | None, owner: str | None, llama_bin: str | None, dedicated: bool,
-        estimate: bool, force: bool, wait: bool,
+        tool_schemas: str | None, estimate: bool, force: bool, wait: bool,
         as_json: bool,
         menu: bool | None, profile: str | None, extra: tuple[str, ...], env_pairs: tuple[str, ...],
         runtime_kind: str | None, image: str | None, allow_tag: bool, dns: str | None, gpu: str | None,
@@ -2203,6 +2211,15 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     else:
         group = "" if group_name.lower() == "none" else group_name
     group = ",".join(dict.fromkeys(g for g in registry.split_groups(group) if g != name))
+    # Tool schemas llama.cpp's parser would empty (tool_schemas): reshaped
+    # unless asked otherwise; the switch is only for models it applies to.
+    tool_format = tool_schemas_mod.format_of(backend, cmd, model_path)
+    if tool_schemas and tool_format is None:
+        raise click.BadOptionUsage(
+            "tool_schemas", f"--tool-schemas is only for llama.cpp models whose tool-call "
+            f"parser drops the parameters beside a top-level oneOf/anyOf; {name}'s "
+            + ("template keeps them." if backend == LLAMA else f"engine ({backend}) keeps them."))
+    tool_setting = tool_schemas_mod.AS_IS if tool_schemas == tool_schemas_mod.AS_IS else None
     if estimate:
         host_llama = backend == LLAMA and runtime["kind"] != containers.DOCKER
         return _print_estimate(name, backend, cmd, runtime, gpu_mem, json_out,
@@ -2216,7 +2233,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                      model_path=str(model_path), run_args=run_args,
                      backend=backend, env=env, group=group, runtime=runtime,
                      restart=restart, restart_max=restart_max, owner=owner,
-                     dedicated=dedicated, llama_bin=llama_bin)
+                     dedicated=dedicated, llama_bin=llama_bin, tool_schemas=tool_setting)
     usage_mod.note_start(str(model_path), rec.name)
     by, why = (ctx.obj or {}).get("by", "run"), (ctx.obj or {}).get("reason")
     proc.record_event(rec.name, "started", f"by {by}" + (f", {why}" if why else "")
@@ -2251,6 +2268,12 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         else:
             click.echo(f"Speculative drafter: {draft_path.name}  "
                        f"(--spec-type {spec_type} --spec-draft-n-max {spec_n_max})")
+    if tool_format:
+        click.echo(f"Tool schemas: as sent (--tool-schemas as-is), though llama.cpp's "
+                   f"{tool_format} parser drops parameters beside a top-level oneOf/anyOf"
+                   if tool_setting else
+                   f"a top-level oneOf/anyOf is reshaped into one object for llama.cpp's "
+                   f"{tool_format} parser (--tool-schemas as-is to send them as they are)")
     click.echo(f"Command: {shlex.join(cmd)}")
     click.echo(f"Logs:  {rec.log_file}")
     click.echo(f"Tail:  llmctl logs {rec.name}")
@@ -3497,7 +3520,8 @@ def _restart_one(ctx: click.Context, identifier: str,
                          model_path=spec.model_path, backend=spec.backend,
                          env=spec.env, group=spec.group, restart=spec.restart,
                          restart_max=spec.restart_max, owner=spec.owner,
-                         dedicated=spec.dedicated, llama_bin=spec.llama_bin)
+                         dedicated=spec.dedicated, llama_bin=spec.llama_bin,
+                         tool_schemas=spec.tool_schemas)
         click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}")
         return rec
 

@@ -22,6 +22,7 @@ from pathlib import Path
 
 from llm_runner import backends
 from llm_runner import config as config_mod
+from llm_runner import tool_schemas
 
 FILE = ".llmctl-labels.json"
 CACHE = "label-cache.json"
@@ -90,7 +91,9 @@ def _stamp(path: Path) -> tuple[int, int]:
 
 
 def template_features(path: Path) -> dict:
-    """``{"reasoning", "tools", "effort"}`` (bools) from a model's chat template.
+    """``{"reasoning", "tools", "effort"}`` (bools) from a model's chat template,
+    and ``tool_format``: for a GGUF, the llama.cpp parser that drops tool
+    parameters beside a top-level oneOf/anyOf (tool_schemas), else None.
     Reading a GGUF's header takes 0.1-0.2 s, so results are kept (in memory
     and in the state dir) until the file changes."""
     from llm_runner import process as proc
@@ -98,7 +101,7 @@ def template_features(path: Path) -> dict:
     try:
         size, mtime = _stamp(path)
     except OSError:
-        return {"reasoning": False, "tools": False, "effort": False}
+        return {"reasoning": False, "tools": False, "effort": False, "tool_format": None}
     hit = _template_cache.get(key)
     if hit and hit[:2] == (size, mtime):
         return hit[2]
@@ -111,16 +114,19 @@ def template_features(path: Path) -> dict:
         disk = {}
     rec = disk.get(key)
     if isinstance(rec, dict) and rec.get("size") == size and rec.get("mtime") == mtime \
-            and "effort" in rec:
+            and "tool_format" in rec:
         feats = {"reasoning": bool(rec.get("reasoning")), "tools": bool(rec.get("tools")),
-                 "effort": bool(rec.get("effort"))}
+                 "effort": bool(rec.get("effort")), "tool_format": rec.get("tool_format")}
     else:
         try:
             text = _template_text(path)
         except OSError:
             text = ""
         feats = {"reasoning": bool(_REASONING.search(text)), "tools": bool(_TOOLS.search(text)),
-                 "effort": bool(_EFFORT.search(text))}
+                 "effort": bool(_EFFORT.search(text)),
+                 # llama.cpp's parser for it drops parameters (tool_schemas).
+                 "tool_format": tool_schemas.dropping_parser(text)
+                 if path.suffix == ".gguf" else None}
         disk[key] = {"size": size, "mtime": mtime, **feats}
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)

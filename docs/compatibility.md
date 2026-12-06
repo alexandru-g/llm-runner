@@ -177,11 +177,15 @@ against it.
   `no_model_meets_floor`; with none of them, a label is routed `balanced` and
   an id or group by priority. How `balanced` weighs a score against speed may
   be tuned in a minor release.
-  Since 1.34 a request to a llama.cpp model has its tools' top-level
-  `oneOf`/`anyOf` reshaped into one object (`X-Llmctl-Tool-Schemas: as-is`
-  turns it off). Covered: the header and that the parameters reach the model.
-  Not covered: the wording of the sentence added to the description, or which
-  engines get it (it stops once llama.cpp handles such schemas).
+  Since 1.34 a request to a llama.cpp model whose tool-call parser drops the
+  parameters beside a top-level `oneOf`/`anyOf` has such schemas reshaped into
+  one object (since 1.35 only those models; `run --tool-schemas as-is` or
+  the request header `X-Llmctl-Tool-Schemas: as-is` turns it off), and
+  `tool_schemas` (`null` or `{"parser", "reshaped"}`) says so. Covered: the
+  header, the run option, the field's shape, and that the parameters reach
+  the model. Not covered: the wording of the sentence added to the
+  description, the parser names, or which models get it (it follows
+  llama.cpp's parsers, and stops once llama.cpp handles such schemas).
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
   gateway auth`.
 - Since 1.17: remote control, `POST /control/v1/exec` and `GET
