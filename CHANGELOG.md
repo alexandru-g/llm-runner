@@ -7,6 +7,41 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The estimate missed memory that grows with the context, so a launch could
+  look like it fit and then run out. Qwen4-35B-A3B with MTP and vision at 96k
+  was estimated at 23,498 MiB, loaded at 24,024, and ran out of memory on the
+  first request; on the Orin, 360k left 1.1 GB of RAM where the estimate
+  left about 5.6 GB. Now counted, from llama.cpp b12977's own buffer report:
+  - a sparse-attention indexer's key cache (Qwen4: 320 MiB per 64k);
+  - a model's own MTP layers (`--draft builtin`) only when they draft, in the
+    draft context they run in: their KV and indexer for the whole context and
+    its compute buffer (`mtp_context`). Without MTP their weights aren't
+    loaded and aren't counted;
+  - the attention mask (1 MiB per 1k context and micro-batch of 512);
+  - `first_image`: a Qwen-VL or Kimi projector warms up on a smaller image
+    than the largest it takes (Qwen4: 2,116 of 4,096 tokens), so the first
+    big image needs more (Qwen4: 540 MiB). At 88k, Qwen4 on the 4090 handled
+    text and crashed on the first 2048×2048 image.
+  On the 4090, Qwen4 with MTP and vision now comes out about 400 MiB (2%)
+  above what it measures at 64k-96k (the fixed compute allowance is
+  calibrated on Inkling and Gemma), so the fit check refuses its 72k and 80k
+  launches, which run: `--force` starts them (gpuq does).
+- `speedtest` said "no drafter" for a model drafting with its own MTP layers
+  (`--draft builtin`), next to the acceptance it measured.
+
+### Changed
+
+- An eval's speed holds for a model running with another context size: only
+  the other speed settings (slots, drafter, GPU layers, hardware) make it
+  `speed stale`, and `speed_current` false in `llmctl.eval`. A standby often
+  serves more context than it was evaluated at (Qwen4 on ws: 64k served, 32k
+  evaluated), which doesn't change how fast it answers the eval's prompts, and
+  routing then went without its speed. Results saved before this hold too: they
+  are checked at the context they were measured at. New results record a
+  `speed_any_context` fingerprint.
+
 ## [1.35.0] - 2026-12-06
 
 ### Changed

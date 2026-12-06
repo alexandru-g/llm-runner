@@ -267,7 +267,8 @@ as it was measured:
 items their suite marks critical (a project's must-pass cases). `seconds_per_item` is the mean time
 per answer, on the work every chat model gets (long-context and vision items
 left out). `speed_current` is false when the copy now runs with other launch
-settings than it was timed with (context, drafter, ...); its scores still hold
+settings than it was timed with (slots, drafter, GPU layers, ...; not the
+context size, which leaves it current); its scores still hold
 then, its speed doesn't count. A copy started with other weights, engine,
 reasoning or sampling settings has no `eval` until it's evaluated again.
 
