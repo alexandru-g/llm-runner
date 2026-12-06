@@ -7,6 +7,25 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The tool-schema reshaping of 1.34.0 is only for llama.cpp models whose
+  tool-call parser drops the parameters, worked out from the chat template as
+  llama.cpp picks its parser (b12977): Qwen3-Coder's format (Qwen3.5/3.8/4 and
+  fine-tunes), tagged arguments through the autoparser (GLM-4.7), DeepSeek
+  DSML, MiniCPM5, Ling 3, K2 Horizon, Harmony XML and the Muse formats. Gemma 4,
+  Inkling, GPT-OSS and the JSON formats now get every schema as sent. Checked
+  on the CPU with b12977: Gemma 4 E2B calls a `oneOf` tool correctly as sent;
+  GLM-4.7-Flash returns `{}` as sent and the right arguments reshaped.
+
+### Added
+
+- `run --tool-schemas reshape|as-is`, and a Tool schemas row in the launch
+  menu: only for the models above (anything else is refused, and the row isn't
+  shown), reshaping by default, kept across restarts. `/v1/models` carries
+  `llmctl.tool_schemas`: `null`, or `{"parser", "reshaped"}`. `apply` takes
+  `tool_schemas`. `llmctl eval` follows the model's setting.
+
 ## [1.34.0] - 2026-12-04
 
 ### Fixed

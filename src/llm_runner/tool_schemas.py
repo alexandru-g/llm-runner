@@ -5,22 +5,142 @@ from a top-level ``oneOf``/``anyOf`` alone. It drops the ``properties`` and
 ``required`` beside it, and when every parameter sits under one of those
 alternatives, none is left: the model's call arrives as ``{}``.
 
-So the gateway, and the eval runner, which talks to the engine directly,
-reshape such a schema before a llama.cpp model sees it. The alternatives
-become one object with all their parameters. What every alternative requires
-stays required, and the tool's description names the sets the model may give.
+Only some of llama.cpp's tool-call parsers lose them: those that write
+each argument as its own tag (``<parameter=…>``) and walk the schema's
+parameters to build the grammar (``foreach_parameter``). Qwen3-Coder's
+format (Qwen3.5/3.8/4, Nemotron Nano 3) is one; Gemma 4, Inkling and the JSON
+formats are not. :func:`parser_of` picks the parser from the chat template
+the way llama.cpp does (``common_chat_template_detect_params_init``, b12977).
+
+For a model with such a parser, the gateway and the eval runner (which talks
+to the engine directly) reshape a schema before the model sees it, unless it
+was started with ``run --tool-schemas as-is``. The alternatives become one
+object with all their parameters. What every alternative requires stays
+required, and the tool's description names the sets the model may give.
 Nested combinators are left alone; they work. A schema whose alternatives
-aren't plain objects (a ``$ref``, a string) is sent as it is.
+aren't plain objects (a ``$ref``, a string) is sent as it is. Every other
+model gets every schema as sent.
 
 The client still gets what the model called, so it should check calls
-against its full schema. A client can turn the reshaping off with
-``X-Llmctl-Tool-Schemas: as-is``.
+against its full schema. A client can turn the reshaping off for a request
+with ``X-Llmctl-Tool-Schemas: as-is``.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 HEADER = "X-Llmctl-Tool-Schemas"
 AS_IS = "as-is"
+RESHAPE = "reshape"
 _COMBINATORS = ("oneOf", "anyOf")
+
+
+# ---------------------------------------------------------------- parsers --
+
+def _has(src: str, *parts: str) -> bool:
+    return all(p in src for p in parts)
+
+
+# (name, drops parameters, matches): llama.cpp's specialised parsers in its
+# own order (b12977); the first match wins.
+_PARSERS: list[tuple[str, bool, object]] = [
+    ("Apertus 1.5", False, lambda s: _has(s, "You are Apertus 1.5 Omni", "<|inner_prefix|>",
+                                          "<|tools_prefix|>")),
+    ("Ministral 3", False, lambda s: _has(s, "[SYSTEM_PROMPT]", "[TOOL_CALLS]", "[ARGS]")
+     and "[CALL_ID]" not in s),
+    ("LLM-jp Harmony", False, lambda s: "chat_format=llm-jp-harmony-v1" in s),
+    ("Harmony XML", True, lambda s: _has(s, "<|channel|>", "<|constrain|>xml", "rfl:parameter")),
+    ("GPT-OSS", False, lambda s: "<|channel|>" in s),
+    ("Muse Spark", True, lambda s: _has(s, "to=commentary", "<|eom|>")),
+    ("Muse Glimmer", True, lambda s: _has(s, "<atem:function_calls>", "<|eom|>")),
+    ("Olala", False, lambda s: _has(s, "<|channel_start|>", "<toolcalls>")),
+    ("Functionary v3.2", False, lambda s: _has(s, ">>>all", ">>>${recipient}")),
+    ("Kimi K2", False, lambda s: _has(s, "<|tool_calls_section_begin|>", "<|tool_call_begin|>")),
+    ("Kimi K3", False, lambda s: _has(s, "<|open|>", "<|close|>", "<|end_of_msg|>")),
+    ("K2 Horizon", True, lambda s: _has(s, "<|ifm|im_start|>", "<ifm|tool_calls>")),
+    ("Ling 3", True, lambda s: _has(s, "<role>ASSISTANT</role>", "<arg_key>")),
+    ("Cohere2 MoE", False, lambda s: _has(s, "<|START_TEXT|>", "<|START_ACTION|>")),
+    ("LFM2", False, lambda s: _has(s, "<|tool_list_start|>", "<|tool_list_end|>")),
+    ("LFM2.5", False, lambda s: "List of tools: " in s and "<|tool_list_start|>" not in s),
+    ("GigaChat v3", False, lambda s: _has(s, "<|role_sep|>", "<|message_sep|>")
+     and "<|function_call|>" not in s),
+    ("MiniMax-M3", False, lambda s: _has(s, "]<]minimax[>[", "<tool_call>", "<invoke name=")),
+    ("DeepSeek DSML", True, lambda s: (_has(s, "dsml_token", "DSML") and (
+        "function_calls" in s or "tool_calls" in s)) or "｜DSML｜ calls>" in s),
+    ("Gemma 4", False, lambda s: "'<|tool_call>call:'" in s),
+    ("MiniCPM5", True, lambda s: _has(s, "Tool usage guidelines:", '<function name="',
+                                      '<param name="')),
+    ("TranslateGemma", False, lambda s: _has(s, "[source_lang_code]", "[target_lang_code]")),
+    ("Qwen3-Coder", True, lambda s: _has(s, "<tool_call>", "<function=", "<parameter=")
+     and "'<tool_call><function=' ~ tool_call.name ~ '>'" not in s),
+    ("Inkling", False, lambda s: _has(s, "<|message_user|>", "<|content_image|>")),
+]
+# No specialised parser: llama.cpp's autoparser reads the template, and gives
+# tagged arguments (GLM's <arg_key>, <parameter …>) the same parameter walk.
+_TAGGED_ARGS = ("<arg_key>", "<parameter=", "<parameter name=", "<param name=")
+
+
+def parser_of(template: str) -> tuple[str, bool] | None:
+    """``(parser, drops parameters)`` for a chat template, or None for one
+    without tool calls llama.cpp would know of."""
+    if not template:
+        return None
+    for name, drops, match in _PARSERS:
+        if match(template):
+            return name, drops
+    if any(t in template for t in _TAGGED_ARGS):
+        return "autoparser, tagged arguments", True
+    return None
+
+
+def dropping_parser(template: str) -> str | None:
+    """The parser's name when llama.cpp's parser for this template drops
+    parameters beside a top-level oneOf/anyOf, else None."""
+    found = parser_of(template)
+    return found[0] if found and found[1] else None
+
+
+def _flag(cmd, name: str) -> str | None:
+    cmd = list(cmd)
+    for i, a in enumerate(cmd[:-1]):
+        if a == name:
+            return cmd[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def format_of(backend: str, cmd, model_path: str | Path) -> str | None:
+    """For a llama.cpp model: the parser that would drop its tool parameters
+    (from ``--chat-template-file``/``--chat-template``, else the GGUF's own
+    template), or None when it keeps them or isn't llama.cpp."""
+    if backend != "llama":
+        return None
+    path = _flag(cmd or [], "--chat-template-file")
+    if path:
+        try:
+            return dropping_parser(Path(path).read_text(errors="replace"))
+        except OSError:
+            return None
+    inline = _flag(cmd or [], "--chat-template")
+    if inline:
+        return dropping_parser(inline)
+    from llm_runner import labels
+    try:
+        return labels.template_features(Path(model_path)).get("tool_format")
+    except Exception:
+        return None
+
+
+def reshapes(backend: str, cmd, model_path: str | Path, setting: str | None) -> str | None:
+    """The parser's name when a running model gets its tool schemas reshaped
+    (it drops parameters, and it wasn't started with ``--tool-schemas as-is``)."""
+    if setting == AS_IS:
+        return None
+    return format_of(backend, cmd, model_path)
+
+
+# ---------------------------------------------------------------- schemas --
 
 
 def _plain_object(alt) -> bool:

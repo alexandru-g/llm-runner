@@ -21,7 +21,6 @@ from llm_runner import labels as labels_mod
 from llm_runner import process as proc
 from llm_runner import speedtest as st
 from llm_runner import tool_schemas
-from llm_runner.backends import LLAMA
 from llm_runner.evals import checks, store
 from llm_runner.evals.suites import FULL, LIGHT, Suite, all_suites
 
@@ -203,14 +202,16 @@ class _Stream:
             self.finish = ch.get("finish_reason") or self.finish
 
 
-def ask(t: st.Target, model: str, item: dict, max_tokens: int, timeout: float) -> dict:
+def ask(t: st.Target, model: str, item: dict, max_tokens: int, timeout: float,
+        reshape: bool = False) -> dict:
     """One streamed request: the reply message, tokens and timings. Stopped
-    (``timed_out``) once it runs past ``timeout`` seconds."""
+    (``timed_out``) once it runs past ``timeout`` seconds. ``reshape``: send
+    the tools as the gateway would to this model (tool_schemas)."""
     body = {"model": model, "messages": item["messages"], "max_tokens": max_tokens,
             "stream": True, "stream_options": {"include_usage": True}, "seed": 1234}
     if item.get("tools"):
         # As the gateway sends them, so the scores are what clients get.
-        body["tools"] = (tool_schemas.flatten_tools(item["tools"]) if t.backend == LLAMA
+        body["tools"] = (tool_schemas.flatten_tools(item["tools"]) if reshape
                          else None) or item["tools"]
     if item.get("tool_choice"):
         body["tool_choice"] = item["tool_choice"]
@@ -277,6 +278,8 @@ def run(plan: Plan, *, deadline_s: float | None,
     extra_tokens = THINKING_TOKENS[plan.tier] if plan.thinking else 0
     rows: list[dict] = []
     until = started + deadline_s if deadline_s else None
+    reshape = tool_schemas.reshapes(rec.backend, rec.cmd, rec.model_path,
+                                    rec.tool_schemas) is not None
     proc.record_event(rec.name, "eval_start", f"{plan.tier}, {len(order)} items",
                       pid=rec.pid, by="eval")
     with Hold(rec, until):
@@ -292,7 +295,7 @@ def run(plan: Plan, *, deadline_s: float | None,
                 try:
                     cut = left is not None and left < cap       # the deadline comes first
                     r = ask(t, model, item, item.get("max_tokens", 1024) + extra_tokens,
-                            left if cut else cap)
+                            left if cut else cap, reshape=reshape)
                     ok, why = checks.check(item, r["reply"], box)
                     if not ok and r["timed_out"] and cut:
                         row.update(passed=None, reason="not finished (deadline)")

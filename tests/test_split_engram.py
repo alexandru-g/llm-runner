@@ -22,12 +22,16 @@ def _tensor(name: str, offset: int) -> bytes:
         struct.pack("<IQ", 0, offset)
 
 
-def write_gguf(path, tensors: list[tuple[str, int]], arch: str | None = "toy", **extra):
-    """A sparse GGUF whose tensor index says ``tensors`` (name, MiB)."""
+def write_gguf(path, tensors: list[tuple[str, int]], arch: str | None = "toy",
+               template: str | None = None, **extra):
+    """A sparse GGUF whose tensor index says ``tensors`` (name, MiB), with
+    ``template`` as its chat template."""
     kvs = [_kv("general.architecture", arch), _kv(f"{arch}.block_count", 2),
            _kv(f"{arch}.embedding_length", 1024), _kv(f"{arch}.attention.head_count", 8),
            _kv(f"{arch}.attention.head_count_kv", 8),
            *(_kv(f"{arch}.{k}", v) for k, v in extra.items())] if arch else []
+    if template:
+        kvs.append(_kv("tokenizer.chat_template", template))
     infos, offset = [], 0
     for name, mib in tensors:
         infos.append(_tensor(name, offset))

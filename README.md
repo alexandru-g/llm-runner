@@ -1383,11 +1383,16 @@ first. The client guide has the details.
 
 **Tool schemas for llama.cpp (1.34).** llama.cpp (b11804 to at least b12977)
 drops a tool's parameters when its schema has a top-level `oneOf`/`anyOf`, and
-the call arrives as `{}`. The gateway reshapes such a schema before a llama.cpp
-model sees it: one object with every alternative's parameters, and a sentence
-in the tool's description naming the sets it may give. `llmctl eval` sends
-tools the same way, so `ss6m-F01` scores what clients get. A client can opt out
-with `X-Llmctl-Tool-Schemas: as-is`.
+the call arrives as `{}`. Only some of its tool-call parsers do: those that tag
+each argument separately, such as Qwen3-Coder's format (Qwen3.5 to 4) and
+GLM's. For a model whose chat template picks one of those, the gateway
+reshapes such a schema before the model sees it: one object with every
+alternative's parameters, and a sentence in the tool's description naming the
+sets it may give. Other models (Gemma 4, Inkling, GPT-OSS, ...) get every
+schema as sent. `run --tool-schemas as-is` (or the Tool schemas row in the
+launch menu, shown only for those models) turns it off for a model; a client
+can opt out per request with `X-Llmctl-Tool-Schemas: as-is`. `llmctl eval`
+sends tools as the gateway would, so `ss6m-F01` scores what clients get.
 
 ### Chatting with a running model
 

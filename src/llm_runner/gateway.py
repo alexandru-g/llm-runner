@@ -61,8 +61,7 @@ from llm_runner import process as proc
 from llm_runner import supervisor as sup_mod
 from llm_runner import tool_schemas, tracing
 from llm_runner.evals.published import Published
-from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LLAMA, OMNI, SGLANG,
-                                 VLLM,
+from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SGLANG, VLLM,
                                  health_path, hf_has_vision, is_decision_model)
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
                                 MIN_SCORE_HEADER, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
@@ -99,6 +98,7 @@ class Model:
     runtime: tuple[str, str | None, str | None, str | None] = ("host", None, None, None)
     owner: str | None = None             # `run --owner`
     dedicated: bool = False              # `run --dedicated`: only its own name reaches it
+    tool_schemas: str | None = None      # `run --tool-schemas as-is`: never reshaped
 
     @property
     def api(self) -> str:
@@ -371,7 +371,7 @@ class LocalModels:
                     Model(r["name"], r["pid"], r["port"], r.get("backend", "llama"),
                           r.get("started_at", 0.0), r.get("model_path", ""),
                           tuple(r.get("cmd", ())), _group_of(r), _runtime_of(r),
-                          r.get("owner"), bool(r.get("dedicated")))
+                          r.get("owner"), bool(r.get("dedicated")), r.get("tool_schemas"))
                     for r in raw if r.get("backend") != GATEWAY]
                 self._log_new(self._records)
             records = list(self._records)
@@ -550,6 +550,18 @@ class LocalModels:
             logs.emit(f"evals: can't read results for {m.name}: {e}")
             return None
 
+    def tool_schemas_of(self, m: Model) -> dict | None:
+        """``{"parser", "reshaped"}`` for a llama.cpp model whose tool-call
+        parser drops the parameters beside a top-level oneOf/anyOf
+        (tool_schemas); None for every other model."""
+        try:
+            parser = tool_schemas.format_of(m.backend, m.cmd, m.model_path)
+        except Exception:
+            parser = None
+        if parser is None:
+            return None
+        return {"parser": parser, "reshaped": m.tool_schemas != tool_schemas.AS_IS}
+
     def describe(self, m: Model, models: list[Model] | None = None) -> dict:
         status = self.status(m)
         if status == "ready" and self.evaluating(m.name, m.pid) is not None:
@@ -589,6 +601,7 @@ class LocalModels:
             info["parallel"] = int(par) if par and par.isdigit() else None
             info.update(self._slots(m, info["context"], info["parallel"]))
             info["eval"] = self.eval_of(m)
+            info["tool_schemas"] = self.tool_schemas_of(m)
         if m.backend == "llama" and m.runtime[0] != "docker" and m.pid:
             info["build"] = _build_of(m.pid)
         info["labels"] = labels_mod.of_instance(
@@ -743,7 +756,8 @@ class Gateway:
                     continue
                 m = Model(spec.name, 0, spec.port, spec.backend, 0.0, spec.model_path,
                           tuple(spec.cmd), _group_of(vars(spec)),
-                          _runtime_of({"runtime": spec.runtime}), spec.owner, spec.dedicated)
+                          _runtime_of({"runtime": spec.runtime}), spec.owner, spec.dedicated,
+                          spec.tool_schemas)
                 d = self.local.describe(m, models)
                 d["llmctl"].update(status=t.state, restarts=t.total_restarts)
                 out.append(d)
@@ -1385,10 +1399,11 @@ def make_handler(gw: Gateway):
             return self._forward(cands, lambda c: self.path, body_for)
 
         def _reshape_tools(self, c: Instance) -> bool:
-            """Whether a request to ``c`` gets its tool schemas reshaped: only a
-            llama.cpp model on this node (another node does it for its own),
+            """Whether a request to ``c`` gets its tool schemas reshaped: a model
+            on this node (another node does it for its own) whose llama.cpp
+            parser drops parameters, not started with ``--tool-schemas as-is``,
             unless the client asked for them as they are."""
-            return c.local and c.info.get("backend") == LLAMA and \
+            return c.local and bool((c.info.get("tool_schemas") or {}).get("reshaped")) and \
                 (self.headers.get(tool_schemas.HEADER) or "").strip().lower() != \
                 tool_schemas.AS_IS
 

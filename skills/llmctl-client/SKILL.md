@@ -68,10 +68,11 @@ handle 404 `model_not_found` and 503s as the guide's retry table says.
 - Don't download new models or install engines and llama.cpp builds; ask the user
   (disks are nearly full).
 - Tool schemas with a top-level `oneOf`/`anyOf`: a llama.cpp bug drops their
-  arguments. Since 1.34 the gateway reshapes them for llama.cpp models (one object
-  with all the parameters), so the model may send a mix the schema forbids: check
-  calls against the full schema. Talking to a model's port directly skips this;
-  keep schemas flat there.
+  arguments on models whose parser tags each argument (Qwen3.5-4, GLM, ...). The
+  gateway reshapes them for those models (one object with all the parameters;
+  `llmctl.tool_schemas` in /v1/models says which), so the model may send a mix the
+  schema forbids: check calls against the full schema. Talking to a model's port
+  directly skips this; keep schemas flat there.
 - Don't send `X-Llmctl-Hop`, `X-Llmctl-Token` or `X-Llmctl-Spill`; they're for
   gateway-to-gateway calls. The routing headers `X-Llmctl-Route`, `X-Llmctl-Suites`
   and `X-Llmctl-Min-Score` are for clients: they pick a copy by eval scores (the
