@@ -83,10 +83,9 @@ class Published:
                 return None
             r = tiers.get("full") or tiers.get("light") or next(iter(tiers.values()))
             was = r["fingerprint"]
-            # The speed fingerprint over the node and GPUs it was measured on:
-            # results never leave the node, so only the launch settings differ.
-            now = store.fingerprint_of(cmd, model_path, backend, was.get("engine", ""),
-                                       was.get("node", ""), was.get("gpus", []))
+            # Over the node and GPUs it was measured on: results never leave
+            # the node, so only the launch settings differ.
+            fast = store.same_speed(cmd, model_path, backend, was, r.get("context"))
             if r["id"] not in self._core:
                 self._core[r["id"]] = core_seconds(store.run_items(r["id"]))
             core = self._core[r["id"]]
@@ -101,7 +100,7 @@ class Published:
             "critical_failed": sum(len(s.get("critical_failed") or [])
                                    for s in (r.get("suites") or {}).values()),
             "not_run": r.get("not_run", 0),
-            "speed_current": now["speed"] == was.get("speed"),
+            "speed_current": fast,
             "seconds_per_item": core,
             "decode_tps": sp.get("decode_tps"), "ttft_s": sp.get("ttft_s"),
         }

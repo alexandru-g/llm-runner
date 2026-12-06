@@ -7,7 +7,8 @@ A result belongs to what was measured, as two fingerprints:
   and the launch settings that change answers (reasoning, effort, sampling,
   KV quant, chat template). Proficiency scores hold while it matches.
 - ``speed``: quality plus the node, its GPUs and every other launch setting
-  (drafter, context, slots, layers on the GPU...). Speeds hold while it matches.
+  (drafter, slots, layers on the GPU...) but the context size, which doesn't
+  change how fast the eval's prompts run (1.36). Speeds hold while it matches.
 """
 from __future__ import annotations
 
@@ -46,6 +47,11 @@ QUALITY_FLAGS = {
 # Flags that are about where it listens or what it's called, not how it runs.
 IGNORED_FLAGS = {"--port", "--host", "--served-model-name", "--alias", "--log-file",
                  "--metrics", "--slots", "--no-webui", "--api-key"}
+# The context size: a standby often runs with more than it was evaluated at
+# (Qwen4 on ws: 64k served, 32k evaluated), and decode speed on the eval's
+# prompts doesn't follow it. A bigger context that pushes layers off the GPU
+# shows in the layer flags, which still count.
+CONTEXT_FLAGS = {"--ctx-size", "-c", "--max-model-len", "--context-length"}
 
 
 def _flags(cmd: list[str]) -> list[tuple[str, str]]:
@@ -101,9 +107,45 @@ def fingerprint_of(cmd: list[str], model_path: str, backend: str, engine: str, n
     quality = {"model": model_path, **_model_id(model_path), "backend": backend,
                "engine": engine, "flags": sorted(x for x in flags if x[0] in QUALITY_FLAGS)}
     speed = {"quality": _hash(quality), "node": node, "gpus": gpus, "flags": sorted(flags)}
-    return {"quality": _hash(quality), "speed": _hash(speed), "engine": engine,
+    any_ctx = {**speed, "flags": sorted(x for x in flags if x[0] not in CONTEXT_FLAGS)}
+    return {"quality": _hash(quality), "speed": _hash(speed),
+            "speed_any_context": _hash(any_ctx), "engine": engine,
             "model_path": model_path, "backend": backend, "node": node, "gpus": gpus,
             "settings": [f"{f}={v}" if v else f for f, v in flags if f in QUALITY_FLAGS]}
+
+
+def _with_context(cmd: list[str], context: int) -> list[str]:
+    """``cmd`` with its context size set to ``context`` (where it has one)."""
+    out, i = [], 0
+    while i < len(cmd):
+        a = cmd[i]
+        flag, eq, _ = a.partition("=")
+        if flag in CONTEXT_FLAGS and eq:
+            out.append(f"{flag}={context}")
+        elif a in CONTEXT_FLAGS and i + 1 < len(cmd):
+            out += [a, str(context)]
+            i += 1
+        else:
+            out.append(a)
+        i += 1
+    return out
+
+
+def same_speed(cmd: list[str], model_path: str, backend: str, was: dict,
+               context: int | None = None) -> bool:
+    """Whether a model running ``cmd`` runs as fast as when ``was`` (a result's
+    fingerprint) was measured: the same speed fingerprint, its context size
+    aside. Results from before 1.36 have no context-free fingerprint; for them
+    the command is tried at the context they were measured at."""
+    def fp(c):
+        return fingerprint_of(c, model_path, backend, was.get("engine", ""),
+                              was.get("node", ""), was.get("gpus", []))
+    now = fp(cmd)
+    if now["speed"] == was.get("speed"):
+        return True
+    if was.get("speed_any_context"):
+        return now["speed_any_context"] == was["speed_any_context"]
+    return bool(context) and fp(_with_context(cmd, context))["speed"] == was.get("speed")
 
 
 # ----------------------------------------------------------------- scores --

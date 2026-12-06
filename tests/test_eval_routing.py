@@ -154,8 +154,11 @@ def test_published_follows_the_fingerprint(results):
     assert ev["seconds_per_item"] == 3.0                # long context isn't timed
     assert ev["suites"]["pa"] == {"score": 0.8, "passed": 8, "ran": 10, "critical_failed": 1}
     assert ev["critical_failed"] == 1
-    # Another context size: the scores hold, the speed doesn't.
-    ev = pub.of(11, cmd[:-1] + ["4096"], "/m/x.gguf", "llama", None)
+    # Another context size: the scores and the speed hold (1.36).
+    ev = pub.of(11, cmd[:-1] + ["65536"], "/m/x.gguf", "llama", None)
+    assert ev["run"] == "r1" and ev["speed_current"]
+    # Other slots: the scores hold, the speed doesn't.
+    ev = pub.of(13, cmd + ["--parallel", "4"], "/m/x.gguf", "llama", None)
     assert ev["run"] == "r1" and not ev["speed_current"]
     # Another temperature: nothing holds.
     assert pub.of(12, cmd + ["--temp", "0.1"], "/m/x.gguf", "llama", None) is None
@@ -201,3 +204,18 @@ def test_the_gateway_publishes_scores_and_routes_by_them(env, tmp_path, monkeypa
                         {"X-Llmctl-Min-Score": "0.5"})
     assert status == 200 and out["who"] == "glm"
     assert json.loads(json.dumps(out))                       # plain JSON through
+
+
+def test_a_result_from_before_1_36_holds_at_another_context():
+    """Results saved before 1.36 have only the full speed fingerprint; the
+    command is tried at the context they were measured at."""
+    cmd = ["llama-server", "--model", "/m/x.gguf", "--ctx-size", "32768", "--parallel", "1"]
+    was = store.fingerprint_of(cmd, "/m/x.gguf", "llama", "llama b1", "ws", ["4090"])
+    old = {k: v for k, v in was.items() if k != "speed_any_context"}
+    bigger = ["llama-server", "--model", "/m/x.gguf", "--ctx-size=65536", "--parallel", "1"]
+    assert store.same_speed(bigger, "/m/x.gguf", "llama", was)
+    assert store.same_speed(bigger, "/m/x.gguf", "llama", old, context=32768)
+    assert not store.same_speed(bigger, "/m/x.gguf", "llama", old)       # context unknown
+    slots = bigger[:-1] + ["4"]
+    assert not store.same_speed(slots, "/m/x.gguf", "llama", was)
+    assert not store.same_speed(slots, "/m/x.gguf", "llama", old, context=32768)
