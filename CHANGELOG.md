@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.35.0] - 2026-12-06
+
 ### Changed
 
 - The tool-schema reshaping of 1.34.0 is only for llama.cpp models whose
@@ -945,6 +947,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.35.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.35.0
 [1.34.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.34.0
 [1.33.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.33.0
 [1.32.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.32.0
