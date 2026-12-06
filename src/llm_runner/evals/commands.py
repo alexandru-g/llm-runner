@@ -142,7 +142,8 @@ def freshness(r: dict, running: dict[str, proc.RunningProcess]) -> str:
         return "stale"
     if now["quality"] != fp.get("quality"):
         return "stale"
-    return "current" if now["speed"] == fp.get("speed") else "speed stale"
+    return "current" if store.same_speed(list(p.cmd), p.model_path, p.backend, fp,
+                                         r.get("context")) else "speed stale"
 
 
 def latest(results: list[dict], everything: bool = False) -> list[dict]:
@@ -167,7 +168,8 @@ def evals_cmd(name: str | None, everything: bool, run_id: str | None, failed: bo
     """Eval results on this node: the latest per model and tier.
 
     CURRENT says whether a running model is still what was measured: current,
-    speed stale (the same answers, other launch settings or hardware), stale
+    speed stale (the same answers, other launch settings or hardware; the
+    context size alone doesn't count), stale
     (other weights, engine or answer-changing settings), or - (not running).
     """
     if run_id:

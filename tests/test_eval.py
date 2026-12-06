@@ -358,8 +358,11 @@ def test_cli_eval_and_evals(served):
     [res] = json.loads(CliRunner().invoke(cli.cli, ["evals", "--json"]).output)["results"]
     out = CliRunner().invoke(cli.cli, ["evals", "--run", res["id"][:12], "--failed"]).output
     assert "wrong" in out and "lamp" not in out.split("speed:")[1]
-    # Another context size: the same answers, other speed.
+    # Another context size: the same answers and speed (1.36).
     rec.cmd.extend(["--ctx-size", "4096"])
+    assert "speed stale" not in CliRunner().invoke(cli.cli, ["evals"]).output
+    # Other slots: the same answers, other speed.
+    rec.cmd.extend(["--parallel", "4"])
     assert "speed stale" in CliRunner().invoke(cli.cli, ["evals"]).output
     rec.cmd.extend(["--temp", "0.1"])
     assert " stale" in CliRunner().invoke(cli.cli, ["evals"]).output
