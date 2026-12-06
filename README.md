@@ -985,8 +985,17 @@ of starting it, and whether that fits the free memory now. It starts nothing
 and saves nothing. For llama it adds up the weights on the GPU, the projector,
 the drafter, the KV cache from the GGUF's own layout (whole context on
 full-attention layers, a window per slot on sliding ones; `--kv-quant`
-counts) and a compute buffer; a DFlash/DSpark drafter's per-token cost and
-the compute buffer are calibrated against measured servers, about ±3%. vllm
+counts), a sparse-attention indexer's key cache (Qwen4), and a compute buffer
+with the attention mask; a DFlash/DSpark drafter's per-token cost and the
+compute buffer are calibrated against measured servers, about ±3%. A model's
+own MTP layers (`--draft builtin`) count only when they draft, with the draft
+context they run in: their own cache for the whole context and a compute
+buffer (`mtp_context`). A Qwen-VL or Kimi projector warms up on a smaller
+image than the largest it takes, so its first big image needs more:
+`first_image` counts that, and the fit check includes it (Qwen4: 540 MiB).
+Qwen4-35B-A3B with MTP and vision comes out about 400 MiB (2%) above what the
+4090 measures, so a launch right at the limit may be refused that would just
+run; `--force` starts it anyway. vllm
 and sglang take their `--gpu-mem` share. `--json` gives `mib`, `parts`,
 `context`, `slots`, `kv_type`, `layout`, `free_mib`, `total_mib`,
 `fits_now` and `fits_empty`, plus `run_args` (the resolved launch, as
@@ -1354,8 +1363,8 @@ minutes with reasoning off, but took about 50 s per item with it on.
 Each run is kept on the node (`<state>/evals/`), with every answer, and with
 what was measured: the weights, the engine and build, and the launch settings.
 `evals` says whether a running model is still that: `current`, `speed stale`
-(other context, slots, drafter or hardware: the scores hold, the speed may
-not) or `stale` (other weights, engine, or settings that change answers, like
+(other slots, drafter, GPU layers or hardware: the scores hold, the speed may
+not; a different context size alone keeps both) or `stale` (other weights, engine, or settings that change answers, like
 sampling, KV quant or reasoning). Light scores rest on few items each: the
 95% intervals in `evals --run ID` show how far to trust them.
 

@@ -8,13 +8,23 @@ menu, defaults) and adds up, from the exact llama-server command:
 * the KV cache, from the GGUF's own layout: per layer, KV heads × (key + value
   length) per token, for the whole context on full-attention layers and only
   the sliding window (per slot, plus one micro-batch) on sliding ones,
+* a sparse-attention indexer's key cache (Qwen4: one key row per
+  full-attention layer and token, 1.36),
 * a drafter's per-token cost (a DFlash/DSpark drafter's own KV and the target
-  hidden states it reads; an MTP drafter shares the target's cache),
-* a compute buffer.
+  hidden states it reads). A model's own MTP layers (``--spec-type draft-mtp``)
+  run in a draft context of their own: their weights, KV and indexer cache for
+  the whole context, and a compute buffer. Without MTP they aren't loaded.
+* a compute buffer, plus the attention mask that grows with the context,
+* what the first big image adds (``first_image``): Qwen-VL and Kimi projectors
+  warm up on a smaller image than the largest they take, so the encoder's
+  buffer grows on the first big one; counted so a launch that would run out
+  there doesn't look like it fits.
 
 The per-token drafter cost and the compute buffer are calibrated against
 servers measured on an RTX 4090 (2026-11-28): Inkling 2 Mini with its DSpark
-drafter at 32k and 143k, Gemma 4 31B at 32k. Expect about ±3%.
+drafter at 32k and 143k, Gemma 4 31B at 32k. Expect about ±3%. The MTP draft
+context, the mask and the first image are from Qwen4-35B-A3B (2026-12-06):
+llama.cpp's buffer report on the CPU, and the 4090 at 64k-96k.
 """
 from __future__ import annotations
 
@@ -26,6 +36,19 @@ from llm_runner import backends
 
 # A compute buffer (graph scratch, outputs) and the CUDA context's own share.
 COMPUTE_MIB = 900
+# An MTP draft context's compute buffer, beside its attention mask (Qwen4 on
+# the 4090: 228 MiB at 64k, 100 + 2 masks).
+MTP_COMPUTE_MIB = 100
+# Projectors that warm up on fewer image tokens than they take (llama.cpp
+# mtmd-model.cpp, b12977): {projector: (max tokens, warmup tokens)}. The
+# others warm up at their largest image.
+_WARM_SMALL = {"qwen2vl_merger": (4096, 46 * 46), "qwen25vl_merger": (4096, 46 * 46),
+               "qwen3vl_merger": (4096, 46 * 46), "ling3vl": (4096, 46 * 46),
+               "kimivl": (1024, 256), "kimik31": (4096, 46 * 46)}
+# The encoder's buffer per extra image patch, in f32 values per unit of
+# (feed-forward + 3 × embedding): Qwen4's projector took 540 MiB more for
+# 7,920 more patches (1152 / 4304).
+_IMAGE_F32_PER_UNIT = 2.3
 # Bytes per KV element by --cache-type (q8_0: 34 bytes per 32, q4_0: 18 per 32).
 _KV_BYTES = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 34 / 32, "q5_1": 24 / 32,
              "q5_0": 22 / 32, "q4_1": 20 / 32, "q4_0": 18 / 32, "iq4_nl": 18 / 32}
@@ -56,7 +79,9 @@ def layout(path: Path) -> dict | None:
                                 ".attention.shared_kv_layers", ".target_layers",
                                 ".attention.recurrent_layers", ".full_attention_interval",
                                 ".ssm.conv_kernel", ".ssm.state_size", ".ssm.group_count",
-                                ".ssm.inner_size")))
+                                ".ssm.inner_size", ".nextn_predict_layers",
+                                ".attention.indexer.key_length",
+                                ".attention.compress_ratios")))
     arch = meta.get("general.architecture")
     if not arch:
         return None
@@ -96,7 +121,16 @@ def layout(path: Path) -> dict | None:
     groups, conv = get("ssm.group_count") or 1, get("ssm.conv_kernel") or 0
     # f32 per sequence: the recurrent state, and the convolution's last tokens.
     state_bytes = 4 * (inner * state + max(conv - 1, 0) * (inner + 2 * groups * state))
+    # Sparse attention (Qwen4): an indexer caches one key row per token on
+    # each full-attention layer; Qwen4's k-pool keeps the pooled key beside it.
+    idx = get("attention.indexer.key_length") or 0
+    ratios = get("attention.compress_ratios")
+    if idx and arch == "qwen4exp" and isinstance(ratios, list) and any(ratios):
+        idx *= 2
+    nextn = get("nextn_predict_layers")
     return {"arch": arch, "layers": n, "embd": embd, "kv_heads": kv_heads,
+            "nextn": nextn if isinstance(nextn, int) and 0 < nextn < n else 0,
+            "indexer_k": idx,
             "recurrent_layers": sum(rec), "recurrent_state": state_bytes * sum(rec),
             "k": k_full, "v": v_full,
             "k_swa": get("attention.key_length_swa") or k_full,
@@ -106,23 +140,38 @@ def layout(path: Path) -> dict | None:
             "target_layers": get("target_layers") or []}
 
 
-def kv_bytes(lay: dict, ctx: int, slots: int, ubatch: int, k_type: str, v_type: str) -> dict:
+def kv_bytes(lay: dict, ctx: int, slots: int, ubatch: int, k_type: str, v_type: str,
+             mtp: bool = False) -> dict:
     """KV cache bytes: full-attention layers hold the whole context (all
-    slots share it); sliding ones a window per slot plus one micro-batch."""
+    slots share it); sliding ones a window per slot plus one micro-batch.
+    A sparse-attention indexer adds a key row per token on full layers. The
+    MTP layers (the last ``nextn``) get theirs only with ``mtp``, in the
+    draft context (``"mtp"``)."""
     kb, vb = _KV_BYTES.get(k_type, 2.0), _KV_BYTES.get(v_type, 2.0)
     swa_tokens = min(ctx, -(-(lay["window"] * slots + ubatch) // 256) * 256)
-    full = swa = 0.0
+    full = swa = indexer = draft = 0.0
     full_layers = 0
-    for heads, sliding in zip(lay["kv_heads"], lay["swa"]):
+    first_mtp = lay["layers"] - lay.get("nextn", 0)
+    for i, (heads, sliding) in enumerate(zip(lay["kv_heads"], lay["swa"])):
         if not heads:
             continue                                    # a recurrent/SSM layer
         if sliding:
-            swa += heads * (lay["k_swa"] * kb + lay["v_swa"] * vb) * swa_tokens
+            size = heads * (lay["k_swa"] * kb + lay["v_swa"] * vb) * swa_tokens
         else:
-            full += heads * (lay["k"] * kb + lay["v"] * vb) * ctx
+            size = (heads * (lay["k"] * kb + lay["v"] * vb) + lay.get("indexer_k", 0) * kb) * ctx
+        if i >= first_mtp:
+            draft += size if mtp else 0
+        elif sliding:
+            swa += size
+        else:
+            idx = lay.get("indexer_k", 0) * kb * ctx
+            full += size - idx
+            indexer += idx
             full_layers += 1
-    return {"full": full, "sliding": swa, "full_layers": full_layers,
-            "sliding_layers": sum(1 for h, s in zip(lay["kv_heads"], lay["swa"]) if h and s)}
+    return {"full": full, "sliding": swa, "indexer": indexer, "mtp": draft,
+            "full_layers": full_layers,
+            "sliding_layers": sum(1 for i, (h, s) in enumerate(zip(lay["kv_heads"], lay["swa"]))
+                                  if h and s and i < first_mtp)}
 
 
 def llama(cmd: list[str]) -> dict:
@@ -137,11 +186,18 @@ def llama(cmd: list[str]) -> dict:
     ngl = _flag(cmd, "--n-gpu-layers", "-ngl", "--gpu-layers")
     mmproj = _flag(cmd, "--mmproj")
     draft = _flag(cmd, "--spec-draft-model", "--model-draft", "-md")
+    # The model's own MTP layers as the drafter (`run --draft builtin`, 1.33).
+    mtp = not draft and _flag(cmd, "--spec-type") == "draft-mtp"
     out: dict = {"context": ctx, "slots": slots, "kv_type": k_type if k_type == v_type
                  else f"{k_type}/{v_type}", "parts": {}, "notes": []}
     lay = layout(model) if model.is_file() else None
     files = [f for f in model_files(cmd) if f.is_file()] if model.is_file() else []
     total = sum(f.stat().st_size for f in files)
+    if lay and lay["nextn"] and not mtp:
+        # Without MTP, llama.cpp doesn't load the MTP layers' weights.
+        first = lay["layers"] - lay["nextn"]
+        total -= sum(size for name, size in tensors(files).items()
+                     if (m := re.match(r"blk\.(\d+)\.", name)) and int(m.group(1)) >= first)
     weights = total
     share = 1.0
     if files and engram_in_ram(cmd) and (eb := engram_bytes(files)):
@@ -161,9 +217,20 @@ def llama(cmd: list[str]) -> dict:
     out["parts"]["weights"] = weights * share
     if mmproj and "--no-mmproj-offload" not in cmd and Path(mmproj).is_file():
         out["parts"]["projector"] = Path(mmproj).stat().st_size
+        first = first_image_bytes(Path(mmproj), _flag(cmd, "--image-max-tokens"))
+        if first:
+            out["parts"]["first_image"] = first
+            out["notes"].append(f"the first big image needs {first / MIB:,.0f} MiB more "
+                                "(the image encoder warms up on a smaller one)")
+    # The attention mask: a row per context token for each micro-batch (f16).
+    mask = ctx * ubatch * 2
     if lay:
-        kv = kv_bytes(lay, ctx, slots, ubatch, k_type, v_type)
+        kv = kv_bytes(lay, ctx, slots, ubatch, k_type, v_type, mtp=mtp)
         out["parts"]["kv_cache"] = (kv["full"] + kv["sliding"]) * share
+        if kv["indexer"]:
+            out["parts"]["indexer_cache"] = kv["indexer"] * share
+        if mtp and lay["nextn"]:
+            out["parts"]["mtp_context"] = kv["mtp"] + MTP_COMPUTE_MIB * MIB + 2 * mask
         if lay["recurrent_state"]:
             out["parts"]["recurrent_state"] = lay["recurrent_state"] * slots * share
         out["layout"] = {"arch": lay["arch"], "layers": lay["layers"],
@@ -184,7 +251,7 @@ def llama(cmd: list[str]) -> dict:
             if dlay["target_layers"] and lay:
                 extra += (len(dlay["target_layers"]) - 1) * lay["embd"] * 2 * ctx
             out["parts"]["drafter_context"] = extra
-    out["parts"]["compute"] = COMPUTE_MIB * MIB
+    out["parts"]["compute"] = COMPUTE_MIB * MIB + mask
     out["mib"] = round(sum(out["parts"].values()) / MIB)
     out["parts"] = {k: round(v / MIB) for k, v in out["parts"].items()}
     if model.is_file() and out["parts"]["weights"] < round(total / MIB):
@@ -204,6 +271,26 @@ AUTO_MARGIN_MIB = 512
 # it with the input layer in system RAM (and, over 4 GiB, reads it from disk on
 # demand), so it takes no GPU memory unless an -ot sends it there (1.33).
 ENGRAM_TENSOR = "per_layer_token_embd"
+
+
+def first_image_bytes(mmproj: Path, max_tokens: str | None = None) -> int:
+    """What the image encoder adds on the first image bigger than its warmup
+    one (0 for projectors that warm up at their largest)."""
+    meta = backends.gguf_metadata(mmproj, lambda k: k.startswith("clip."))
+    kind = meta.get("clip.projector_type") or meta.get("clip.vision.projector_type")
+    if kind not in _WARM_SMALL:
+        return 0
+    most, warm = _WARM_SMALL[kind]
+    patch = meta.get("clip.vision.patch_size") or 14
+    merge = meta.get("clip.vision.spatial_merge_size") or 2
+    pixels = meta.get("clip.vision.image_max_pixels")
+    if isinstance(pixels, int) and pixels > 0:
+        most = pixels // (patch * patch * merge * merge)
+    if max_tokens and max_tokens.isdigit():
+        most = int(max_tokens)
+    unit = (meta.get("clip.vision.feed_forward_length") or 0) + \
+        3 * (meta.get("clip.vision.embedding_length") or 0)
+    return int(max(0, most - warm) * merge * merge * _IMAGE_F32_PER_UNIT * unit * 4)
 
 
 def model_files(cmd: list[str]) -> list[Path]:

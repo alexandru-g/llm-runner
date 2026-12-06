@@ -65,8 +65,9 @@ class Target:
 
     @property
     def drafter(self) -> bool:
-        return any(f in self.cmd for f in ("--model-draft", "--speculative-config",
-                                           "--speculative-algorithm"))
+        # --spec-type alone: the model's own MTP layers (`run --draft builtin`).
+        return any(f in self.cmd for f in ("--model-draft", "-md", "--spec-type",
+                                           "--speculative-config", "--speculative-algorithm"))
 
 
 def kind_of(backend: str, cmd: list[str]) -> str:

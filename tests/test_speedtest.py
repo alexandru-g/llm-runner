@@ -445,3 +445,11 @@ def test_compare_ranks_images_by_lowest_time():
     a_line = [line for line in out.splitlines() if line.strip().startswith("a ")][-1]
     b_line = [line for line in out.splitlines() if line.strip().startswith("b ")][-1]
     assert a_line.rstrip().endswith("best") and b_line.rstrip().endswith("50%")
+
+
+def test_builtin_mtp_counts_as_a_drafter():
+    """`run --draft builtin` on llama passes only --spec-type draft-mtp (1.36)."""
+    mtp = st.Target("q", "llama", 8080, "text",
+                    cmd=("llama-server", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"))
+    plain = st.Target("q", "llama", 8080, "text", cmd=("llama-server", "--ctx-size", "4096"))
+    assert mtp.drafter and not plain.drafter
