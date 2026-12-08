@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Spill-over no longer sends a call to a free copy more than twice as slow
+  (by the evals' seconds per item) as the busy one ahead of it; the call
+  queues on the busy copy and the slow one stays as a fallback. opencode on
+  ws's one-slot Qwen4 standby sent a background request beside its main
+  turn, and the main turn (43k tokens) went to orin's copy, 5x slower and
+  with nothing cached: 76 s instead of a few seconds after ws freed up.
+  Copies without a current eval speed spill as before. New counter
+  `llmctl_spill_waits_total{model,node}`.
+
 ## [1.36.0] - 2026-12-06
 
 ### Fixed

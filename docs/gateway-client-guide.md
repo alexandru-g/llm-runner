@@ -233,7 +233,11 @@ gateway then sends the request:
 
 - **Spill-over.** If every slot of the first copy is busy, the request goes to
   the next copy that has a free slot. If every copy is busy, it waits on the
-  first. Work moves to a slower machine only when that machine is idle.
+  first. Work moves to a slower machine only when that machine is idle, and
+  (llmctl 1.37+) not to one more than twice as slow by their evals' seconds
+  per item: then the request waits on the busy copy. Several requests sent
+  at once to a one-slot copy are therefore served one after another there,
+  not split across machines; `X-Llmctl-Node` says where each one ran.
 - **Failover.** If a copy is unreachable, answers 502/503, has just stopped,
   or rejects the prompt as longer than its context, the next copy gets the
   request. This only happens before any of the reply has been sent, so a

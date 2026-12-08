@@ -69,7 +69,7 @@ from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES
                                 Instance, RegistryTable, Route, parse_route, rank, reachable,
                                 Unroutable, has_images, is_context_error, limits, order, pick,
                                 request_context, rewrite_context_body, rewrite_context_events,
-                                routing_maps,
+                                routing_maps, too_slow_to_spill,
                                 split_pin, token_ok)
 
 DEFAULT_PORT = 9000
@@ -666,6 +666,10 @@ class GatewayMetrics:
         self.spills = r.counter("llmctl_spills_total",
                                 "Calls the best instance was too busy for, sent elsewhere.",
                                 ("model", "from_node", "to_node"))
+        self.spill_waits = r.counter(
+            "llmctl_spill_waits_total",
+            "Calls queued on a busy instance because the free ones were far slower.",
+            ("model", "node"))
         self.failovers = r.counter("llmctl_failovers_total",
                                    "Instances that refused a call before answering.",
                                    ("model", "from_node", "reason"))
@@ -1547,15 +1551,22 @@ def make_handler(gw: Gateway):
 
             With spill on and a choice of instances, a first pass skips any
             whose slots are all busy, so a free one further down the list takes
-            the call. If every one is busy, the call queues on the best one."""
+            the call. A free one far slower than a busy one ahead of it (by
+            their evals' seconds per item) is passed over too. If every one is
+            busy or passed over, the call queues on the best busy one, and the
+            passed-over ones stay as fallbacks."""
             def attempt(c: Instance, last: bool, spill: bool) -> str:
                 if "X-Model" in self.headers:
                     self.headers.replace_header("X-Model", c.id)
                 return self._try(c, path_for(c), body_for(c), last=last, spill=spill)
 
             busy: list[Instance] = []
+            slow: list[Instance] = []
             if gw.spill and len(cands) > 1:
                 for n, c in enumerate(cands):
+                    if busy and too_slow_to_spill(busy[0], c):
+                        slow.append(c)
+                        continue
                     # The last one may relay its error, unless busy ones wait.
                     last = n == len(cands) - 1 and not busy
                     if c.local and gw.local.busy(c.id):
@@ -1571,10 +1582,14 @@ def make_handler(gw: Gateway):
                         busy.append(c)
                 if not busy:
                     return
-                logs.emit(f"spill: every instance of {cands[0].id} is busy; queueing on "
-                          f"{busy[0].node}", event="spill", model=cands[0].id,
-                          request_id=self._obs["rid"])
-                cands = busy
+                why = (f"the free ones ({', '.join(c.node for c in slow)}) are too slow"
+                       if slow else "every instance is busy")
+                logs.emit(f"spill: {cands[0].id}: {why}; queueing on {busy[0].node}",
+                          event="spill", model=cands[0].id, request_id=self._obs["rid"],
+                          passed_over=[c.node for c in slow])
+                if slow:
+                    gw.metrics.spill_waits.inc(model=busy[0].id, node=busy[0].node)
+                cands = busy + slow
             for n, c in enumerate(cands):
                 if attempt(c, n == len(cands) - 1, spill=False) == "done":
                     return
