@@ -83,6 +83,20 @@ def test_a_stale_speed_doesnt_count():
     assert _ids(rank([a, b], Route("fastest"))) == ["b", "a"]
 
 
+def test_a_far_slower_free_copy_doesnt_take_a_spill():
+    from llm_runner.cluster import too_slow_to_spill
+    ws = _inst("q", score=0.93, secs=2.9)
+    orin = _inst("q", node="orin", priority=1, score=0.91, secs=14.3)
+    near = _inst("q", node="lab", priority=2, score=0.9, secs=5.0)
+    assert too_slow_to_spill(ws, orin)                 # ~5x slower: wait for ws
+    assert not too_slow_to_spill(ws, near)             # under 2x: spill
+    assert not too_slow_to_spill(orin, ws)             # faster: spill
+    # Without both speeds (never measured, or stale), spill as before.
+    assert not too_slow_to_spill(_inst("q"), orin)
+    assert not too_slow_to_spill(ws, _inst("q", node="orin", score=0.9, secs=14.3,
+                                           speed_current=False))
+
+
 def test_scores_on_chosen_suites_and_floors():
     pa_good = _inst("pa-good", score=0.6, suites={
         "pa": {"score": 0.9, "passed": 18, "ran": 20},

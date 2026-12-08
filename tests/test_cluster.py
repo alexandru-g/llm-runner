@@ -417,6 +417,21 @@ def test_spill_to_a_free_instance(cluster):
     assert _who(rtx, "quyet") == "rtx"
 
 
+def test_no_spill_to_a_far_slower_copy(cluster, monkeypatch):
+    lab, rtx, orin = cluster["lab"], cluster["rtx"], cluster["orin"]
+    secs = {"rtx": 3.0, "orin": 15.0}
+    monkeypatch.setattr(cl, "eval_speed", lambda i: secs.get(i.node))
+    cluster["rtx_q"].busy = True
+    assert _who(rtx, "quyet") == "rtx"            # own copy busy, orin 5x slower: queue
+    assert _who(orin, "quyet") == "rtx"           # rtx (remote) busy: queue there too
+    assert _who(lab, "quyet") == "rtx"
+    secs["orin"] = 5.0                            # under 2x slower: spill as before
+    assert _who(rtx, "quyet") == "orin"
+    secs["orin"] = 15.0
+    cluster["rtx_q"].busy = False                 # the fast one free: it takes it
+    assert _who(orin, "quyet") == "rtx"
+
+
 def test_spill_off_and_busy_reply(cluster):
     rtx, orin = cluster["rtx"], cluster["orin"]
     cluster["rtx_q"].busy = True

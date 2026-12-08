@@ -1784,6 +1784,13 @@ any$  llmctl ps --all                           # every model, and where calls g
   answers at once, nothing is generated twice. `llmctl node set --spill off`
   makes a machine send its calls by priority only. With `--n-parallel 1`
   (one slot), one running request makes an instance busy.
+  A free instance more than twice as slow as the busy one (both evals'
+  seconds per item, while current) doesn't take the call (1.37): it queues
+  on the busy one, whose turn usually comes long before the slow one would
+  finish, and the slow one stays as a fallback if the busy one fails. An
+  instance without a current eval speed is spilled to as before. The log
+  says `spill: … too slow; queueing on …`, and
+  `llmctl_spill_waits_total` counts these.
 - **Images** go only to instances that read them (a llama-server with its
   mmproj, or a decision endpoint in front of one); otherwise
   `400 vision_unavailable`.
@@ -2194,7 +2201,7 @@ Gateway metrics, labelled `model`, `node` (where the model ran) and
 | `llmctl_time_to_first_token_seconds` | histogram, streamed calls: call to first event (buckets 0.05…60 s) |
 | `llmctl_tokens_total{…,direction="in"\|"out"}` | counter, from the replies' `usage` (streams only with `stream_options.include_usage`; the engines' own counters are under `/metrics/backends`) |
 | `llmctl_requests_in_flight`, `llmctl_requests_queued` | gauges: being relayed; waiting for an engine slot |
-| `llmctl_spills_total{model,from_node,to_node}`, `llmctl_failovers_total{model,from_node,reason}` | counters |
+| `llmctl_spills_total{model,from_node,to_node}`, `llmctl_spill_waits_total{model,node}`, `llmctl_failovers_total{model,from_node,reason}` | counters |
 | `llmctl_node_up{node}` | 1 for nodes in the cluster view, 0 for ones that left |
 | `llmctl_instance_state{…,state}` | 1 for each local model's state: `starting`, `ready`, `restarting`, `crashed`, `down` |
 | `llmctl_instance_restarts_total{model,node}` | supervisor restarts |

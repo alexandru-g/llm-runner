@@ -202,6 +202,19 @@ def eval_speed(i: Instance) -> float | None:
     return s if isinstance(s, (int, float)) and s > 0 else None
 
 
+# A free instance this many times slower (seconds per eval item) than a busy
+# one ahead of it doesn't take the call: the call queues on the busy one,
+# whose turn usually comes sooner than the slow one would finish (1.37).
+SPILL_MAX_SLOWDOWN = 2.0
+
+
+def too_slow_to_spill(busy: Instance, free: Instance) -> bool:
+    """``free`` is so much slower than ``busy`` that waiting for ``busy`` is
+    better than spilling to ``free``. Without both speeds, spill as before."""
+    b, f = eval_speed(busy), eval_speed(free)
+    return b is not None and f is not None and f > b * SPILL_MAX_SLOWDOWN
+
+
 def meets(i: Instance, route: Route) -> bool:
     """Whether ``i``'s eval clears the route's floors (never, unmeasured)."""
     if route.min_score is not None:
