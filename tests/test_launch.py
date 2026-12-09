@@ -132,6 +132,44 @@ def test_user_profiles_only_where_they_fit(state):
     assert launch.delete_profile("ocr") and not launch.delete_profile("ocr")
 
 
+def test_a_256k_profile_keeps_its_context(state):
+    # Profile values outside the Context row's choices are dropped to the default.
+    launch.save_profile("coding", "llama", {"ctx_size": 262144, "no_vision": True,
+                                            "no_draft": False, "kv_quant": "f16",
+                                            "n_parallel": 1})
+    target = launch.Target(_spec(state), "llama")
+    assert "coding" in _names(_ctx(), target)
+    ctx = _ctx("--profile", "coding")
+    launch.apply_profile(ctx, target, "coding", save=False)
+    assert ctx.params["ctx_size"] == 262144 and ctx.params["no_vision"] is True
+    assert ctx.params["kv_quant"] == "f16" and ctx.params["no_draft"] is False
+
+
+def test_a_user_profile_may_move_experts_to_ram(state, monkeypatch):
+    monkeypatch.setattr("llm_runner.estimate.experts", lambda path: [100] * 8)
+    launch.save_profile("coding", "llama", {"ctx_size": 262144, "cpu_moe": "auto"})
+    target = launch.Target(_spec(state), "llama")
+    ctx = _ctx("--profile", "coding")
+    launch.apply_profile(ctx, target, "coding", save=False)
+    assert ctx.params["cpu_moe"] == "auto" and ctx.params["ctx_size"] == 262144
+    # Built-in profiles still leave it as it is.
+    ctx = _ctx("--profile", "long", "--cpu-moe", "4")
+    launch.apply_profile(ctx, target, "long", save=False)
+    assert ctx.params["cpu_moe"] == "4"
+    m = launch._Menu(_ctx(), target)
+    assert m.resolve(m.find("long"), {**m.defaults, "cpu_moe": "2"})["cpu_moe"] == "2"
+    # A user profile that doesn't set it leaves it as it is too.
+    launch.save_profile("short", "llama", {"ctx_size": 8192})
+    assert m.resolve(m.find("short"), {**m.defaults, "cpu_moe": "2"})["cpu_moe"] == "2"
+
+
+def test_saving_a_profile_from_the_menu_keeps_experts_in_ram(state, monkeypatch):
+    monkeypatch.setattr("llm_runner.estimate.experts", lambda path: [100] * 8)
+    m = launch._Menu(_ctx(), launch.Target(_spec(state), "llama"))
+    current = {**m.defaults, "ctx_size": 262144, "cpu_moe": "auto", "group_name": "mine"}
+    assert launch.profile_values(current, m.defaults) == {"ctx_size": 262144, "cpu_moe": "auto"}
+
+
 def test_unknown_profile_names_the_choices(state):
     target = launch.Target(_spec(state, draft=False), "llama")
     with pytest.raises(click.BadParameter, match="default, long, multi, serve, lean"):

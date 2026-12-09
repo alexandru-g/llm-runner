@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Your own profiles can set **Experts in RAM** (`--cpu-moe N|auto`), and
+  **Save as profile…** keeps it. They are saved on and for one machine, and a
+  long context can need it there. Qwen4-35B-A3B at 256K with f16 KV and MTP
+  is about 27.8 GiB, so on a 24 GB card it only fits with some experts in RAM.
+  On ws, a `coding` profile does that for long agent sessions. The built-in
+  profiles still leave it as it is.
+- The Context row offers 262,144. Before, a profile of your own that set it
+  wasn't offered at all (`--profile` answered "no profile").
+
 ## [1.37.0] - 2026-12-08
 
 ### Changed
