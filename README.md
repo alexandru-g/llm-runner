@@ -693,6 +693,16 @@ and `llmctl run MODEL --profile NAME` applies one without the menu (flags typed
 alongside it win). `restart` and autostart record the flags a profile set, not
 its name, so editing a profile never changes a running model.
 
+A profile of your own can also set **Experts in RAM** (1.38), which the
+built-in ones leave alone. On ws, `coding` runs Qwen4 at 256K context for long
+agent sessions. At 256K on a 24 GB card the model only fits with some experts
+in RAM, so the profile says `--cpu-moe auto`:
+
+```bash
+llmctl run qwen4-35b-a3b-ud-iq4_xs --profile coding
+# sets --ctx-size 262144 --no-vision --draft builtin --kv-quant f16 --n-parallel 1 --cpu-moe auto
+```
+
 - Backend: from the model format (`--backend llama|vllm|sglang` to force; see
   [vLLM and SGLang specifics](#vllm-and-sglang-specifics)).
 - Default port: first free port from `8080`.
@@ -1047,7 +1057,9 @@ llmctl run inkling-2-mini-ud-q4_k_xl --cpu-moe auto --ctx-size 16384
 pick again for the memory free then, while the supervisor's restarts and
 `llmctl restore` keep the number it chose. It
 moves nothing on a Jetson, whose memory is shared anyway. The run menu has it
-as **Experts in RAM** for MoE models; profiles leave it as it is. A dense
+as **Experts in RAM** for MoE models. The built-in profiles leave it as it is;
+your own profiles may set it (1.38), since they are saved on and for one
+machine: a profile saved from the menu keeps the row. A dense
 model has no experts: use `--ngl` there. The fit check and `--estimate` count
 only what stays on the GPU, and `llmctl ps` shows the share of the weights on
 the GPU in its GPU column (`100%`, or `40%` with the rest in RAM).

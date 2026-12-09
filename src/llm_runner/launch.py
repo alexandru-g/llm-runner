@@ -82,7 +82,7 @@ class Setting:
 
 
 def _ctx_values(t: Target) -> list[tuple[Any, str]]:
-    sizes = [4096, 8192, 16384, 32768, 65536, 131072]
+    sizes = [4096, 8192, 16384, 32768, 65536, 131072, 262144]
     return [(None, "default (32768)")] + [(n, f"{n:,}") for n in sizes]
 
 
@@ -286,9 +286,14 @@ PROFILES: list[Profile] = [
 RESERVED = {"last", "default"} | {p.name for p in PROFILES}
 # Who the model is and what serves it, not how it runs: profiles neither set
 # nor reset these (``last`` restores them). ``cpu_moe`` is what this machine
-# needs to hold the model at all, so a profile leaves it too; ``tool_schemas``
-# is what its clients send.
+# needs to hold the model at all, so a built-in profile leaves it too;
+# ``tool_schemas`` is what its clients send.
 KEEP = {"group_name", "backend", "dedicated", "llama_bin", "cpu_moe", "tool_schemas"}
+# A user profile is saved on and for one machine, so it may also say which
+# experts go to RAM: a 256K coding context on a 24 GB card only fits with some
+# there. Saving one from the menu keeps the row; a profile that doesn't set it
+# still leaves it as it is.
+USER_KEEP = KEEP - {"cpu_moe"}
 
 
 def _load(path) -> dict:
@@ -321,6 +326,12 @@ def user_profiles() -> dict[str, dict]:
     """``{name: {"backend": ..., "values": {...}}}`` from profiles.json."""
     return {k: v for k, v in _load(PROFILES_FILE).items()
             if isinstance(v, dict) and isinstance(v.get("values"), dict)}
+
+
+def profile_values(current: dict, defaults: dict) -> dict:
+    """What **Save as profile…** stores: the rows set away from their defaults,
+    without the ones a user profile never carries (:data:`USER_KEEP`)."""
+    return {k: v for k, v in current.items() if k not in USER_KEEP and v != defaults[k]}
 
 
 def save_profile(name: str, backend: str, values: dict) -> None:
@@ -385,7 +396,7 @@ class _Menu:
             return out
         out += [p for p in PROFILES if p.applies(self.target)]
         for name, rec in sorted(user_profiles().items()):
-            values = {k: v for k, v in rec["values"].items() if k not in KEEP}
+            values = {k: v for k, v in rec["values"].items() if k not in USER_KEEP}
             if name not in RESERVED and rec.get("backend") == self.target.backend \
                     and self._fits(values):
                 out.append(Profile(name, "yours", values, user=True))
@@ -418,7 +429,7 @@ class _Menu:
     def summary(self, values: dict) -> str:
         parts = [f"{s.label} {_title(s.values(self.target), values[s.param])}"
                  for s in self.settings
-                 if s.param not in KEEP and values[s.param] != self.defaults[s.param]]
+                 if s.param not in USER_KEEP and values[s.param] != self.defaults[s.param]]
         return " · ".join(parts) or "all defaults"
 
     def warning(self, current: dict) -> str | None:
@@ -554,9 +565,7 @@ def configure(ctx: click.Context, target: Target, profile: str | None = None) ->
             if name in user_profiles() and not _ask(questionary.confirm(
                     f"Replace your profile '{name}'?", default=False)):
                 continue
-            save_profile(name, target.backend,
-                         {k: v for k, v in current.items()
-                          if k not in KEEP and v != defaults[k]})
+            save_profile(name, target.backend, profile_values(current, defaults))
             chosen = next(p for p in m.profiles() if p.name == name)
             cursor = "start"
             continue
