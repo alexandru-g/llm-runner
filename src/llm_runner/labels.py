@@ -34,7 +34,7 @@ BUILTIN: dict[str, str] = {
     "vision": "reads images",
     "reasoning": "can think before it answers (its chat template)",
     "tools": "can call tools (its chat template)",
-    "ocr": "reads the text in documents (its name); a specialist, not chat",
+    "ocr": "reads the text in documents (its name: ocr, docling); a specialist, not chat",
     "embed": "turns text into embeddings",
     "rerank": "scores documents against a query (its name)",
     "image": "generates images",
@@ -160,7 +160,7 @@ def detect(path: Path, backend: str, name: str, *, vision: bool, decision: bool,
         out.append("embed")
     elif any(t.startswith("rerank") for t in toks):
         out.append("rerank")
-    elif "ocr" in toks:
+    elif "ocr" in toks or "docling" in toks:
         out.append("ocr")               # reads documents' text; not a model to chat with
     else:
         out.append("chat")

@@ -253,6 +253,13 @@ def test_an_ocr_model_with_a_projector_is_vision_but_not_chat(models):
     assert _labels()["glm-ocr-q8_0"] == ["vision", "ocr"]
 
 
+def test_a_docling_checkpoint_reads_documents(tmp_path):
+    d = tmp_path / "granite-docling-v2-2b"
+    d.mkdir()
+    assert labels.detect(d, "vllm", "granite-docling-v2-2b", vision=True,
+                         decision=False, embeddings=False) == ["vision", "ocr"]
+
+
 def test_a_removed_label_stays_off_on_a_launch_that_reads_images(models):
     path = registry.MODELS_DIR / "qwen3.6-27b" / "Qwen3.6-27B-Q4_K_M.gguf"
     labels.save_edits(path, [], ["vision"])

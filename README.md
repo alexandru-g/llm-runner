@@ -1105,7 +1105,7 @@ each time it looks (a projector added later makes a model `vision`):
 | `vision` | It reads images: a projector (mmproj) beside the GGUF, or a vision tower in the checkpoint |
 | `reasoning` | Its chat template can think (`enable_thinking`, `reasoning_content`, `reasoning_effort`) |
 | `tools` | Its chat template takes `tools` |
-| `ocr` | `ocr` in its name: a specialist that reads documents, so not `chat` (it can be `vision`) |
+| `ocr` | `ocr` or `docling` in its name: a specialist that reads documents, so not `chat` (it can be `vision`) |
 | `embed` | An embedding model (the same check that turns on `--embeddings`) |
 | `rerank` | `rerank` in its name |
 | `image` | A diffusers pipeline (image generation) |
@@ -1588,7 +1588,8 @@ How the shared `run` flags map:
 
 `--draft builtin` drafts with the checkpoint's own layers, as its
 `config.json` describes them: MTP layers (Qwen3.5/3.6/3.8's
-`mtp_num_hidden_layers`, DeepSeek/GLM's `num_nextn_predict_layers`) become
+`mtp_num_hidden_layers`, DeepSeek/GLM's `num_nextn_predict_layers`, Granite
+Docling V2's `num_mtp_layers`) become
 `{"method": "mtp"}`, and Inkling 2's block drafter (`mtp_config`, weights in
 `mtp.safetensors`) becomes `{"method": "dspark", "model": <the checkpoint>}`,
 which needs a vLLM with Inkling 2 support (orin's nightly image). The launch
@@ -1597,6 +1598,22 @@ menu shows a Drafter row for such checkpoints. `--spec-n-max` sets
 own block (Inkling 2 Mini: 7, which vLLM requires). Off by default: whether it
 pays depends on the text. Inkling 2 Mini on orin drafts code at 37 t/s instead
 of 24, but prose and translation run 3-4% slower than without it.
+
+Some checkpoints need vLLM flags that their card asks for and that vLLM can't
+read from the files. `run` adds them by `config.json` `model_type` and prints
+them as `Model flags:`. `-X` with the same flag replaces one.
+
+| `model_type` | Flags | Why |
+|---|---|---|
+| `granite_docling` | `--override-generation-config '{"skip_special_tokens":false}' --limit-mm-per-prompt '{"image":1}' --max-num-batched-tokens 16384` | DocLang's tags and location tokens are special tokens, which vLLM drops by default; one page per request; the densest page fits one batch |
+
+Granite Docling V2 2B (`ibm-granite/granite-docling-v2-2b`) runs on orin's
+nightly image. Send one page image with the text `<doclang>` (or a task
+prompt such as `<doclang> [<table>]`; the model follows no other
+instructions), `temperature` 0, `max_tokens` up to 16384. The answer is
+DocLang markup; `docling-core`'s `DocLangDocDeserializer` turns it into
+Markdown, HTML or JSON. With `--draft builtin`, MTP gives the same output
+faster: 55 s instead of 102 s for a dense form page on orin (2,043 tokens).
 
 `--gpu-mem`, `--tool-parser`, `--reasoning-parser` and `--trust-remote-code`
 are vllm/sglang-only; `--n-gpu-layers`, `--no-vision`, `--no-mmproj-offload`, `--kv-unified`, `--cache-ram`,

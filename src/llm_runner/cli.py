@@ -2120,6 +2120,12 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             extra=extra_args,
             **({"reasoning_effort": _vllm_effort(reasoning_effort, extra_args)}
                if backend == VLLM else {}))
+        if backend == VLLM:
+            model_flags = backends.vllm_model_flags(model_path, extra_args)
+            if model_flags:
+                cmd += model_flags
+                click.echo(f"Model flags: {shlex.join(model_flags)} (its card's; -X the "
+                           "same flag to override).")
         if kv_cache_mem is not None:
             cmd += ["--kv-cache-memory-bytes", kv_cache_mem]
         if backend == VLLM and kv_cache_mem is None and "--kv-cache-memory-bytes" not in \

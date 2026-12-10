@@ -27,6 +27,7 @@ def test_detection(tmp_path):
     assert kind({"model_type": "x", "text_config": {"num_nextn_predict_layers": 1}}) == "mtp"
     assert kind({"model_type": "inkling_mm_model",
                  "mtp_config": {"num_nextn_predict_layers": 2}}) == "mtp"
+    assert kind({"model_type": "granite_docling", "text_config": {"num_mtp_layers": 3}}) == "mtp"
     assert kind({"model_type": "qwen3", "num_nextn_predict_layers": 0}) is None
     assert kind({"model_type": "qwen3"}) is None
     gguf = tmp_path / "m.gguf"
