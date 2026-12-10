@@ -7,6 +7,14 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.40.1] - 2026-12-10
+
+### Fixed
+
+- Two endpoints (or models) started close together could get the same port: one
+  that is still loading doesn't listen yet, so its port looked free. Ports of
+  running, paused and autostart instances now count as taken.
+
 ## [1.40.0] - 2026-12-10
 
 ### Added
@@ -1051,6 +1059,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.40.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.1
 [1.40.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.0
 [1.39.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.39.0
 [1.38.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.38.0

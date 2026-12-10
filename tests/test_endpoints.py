@@ -38,9 +38,6 @@ def models(host, monkeypatch):  # noqa: F811
     monkeypatch.setattr(backends, "is_decision_model",
                         lambda p: "h2o" in p.name or real_decision(p))
     monkeypatch.setattr(cli, "_endpoint_profile", lambda kind, binary, rec: f"a-{kind}-profile")
-    ports = iter(range(8090, 8190))
-    monkeypatch.setattr(cli, "_next_free_port",
-                        lambda start: next(ports) if start == 8090 else start)
     return host
 
 
@@ -154,6 +151,19 @@ def test_starting_it_again_is_fine_and_options_move_it(models):
     now = _running()[name]
     assert now.port == 8195 and now.cmd[-2:] == ["--cache", "request"]
     assert now.cmd[now.cmd.index("--profile") + 1] == "a-decide-profile"
+
+
+def test_ports_of_endpoints_still_waiting_are_taken(models):
+    # An endpoint doesn't listen until its model is up (`_port_in_use` is
+    # False for all of these): on orin two once took 8090.
+    _run(OCR_NAME, "--port", "8101")
+    _run("h2o-lightning-4b-q8_0", "--port", "8102")
+    _run("qwen3-v1")
+    _run("qwen3-v2")
+    ports = [p.port for p in proc.list_running()]
+    assert sorted(ports) == [8080, 8081, 8090, 8091, 8101, 8102]
+    r = _cli("ocr", OCR_NAME, "--port", "8091", "--no-wait")
+    assert r.exit_code != 0 and "in use (by h2o-lightning-4b-q8_0.decide)" in r.output
 
 
 def test_ocr_needs_an_engine_it_knows(models):
