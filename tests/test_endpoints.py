@@ -71,7 +71,8 @@ def test_run_starts_the_ocr_endpoint(models):
 def test_run_json_names_the_endpoint(models):
     r = CliRunner().invoke(cli.cli, ["run", OCR_NAME, "--port", "8101", "--no-menu", "--json"])
     assert json.loads(r.stdout)["endpoint"] == {
-        "name": f"{OCR_NAME}.ocr", "port": 8090, "backend": "ocr", "path": "/v1/ocr"}
+        "name": f"{OCR_NAME}.ocr", "port": 8090, "backend": "ocr", "path": "/v1/ocr",
+                               "call_as": "granite-docling-v2-2b.ocr"}
     r = CliRunner().invoke(cli.cli, ["run", "qwen3-v1", "--port", "8102", "--no-menu", "--json"])
     assert "endpoint" not in json.loads(r.stdout)
 

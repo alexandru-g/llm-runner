@@ -42,7 +42,9 @@ against it.
   name, total_mib, free_mib, unified}`. On a Jetson the one entry is the
   system's memory (`unified: true`, `free_mib` from MemAvailable). Since
   1.19 each row also has `labels` (a list of names, see below), and since
-  1.20 `dedicated` (true or false; `run --json` has it too), since 1.26
+  1.20 `dedicated` (true or false; `run --json` has it too), since 1.40.3
+  `call_as` (the `model` that reaches this copy and no other: `id@node` for a
+  dedicated one, else the id; also in `run --json` and its `endpoint`), since 1.26
   `run_args` (the `llmctl run` argv without `--port`, or null; also in
   `run --json`), and since 1.21
   for llama models `llama_bin` (the launch's own choice or null), `build`

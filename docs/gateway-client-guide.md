@@ -87,7 +87,7 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `llmctl.context`, `vision`, `embeddings`, `decision`, `parallel` | What the best copy can do. Per-machine values are in `nodes`. |
 | `llmctl.nodes` | Every copy, best first: ready copies, then lower priority number, then the machine you asked. |
 | `llmctl.members` | Present only on a group entry; lists its model ids. |
-| `llmctl.dedicated` | Started with `run --dedicated` (llmctl 1.20+): only its exact id reaches it, never a group, label or prefix. It's someone's test or private copy, so don't pick it from the list unless you mean to. |
+| `llmctl.dedicated` | Started with `run --dedicated` (llmctl 1.20+): only its exact id reaches it, never a group, label or prefix. If another machine shares a model with the same id, the plain id goes to that one and only `id@node` reaches this one. It's someone's test or private copy, so don't pick it from the list unless you mean to. |
 | `llmctl.build` | The llama.cpp build a llama model runs (llmctl 1.21+), e.g. `b12818` or `b12776 unsloth`. Informational. |
 | `llmctl.labels` | What it is or can do (llmctl 1.19+): `chat`, `vision`, `reasoning`, `tools`, `embed`, `image`, `decide`, ... and any the operator added. |
 | `llmctl.eval` | Its eval scores (llmctl 1.32+), or `null` if it hasn't been evaluated as it runs now. See [Choosing by eval scores](#choosing-by-eval-scores). Each copy in `nodes` has its own. |
@@ -151,6 +151,9 @@ Recommendations:
 - Use the **exact id** when the quant matters.
 - Use **`@node`** only when the machine matters, for example to reuse
   llama-server's prompt cache across calls with a long shared prefix.
+- Always use **`id@node`** for a `dedicated` copy of your own (one you serve
+  through gpuq is). With the plain id, your calls go to another machine's
+  shared copy whenever there is one, and yours sits idle.
 
 Each machine receives the request under its own exact id, so vLLM accepts it.
 The response's `model` field is that machine's id. Models launched by llmctl
@@ -169,7 +172,7 @@ models that are always up), or a development job that serves it for a while.
 - **Development and testing** may serve a model temporarily, through whatever
   the machine uses to share its GPU (not a bare `llmctl run`). Such a copy is
   usually `dedicated` and goes away when the job ends, so nothing in the
-  runtime may depend on it.
+  runtime may depend on it. Call it as `id@node` (see above).
 
 Before asking for a model, size it:
 

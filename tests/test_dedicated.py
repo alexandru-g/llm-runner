@@ -61,6 +61,48 @@ def ran(host):  # noqa: F811
     return host
 
 
+def _run(*args):
+    return CliRunner().invoke(cli.cli, ["run", "qwen3-v1", "--no-menu", "--port", "8150", *args])
+
+
+def test_run_says_what_to_call_it(host, monkeypatch):  # noqa: F811
+    """1.40.3: on 2026-12-10 a client called its dedicated model on ws by the
+    plain id, and all its calls went to the copy orin shares."""
+    monkeypatch.setattr(cli.config_mod, "gateway_node", lambda: "ws")
+    monkeypatch.setattr(cli, "_shared_elsewhere", lambda name: [])
+    r = _run("--dedicated")
+    assert "Call it: qwen3-v1@ws" in r.output and "warning" not in r.output
+    [row] = json.loads(CliRunner().invoke(cli.cli, ["ps", "--json"]).stdout)["models"]
+    assert row["call_as"] == "qwen3-v1@ws"
+
+
+def test_run_warns_when_the_plain_name_goes_elsewhere(host, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(cli.config_mod, "gateway_node", lambda: "ws")
+    monkeypatch.setattr(cli, "_shared_elsewhere", lambda name: ["orin"])
+    r = _run("--dedicated")
+    assert 'orin shares a model named qwen3-v1 too: calls to plain "qwen3-v1" go there' in r.output
+
+
+def test_a_shared_model_is_called_by_its_id(host):  # noqa: F811
+    assert "Call it" not in _run().output
+    [row] = json.loads(CliRunner().invoke(cli.cli, ["ps", "--json"]).stdout)["models"]
+    assert row["call_as"] == "qwen3-v1"
+
+
+def test_shared_elsewhere_reads_the_gateway(monkeypatch):
+    import io
+    from types import SimpleNamespace
+    nodes = [{"node": "ws", "dedicated": True}, {"node": "orin", "dedicated": False}]
+    data = {"data": [{"id": "gemma-q4", "llmctl": {"nodes": nodes}},
+                     {"id": "other", "llmctl": {"nodes": [{"node": "lab"}]}}]}
+    monkeypatch.setattr(proc, "list_running",
+                        lambda: [SimpleNamespace(backend=cli.GATEWAY, port=9000)])
+    monkeypatch.setattr(cli.urllib.request, "urlopen",
+                        lambda *a, **k: io.BytesIO(json.dumps(data).encode()))
+    assert cli._shared_elsewhere("gemma-q4") == ["orin"]
+    assert cli._shared_elsewhere("nope") == []
+
+
 def test_kept_in_the_records_and_on_restart(ran):
     [rec] = proc.list_running()
     spec = proc.autostart_find("qwen3-v1")

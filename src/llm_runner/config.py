@@ -211,6 +211,11 @@ def get_cluster() -> Cluster:
     )
 
 
+def gateway_node() -> str:
+    """What this machine's gateway calls itself: the NODE of ``model@NODE``."""
+    return get_cluster().node_name
+
+
 def update(**values) -> None:
     """Set (or, with None, remove) top-level settings."""
     cfg = load()
