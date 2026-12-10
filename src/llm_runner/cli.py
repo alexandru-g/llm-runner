@@ -43,11 +43,20 @@ from llm_runner.registry import MODELS_DIR, ModelSpec, discover_models
 _port_in_use = proc.port_in_use
 
 
-def _next_free_port(start: int = 8080) -> int:
-    # A paused model keeps its port for `resume`.
-    paused = {s.port for s in proc.paused_list()}
+def _claimed_ports(name: str) -> dict[int, str]:
+    """Ports of instances other than ``name``, whether they listen yet or not:
+    a model still loading (or an endpoint waiting for one), a paused one, one
+    the supervisor is about to restart. ``{port: whose}``"""
+    out = {s.port: s.name for s in proc.autostart_list() if s.name != name}
+    out.update((p.port, p.name) for p in proc.list_running() if p.name != name)
+    return out
+
+
+def _next_free_port(start: int = 8080, name: str = "") -> int:
+    """The first free port from ``start``, for the instance ``name``."""
+    claimed = _claimed_ports(name)
     p = start
-    while p in paused or _port_in_use(p):
+    while p in claimed or _port_in_use(p):
         p += 1
     return p
 
@@ -2065,7 +2074,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         if port is not None and s.port == port and s.name != name:
             click.echo(f"note: {s.name} was paused on port {port}; it is forgotten "
                        "(no longer resumable).", err=True)
-    chosen_port = port or _next_free_port()
+    chosen_port = port or _next_free_port(name=name)
 
     # Context defaults differ by mode: embedding models run a short context.
     if ctx_size is None:
@@ -3681,8 +3690,8 @@ def _auto_endpoint(target: proc.RunningProcess, *, wait: bool,
         if proc.find(name) is not None:
             proc.stop(name, keep_autostart=True)
         port = had.get("port")
-        if port is None or _port_in_use(port):
-            port = _next_free_port(8090)
+        if port is None or port in _claimed_ports(name) or _port_in_use(port):
+            port = _next_free_port(8090, name)
         rec = _launch_endpoint(kind, target, binary=binary, port=port, profile=str(profile),
                                concurrency=had.get("concurrency"), cache=had.get("cache"),
                                args=had.get("args") or (), by=by)
@@ -3786,9 +3795,11 @@ def _endpoint_start(kind: str, identifier: str | None, *, port: int | None,
                 raise SystemExit(1)
             return
         settings["port"] = asked.get("port", live.port)
-    if settings.get("port") and _port_in_use(settings["port"]) \
-            and (live is None or settings["port"] != live.port):
-        raise click.UsageError(f"Port {settings['port']} is already in use.")
+    if settings.get("port") and (live is None or settings["port"] != live.port):
+        owner = _claimed_ports(name).get(settings["port"])
+        if owner or _port_in_use(settings["port"]):
+            raise click.UsageError(f"Port {settings['port']} is already in use"
+                                   + (f" (by {owner})." if owner else "."))
     profile = settings.get("profile") or _endpoint_profile(kind, binary, target)
     if profile is None:
         known = subprocess.run([binary, "profiles"], capture_output=True, text=True).stdout
@@ -3802,7 +3813,7 @@ def _endpoint_start(kind: str, identifier: str | None, *, port: int | None,
                 break
             time.sleep(0.25)
     rec = _launch_endpoint(kind, target, binary=binary,
-                           port=settings.get("port") or _next_free_port(8090),
+                           port=settings.get("port") or _next_free_port(8090, name),
                            profile=str(profile), concurrency=settings.get("concurrency"),
                            cache=settings.get("cache"), args=settings.get("args") or ())
     _ensure_gateway()
