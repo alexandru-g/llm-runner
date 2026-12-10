@@ -53,6 +53,9 @@ may get a temporary model on ws through gpuq:
    `gpu-queue` skill has the details). Never run `llmctl run`, llama-server or vLLM
    yourself on ws. gpuq makes the model `--dedicated`: call it by the exact name
    `gpuq serve` prints. Stop it (`gpuq stop <job>`) when you're done.
+   An OCR or decision model's endpoint starts with it and is dedicated too: call
+   `<that name>.ocr` on `/v1/ocr` or `<that name>.decide` on `/v1/systemone`, in
+   full. The labels (`ocr`, `decide`) and prefixes don't reach it.
 4. orin and lab aren't self-service even for development: ask the user.
 
 Nothing built for the runtime may depend on a gpuq-served model, its name, or gpuq
