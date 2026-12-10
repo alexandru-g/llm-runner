@@ -59,6 +59,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -71,9 +72,11 @@ DECIDER = "decider"
 OMNI = "omni"
 ONNX = "onnx"
 TRITON = "triton"
-# Not a model server: the systemone-proxy started by `llmctl decide` in front
-# of a running llama-server.
+# Not model servers: the proxies (packages/model-proxy) that start with a
+# model of their kind and sit in front of it, with one API for every model of
+# that kind. See PROXIES.
 DECIDE = "decide"
+OCR = "ocr"
 # Not a model server either: the `llmctl gateway` router that puts every
 # running model behind one port. Started with the first model.
 GATEWAY = "gateway"
@@ -147,16 +150,25 @@ def with_bind_host(cmd: list[str], backend: str, host: str) -> list[str]:
         cmd[cmd.index("--host") + 1] = host
     elif "--http-address" in cmd[:-1]:          # tritonserver
         cmd[cmd.index("--http-address") + 1] = host
-    elif backend in (DECIDE, GATEWAY):
+    elif backend in (*PROXIES, GATEWAY):
         # Recorded before llmctl passed --host; both default to 0.0.0.0.
         cmd += ["--host", host]
-    if backend == DECIDE and "--backend" in cmd[:-1]:
-        # The llama-server behind it moved to the same address.
-        i = cmd.index("--backend") + 1
-        port = urlsplit(cmd[i]).port
-        if port is not None:
-            cmd[i] = config.local_url(port, bind=host)
+    if backend in PROXIES:
+        cmd = with_installed_proxy(cmd, backend)
+        if "--backend" in cmd[:-1]:
+            # The model behind it moved to the same address.
+            i = cmd.index("--backend") + 1
+            port = urlsplit(cmd[i]).port
+            if port is not None:
+                cmd[i] = config.local_url(port, bind=host)
     return cmd
+
+
+def with_installed_proxy(cmd: list[str], backend: str) -> list[str]:
+    """A proxy's recorded ``cmd`` on the CLI installed now: an install can
+    move it (the package was renamed)."""
+    found = find_proxy(backend) if backend in PROXIES else None
+    return [found, *cmd[1:]] if found else list(cmd)
 
 
 # ---------------------------------------------------------------- binaries --
@@ -250,19 +262,40 @@ def find_decider() -> str | None:
     return None
 
 
-def find_systemone_proxy() -> str | None:
-    """The ``systemone-proxy`` CLI (packages/systemone-proxy in this repo):
-    ``$LLM_RUNNER_SYSTEMONE_PROXY`` → PATH → the package's own ``.venv``
-    in a source checkout. Absolute, so systemd restores find it."""
-    env = os.environ.get("LLM_RUNNER_SYSTEMONE_PROXY")
+@dataclass(frozen=True)
+class Proxy:
+    """A kind of proxy. Its instance is named ``<model>.<backend>``."""
+    backend: str
+    command: str                    # its CLI, from packages/model-proxy
+    path: str                       # the API it answers
+    what: str                       # in messages
+    engines: tuple[str, ...]        # the backends it can sit in front of
+
+    @property
+    def suffix(self) -> str:
+        return f".{self.backend}"
+
+
+PROXIES = {
+    DECIDE: Proxy(DECIDE, "systemone-proxy", "/v1/systemone", "decision endpoint", (LLAMA,)),
+    OCR: Proxy(OCR, "ocr-proxy", "/v1/ocr", "OCR endpoint", (LLAMA, VLLM, SGLANG)),
+}
+
+
+def find_proxy(backend: str) -> str | None:
+    """A proxy's CLI (packages/model-proxy in this repo): its variable
+    (``$LLM_RUNNER_SYSTEMONE_PROXY``, ``$LLM_RUNNER_OCR_PROXY``) → PATH → the
+    package's own ``.venv`` in a source checkout. Absolute, so systemd
+    restores find it."""
+    command = PROXIES[backend].command
+    env = os.environ.get("LLM_RUNNER_" + command.upper().replace("-", "_"))
     if env:
         p = Path(env).expanduser()
         return str(p.resolve()) if p.is_file() else None
-    on_path = shutil.which("systemone-proxy")
+    on_path = shutil.which(command)
     if on_path:
         return str(Path(on_path).resolve())
-    local = (Path(__file__).resolve().parents[2] / "packages" / "systemone-proxy"
-             / ".venv" / "bin" / "systemone-proxy")
+    local = Path(__file__).resolve().parents[2] / "packages" / "model-proxy" / ".venv" / "bin" / command
     if local.is_file() and os.access(local, os.X_OK):
         return str(local)
     return None
@@ -282,8 +315,8 @@ def find(backend: str) -> str | None:
         return find_llama_server()
     if backend == DECIDER:
         return find_decider()
-    if backend == DECIDE:
-        return find_systemone_proxy()
+    if backend in PROXIES:
+        return find_proxy(backend)
     if backend == GATEWAY:
         return sys.executable    # it is llmctl itself (python -m llm_runner)
     return find_engine(backend)
@@ -294,10 +327,11 @@ def missing_hint(backend: str) -> str:
         return ("`llama-server` binary not found on PATH. Install llama.cpp "
                 "(https://github.com/ggml-org/llama.cpp) and ensure llama-server "
                 "is on PATH.")
-    if backend == DECIDE:
-        return ("`systemone-proxy` not found. Install it from this repo with "
-                "`uv tool install ./packages/systemone-proxy` (re-run ./install.sh), "
-                "or point at it with $LLM_RUNNER_SYSTEMONE_PROXY.")
+    if backend in PROXIES:
+        command = PROXIES[backend].command
+        return (f"`{command}` not found. Install it from this repo with "
+                "`uv tool install ./packages/model-proxy` (re-run ./install.sh), "
+                f"or point at it with $LLM_RUNNER_{command.upper().replace('-', '_')}.")
     if backend == DECIDER:
         return ("decider clone not found. `git clone https://github.com/Mapika/decider`, "
                 "create its venv (`uv venv --python 3.12 .venv312 && uv pip install "

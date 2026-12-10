@@ -14,6 +14,10 @@ from pathlib import Path
 _SANDBOX = Path(tempfile.mkdtemp(prefix="llmctl-tests-"))
 os.environ["LLM_RUNNER_STATE_DIR"] = str(_SANDBOX / "state")
 os.environ["LLM_RUNNER_CONFIG_DIR"] = str(_SANDBOX / "config")
+# `run` starts a decision or OCR model's proxy by itself: none is installed
+# here, unless a test says so.
+os.environ["LLM_RUNNER_SYSTEMONE_PROXY"] = str(_SANDBOX / "no-systemone-proxy")
+os.environ["LLM_RUNNER_OCR_PROXY"] = str(_SANDBOX / "no-ocr-proxy")
 
 _PYTEST = os.getpid()
 _real_kill, _real_killpg = os.kill, os.killpg

@@ -41,8 +41,8 @@ on your `PATH`. Then:
 llmctl --help
 ```
 
-`install.sh` also installs `systemone-proxy` (the decision endpoint behind
-`llmctl decide`, from `packages/systemone-proxy`), and the `llmctl-client`
+`install.sh` also installs `systemone-proxy` and `ocr-proxy` (the decision and
+OCR endpoints, from `packages/model-proxy`), and the `llmctl-client`
 Claude Code skill with the client guides into
 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/llmctl-client/`, so agents on the
 machine know how to call the gateway. Each install overwrites those files;
@@ -51,8 +51,8 @@ just the skill with `./install.sh --skill-only`.
 
 To upgrade after pulling changes: re-run `./install.sh`. It restarts a running
 gateway on the new code (`llmctl gateway restart`); models keep running, and
-decision endpoints keep their old code until `llmctl restart`. To uninstall:
-`uv tool uninstall llm-runner systemone-proxy` (or `pipx uninstall …`).
+decision and OCR endpoints keep their old code until `llmctl restart`. To
+uninstall: `uv tool uninstall llm-runner model-proxy` (or `pipx uninstall …`).
 
 **Offline host?** Each release ships a wheelhouse: the `llmctl` wheel plus
 every dependency, per platform. Copy it over and install without an index:
@@ -66,7 +66,7 @@ cd llm-runner-1.0.0-wheelhouse-py312-x86_64 && ./install.sh --offline .
 That runs `uv tool install --offline --no-index --find-links .` (or pip with
 `--no-index` when uv is missing), with the dependency versions pinned in
 `uv.lock`. Wheelhouses exist for Python 3.11 and 3.12 on x86_64 and aarch64.
-systemone-proxy isn't in them; its wheel is a separate release asset.
+model-proxy isn't in them; its wheel is a separate release asset.
 
 **Hacking on the code instead?** Use `uv sync` to create a local `.venv/` and
 invoke via `uv run llmctl ...` from inside the repo — that picks up edits
@@ -1473,16 +1473,16 @@ the port `llmctl ps` shows.
 
 Calibrated decision models (`DECISION yes` in `llmctl list`) answer typed
 questions with probabilities, not chat. Each vendor ships its own prompt
-format and calibration, served by its own wrapper. `llmctl decide` starts
-**systemone-proxy** (`packages/systemone-proxy`, installed by `./install.sh`)
-next to the model's llama-server. It rebuilds the vendor's exact prompt (as
+format and calibration, served by its own wrapper. `llmctl run` starts
+**systemone-proxy** (`packages/model-proxy`, installed by `./install.sh`)
+with the model, next to its llama-server. It rebuilds the vendor's exact prompt (as
 token ids), reads the option-letter probabilities from llama-server, applies
 the vendor's temperatures, and answers on one `POST /v1/systemone` API that is
 the same for every supported model:
 
 ```bash
-llmctl run rune-26b-a4b-v3-iq4_xs-dyn -p 8180 -c 16384   # the model, as usual
-llmctl decide rune-26b-a4b-v3-iq4_xs-dyn                 # + endpoint on :8090
+llmctl run rune-26b-a4b-v3-iq4_xs-dyn -p 8180 -c 16384   # the model + its endpoint on :8090
+llmctl decide rune-26b-a4b-v3-iq4_xs-dyn --port 8095     # move it, or change its settings
 llmctl decide spec rune-26b-a4b-v3-iq4_xs-dyn            # the client contract
 llmctl decide profiles                                   # supported models
 ```
@@ -1504,7 +1504,7 @@ curl -s localhost:8090/v1/systemone -H 'Content-Type: application/json' -d '{
   (`<arch>.decision.*`), for example `ggml-org/vllm-d3-mini-GGUF` (b11572 and
   later) and h2oai's own `h2o-lightning-4b-gguf` files (b11773 and later).
   It then refuses plain completions, so no profile can read them. For these
-  models, `llmctl decide` starts the proxy in *native* mode: it forwards each
+  models, the proxy runs in *native* mode: it forwards each
   request and gives the same contract (validation, error codes, noul
   confidence, `warnings`, `/v1/spec`), with llama-server's numbers. Text
   only. vllm-d3 attends to the whole prompt at once, so `llmctl run` sets
@@ -1518,16 +1518,18 @@ curl -s localhost:8090/v1/systemone -H 'Content-Type: application/json' -d '{
 - **One contract:** `llmctl decide spec [MODEL] [--json]` prints the request
   and response format plus the model's specifics (label order, temperatures,
   limits, state truncation, extras). A running endpoint serves the same at
-  `GET /v1/spec`. The [client guide](packages/systemone-proxy/docs/client-guide.md)
+  `GET /v1/spec`. The [client guide](packages/model-proxy/docs/client-guide.md)
   explains how to read it and write a client;
-  [adding a profile](packages/systemone-proxy/docs/adding-a-profile.md) covers
+  [adding a profile](packages/model-proxy/docs/adding-a-profile.md) covers
   supporting a new model.
 - **Self-test:** at startup the proxy checks that the GGUF tokenizes exactly
   like the vendor's tokenizer; it refuses to serve a mismatched model.
 - **Lifecycle:** the endpoint is a tracked instance named `<model>.decide`
   (backend `decide` in `llmctl ps`). `llmctl stop <model>` stops its endpoint
   too, and autostart brings both back (the proxy waits for llama-server to
-  load).
+  load). `llmctl run --no-proxy` starts the model alone; `llmctl decide
+  <model>` adds the endpoint later. Once it runs, `decide` with no options
+  leaves it alone, and with options restarts it with them.
 - **Prompt cache:** off by default (`--cache off`), so every call is computed
   fresh. Gemma 4's sliding-window attention made cached prefixes change
   answers. `--cache request` reuses the state prefix within one request only.
@@ -1547,6 +1549,38 @@ curl -s localhost:8090/v1/systemone -H 'Content-Type: application/json' -d '{
   ```bash
   llmctl download unsloth/Qwen3.5-4B-GGUF --file mmproj-F16.gguf --subdir h2o-lightning-4b
   ```
+
+### OCR endpoints with `llmctl ocr`
+
+OCR models each want their own prompt and write their own format. `llmctl
+run` starts **ocr-proxy** (`packages/model-proxy`) with a supported one, and
+every model then answers the same `POST /v1/ocr`: images and PDFs in,
+markdown and blocks (headings, paragraphs, tables, with their positions) out.
+
+```bash
+llmctl run unlimited-ocr-2-q8_0        # the model + its endpoint, unlimited-ocr-2-q8_0.ocr
+curl http://localhost:9000/v1/ocr -F model=ocr -F file=@scan.pdf -F pages=1-3
+llmctl ocr profiles                    # supported models
+llmctl ocr spec                        # the client contract
+```
+
+| Model | Runs on | Positions | Needs |
+|---|---|---|---|
+| GLM-OCR | llama.cpp | no | |
+| Unlimited-OCR-2 | a patched llama.cpp build | yes | `--llama-bin <that build> -X --special --n-parallel 1` |
+| Granite Docling V2 | vLLM | yes | a vLLM that has the model; `run` adds its flags |
+
+- **Same call for any of them:** `"model": "ocr"` (the label) reaches whichever
+  is running. The [client guide](packages/model-proxy/docs/ocr-client-guide.md)
+  has the request, the reply and the warnings to check;
+  [adding an OCR profile](packages/model-proxy/docs/adding-an-ocr-profile.md)
+  covers supporting another model.
+- **Lifecycle:** as for a decision endpoint: `<model>.ocr`, backend `ocr` in
+  `llmctl ps`; it stops, pauses, resumes and restarts with its model.
+  `--no-proxy` leaves it out, `llmctl ocr <model>` adds it later or restarts
+  it with other settings (`--port`, `--concurrency`).
+- The model keeps its own chat API under its own name, for a client that
+  wants the model's native format.
 
   Text-only models reject the `images` field. Without a projector, an image
   request gets `503 vision_unavailable`.
@@ -1692,7 +1726,7 @@ curl http://orin:9000/v1/chat/completions -H 'Content-Type: application/json' \
 ```
 
 - `GET /v1/models` lists the running models. `id` is the llmctl name, and
-  `llmctl` adds backend, port, API (`openai` or `systemone`), context,
+  `llmctl` adds backend, port, API (`openai`, `systemone`, `ocr`, ...), context,
   vision, decision flag and status (`ready` / `loading` / `down`).
 - `model` may be the exact name or a unique prefix (`"gemma-4-26b"` above),
   and may be left out when only one model is running. An unknown or
@@ -1700,6 +1734,8 @@ curl http://orin:9000/v1/chat/completions -H 'Content-Type: application/json' \
   `400 model_ambiguous` that lists the running ids.
 - `POST /v1/systemone` is routed the same way among the decision endpoints
   (`llmctl decide`); `GET /v1/spec` takes the model in an `X-Model` header.
+- `POST /v1/ocr` goes to the OCR endpoints (`llmctl ocr`): by the body's
+  `model`, or an upload's `model` form field. Their spec is `GET /v1/ocr/spec`.
 - `/m/<name>/<path>` reaches any other endpoint of one model, e.g.
   `/m/glm-ocr/props` or llama-server's native `/completion`.
 - Streaming (SSE) passes through as it is generated; a client that hangs up
@@ -1904,7 +1940,7 @@ Calls from the machine itself (loopback) are always let in once control is on.
 
 What runs remotely: `run` (`start`), `stop`, `ps`, `list`, `chat`,
 `speedtest`, `download`, `update`, `rm`, `restart`, `pause`, `resume`,
-`restore`, `logs`, `events`, `apply`, `decide`, `show`, `verify`, `profile`,
+`restore`, `logs`, `events`, `apply`, `decide`, `ocr`, `show`, `verify`, `profile`,
 `autostart list|status`, `registry status` and `version`. What doesn't: set-up
 of the machine (`config`, `gateway`, `registry set|serve|token|clear`, `node`,
 `setup`, `import`, `install`, `images`, `cache`, `autostart install|sync`),
@@ -2165,6 +2201,11 @@ models:
       cache: off                      # or request
       concurrency: 4                  # default: the model's n_parallel
       args: []                        # more `systemone-proxy serve` flags
+  scans:
+    model: unlimited-ocr-2-q8_0       # an OCR model
+    port: 8103
+    ocr:                              # its OCR endpoint, scans.ocr
+      port: 8193                      # required; also profile, concurrency, args
 ```
 
 ```bash
@@ -2194,13 +2235,16 @@ Keys: `model`, `port`, `args`, `env`, and the `run` options `backend`,
 out for the model's default), `sampling`, `embeddings`,
 `no_vision`, `no_mmproj_offload`, `draft`, `no_draft`, `spec_type`, `spec_n_max`,
 `n_gpu_layers`, `cpu_moe` (a number or `auto`), `kv_unified`, `ctx_checkpoints`, `cache_ram`, `batch_size`,
-`ubatch_size`, `restart`, `restart_max`, `owner`.
+`ubatch_size`, `restart`, `restart_max`, `owner`, `proxy` (`false`: no
+decision or OCR endpoint).
 
 `decide:` starts the entry's decision endpoint (`<name>.decide`) as
-`llmctl decide start <name> --port …` would, right after its model. It is
+`llmctl decide start <name> --port …` would, right after its model, and
+`ocr:` its OCR endpoint (`<name>.ocr`). It is
 restarted whenever its model is, or when its own keys change; a key left
 out accepts whatever runs. `--prune` stops a pruned model's endpoint too.
-An endpoint started by hand for an entry without `decide:` is left alone.
+A decision or OCR model without the key still gets an endpoint (`run` starts
+it), on the first free port from 8090.
 
 ## Monitoring and operations
 

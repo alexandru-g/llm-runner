@@ -34,7 +34,8 @@ warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
 install_client_skill() {
     local src="$REPO_DIR/skills/llmctl-client"
     local guide="$REPO_DIR/docs/gateway-client-guide.md"
-    local s1guide="$REPO_DIR/packages/systemone-proxy/docs/client-guide.md"
+    local s1guide="$REPO_DIR/packages/model-proxy/docs/client-guide.md"
+    local ocrguide="$REPO_DIR/packages/model-proxy/docs/ocr-client-guide.md"
     if [[ ! -f "$src/SKILL.md" || ! -f "$guide" ]]; then
         warn "No llmctl-client skill in $REPO_DIR; skipping it"
         return 0
@@ -46,6 +47,9 @@ install_client_skill() {
     cp "$guide" "$dest/gateway-client-guide.md"
     if [[ -f "$s1guide" ]]; then
         cp "$s1guide" "$dest/systemone-client-guide.md"
+    fi
+    if [[ -f "$ocrguide" ]]; then
+        cp "$ocrguide" "$dest/ocr-client-guide.md"
     fi
 }
 
@@ -107,30 +111,37 @@ fi
 
 say "Installed. Binary should be at: $BIN_DIR/llmctl"
 
-# systemone-proxy: the decision endpoint `llmctl decide` starts. Its own
-# package (packages/systemone-proxy), installed the same way.
-PROXY_DIR="$REPO_DIR/packages/systemone-proxy"
-if [[ -n "$OFFLINE_DIR" ]] && ! ls "$OFFLINE_DIR"/systemone_proxy-*.whl >/dev/null 2>&1; then
-    say "No systemone-proxy wheel in the wheelhouse; skipping it"
+# model-proxy: the endpoints that start with a decision or OCR model
+# (systemone-proxy, ocr-proxy). Its own package (packages/model-proxy),
+# installed the same way. Until 1.40 it was called systemone-proxy; that one
+# is removed first, as both provide the systemone-proxy command.
+PROXY_DIR="$REPO_DIR/packages/model-proxy"
+if [[ -n "$OFFLINE_DIR" ]] && ! ls "$OFFLINE_DIR"/model_proxy-*.whl >/dev/null 2>&1; then
+    say "No model-proxy wheel in the wheelhouse; skipping it"
 elif [[ -n "$OFFLINE_DIR" ]] && command -v uv >/dev/null 2>&1; then
-    say "Installing systemone-proxy from the wheelhouse"
+    say "Installing model-proxy from the wheelhouse"
+    uv tool uninstall systemone-proxy >/dev/null 2>&1 || true
     # shellcheck disable=SC2046
-    uv tool install --force --reinstall $(src_args systemone-proxy "$PROXY_DIR") >&2
+    uv tool install --force --reinstall $(src_args model-proxy "$PROXY_DIR") >&2
 elif [[ -n "$OFFLINE_DIR" ]]; then
-    warn "Offline systemone-proxy install needs uv; skipping it"
+    warn "Offline model-proxy install needs uv; skipping it"
 elif command -v uv >/dev/null 2>&1; then
-    say "Installing systemone-proxy via 'uv tool install'"
-    uv tool install --force --reinstall --from "$PROXY_DIR" systemone-proxy >&2
+    say "Installing model-proxy via 'uv tool install'"
+    uv tool uninstall systemone-proxy >/dev/null 2>&1 || true
+    uv tool install --force --reinstall --from "$PROXY_DIR" model-proxy >&2
 elif command -v pipx >/dev/null 2>&1; then
-    say "Installing systemone-proxy via 'pipx install'"
+    say "Installing model-proxy via 'pipx install'"
+    pipx uninstall systemone-proxy >/dev/null 2>&1 || true
     pipx install --force "$PROXY_DIR" >&2
 else
-    venv="$HOME/.local/share/llm-runner/systemone-proxy-venv"
-    say "Installing systemone-proxy via python venv at $venv"
+    venv="$HOME/.local/share/llm-runner/model-proxy-venv"
+    say "Installing model-proxy via python venv at $venv"
     python3 -m venv "$venv"
     "$venv/bin/pip" install --quiet --upgrade pip
     "$venv/bin/pip" install --quiet --upgrade "$PROXY_DIR"
-    ln -sf "$venv/bin/systemone-proxy" "$HOME/.local/bin/systemone-proxy"
+    for command in systemone-proxy ocr-proxy; do
+        ln -sf "$venv/bin/$command" "$HOME/.local/bin/$command"
+    done
 fi
 
 install_client_skill

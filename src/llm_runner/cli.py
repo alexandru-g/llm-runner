@@ -1680,6 +1680,10 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
                    "...; calls come back as {}): reshape such schemas into one object "
                    "before the model sees them (the default for these models), or send "
                    "them as-is. Other models always get them as sent. Kept across restarts.")
+@click.option("--proxy/--no-proxy", "proxy", default=True,
+              help="A decision or OCR model also gets its endpoint: the proxy that answers "
+                   "/v1/systemone or /v1/ocr the same way for every model of its kind. "
+                   "--no-proxy starts the model alone. Kept across restarts.")
 @click.option("--estimate", is_flag=True, default=False,
               help="Don't start it: print how much GPU memory it would take, and whether "
                    "it fits (llama: weights, projector, drafter, the KV cache from the "
@@ -1869,7 +1873,7 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         ctx_size: int | None, ft_path: Path | None, ft_name: str | None,
         group_name: str | None, owner: str | None, llama_bin: str | None, dedicated: bool,
-        tool_schemas: str | None, estimate: bool, force: bool, wait: bool,
+        tool_schemas: str | None, proxy: bool, estimate: bool, force: bool, wait: bool,
         as_json: bool,
         menu: bool | None, profile: str | None, extra: tuple[str, ...], env_pairs: tuple[str, ...],
         runtime_kind: str | None, image: str | None, allow_tag: bool, dns: str | None, gpu: str | None,
@@ -1907,11 +1911,17 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     if estimate:
         menu = False            # an estimate resolves the launch; it saves no choices
 
+    endpoint: proc.RunningProcess | None = None     # its decision or OCR endpoint
+
     def report(rec: proc.RunningProcess, ready: bool | None, error: str | None = None) -> None:
         if json_out is not None:
-            json_out.write(json.dumps({**_model_fields(rec), "run_args": list(run_args),
-                                       "log": rec.log_file,
-                                       "ready": ready, "error": error}, indent=2) + "\n")
+            out = {**_model_fields(rec), "run_args": list(run_args), "log": rec.log_file,
+                   "ready": ready, "error": error}
+            if endpoint is not None:
+                px = backends.PROXIES[endpoint.backend]
+                out["endpoint"] = {"name": endpoint.name, "port": endpoint.port,
+                                   "backend": endpoint.backend, "path": px.path}
+            json_out.write(json.dumps(out, indent=2) + "\n")
             json_out.flush()
 
     spec: ModelSpec | None = None
@@ -2316,6 +2326,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     if backend in CV_BACKENDS:
         click.echo(f"Infer: POST /v2/models/{name}/infer (Triton's HTTP API; through the "
                    f"gateway too). Config: GET /v2/models/{name}/config.")
+    if proxy and (ctx.obj or {}).get("endpoint", True):
+        endpoint = _auto_endpoint(rec, wait=wait, by=by)
     report(rec, ready)
 
 
@@ -2772,15 +2784,15 @@ def stop(identifier: str | None, timeout: float) -> None:
         running = _models_running()
         if not running:
             raise click.UsageError("No running models.")
-        target = running[0] if len(running) == 1 else _pick_instance_interactively(running)
+        target = _only_model(running) or _pick_instance_interactively(running)
         identifier = str(target.pid)
     rec = proc.stop(identifier, timeout=timeout)
     if rec is None:
         return _forget_down(identifier)
     click.echo(f"Stopped {rec.name}  pid={rec.pid}  port={rec.port}")
     stopped = [rec]
-    # A decision endpoint is useless without its model: take it down too.
-    if rec.backend != backends.DECIDE:
+    # A decision or OCR endpoint is useless without its model: take it down too.
+    if rec.backend not in backends.PROXIES:
         for p in _proxy_attached_to(rec.port):
             proc.stop(str(p.pid), timeout=timeout)
             click.echo(f"Stopped {p.name}  pid={p.pid}  port={p.port}")
@@ -2805,8 +2817,8 @@ def _stop_idle_gateway() -> None:
 def _forget_down(name: str) -> None:
     """`stop` for a model that isn't running (it crashed, or failed to
     start): take it out of autostart so the supervisor stops restarting it
-    and a reboot doesn't bring it back, with any decision endpoint still
-    attached to its port."""
+    and a reboot doesn't bring it back, with any decision or OCR endpoint
+    still attached to its port."""
     from llm_runner import supervisor
     spec = proc.autostart_find(name)
     if spec is None or spec.backend == GATEWAY:
@@ -2836,7 +2848,7 @@ def pause(identifier: str | None) -> None:
     as paused, but nothing starts it: not the gateway's supervisor, not
     `llmctl restore` at boot. The gateway answers 503 for it. `llmctl
     resume` starts it again with the same args and port; `llmctl stop`
-    forgets it. A decision endpoint attached to it is paused with it.
+    forgets it. Its decision or OCR endpoint is paused with it.
 
     With no IDENTIFIER: if exactly one model is running, pause it;
     otherwise show an interactive picker.
@@ -2853,7 +2865,7 @@ def pause(identifier: str | None) -> None:
         raise click.UsageError(f"{target.name} is not in the autostart manifest, so it "
                                "couldn't be resumed; use `llmctl stop`.")
     paused = [target]
-    if target.backend != backends.DECIDE:
+    if target.backend not in backends.PROXIES:
         paused += _proxy_attached_to(target.port)
     # Marked first, so the supervisor never takes the dying process for a crash.
     for p in paused:
@@ -2873,7 +2885,7 @@ def pause(identifier: str | None) -> None:
 def resume(ctx: click.Context, identifier: str | None) -> None:
     """Start a paused model again, with the args and port it ran with.
 
-    A decision endpoint paused with it comes back too. With no IDENTIFIER:
+    An endpoint (decision, OCR) paused with it comes back too. With no IDENTIFIER:
     if exactly one model is paused, resume it; otherwise show an
     interactive picker.
     """
@@ -2909,11 +2921,11 @@ def resume(ctx: click.Context, identifier: str | None) -> None:
 
 
 def _paused_endpoints_of(spec: proc.LaunchSpec) -> list[proc.LaunchSpec]:
-    """Paused decision endpoints in front of ``spec``'s port."""
-    if spec.backend == backends.DECIDE:
+    """Paused decision and OCR endpoints in front of ``spec``'s port."""
+    if spec.backend in backends.PROXIES:
         return []
     return [s for s in proc.paused_list()
-            if s.backend == backends.DECIDE and _backend_port(s.cmd) == spec.port]
+            if s.backend in backends.PROXIES and _backend_port(s.cmd) == spec.port]
 
 
 def _resolve_running_target(identifier: str | None) -> proc.RunningProcess:
@@ -2922,7 +2934,7 @@ def _resolve_running_target(identifier: str | None) -> proc.RunningProcess:
         running = _models_running()
         if not running:
             raise click.UsageError("No running models.")
-        return running[0] if len(running) == 1 else _pick_instance_interactively(running)
+        return _only_model(running) or _pick_instance_interactively(running)
     target = proc.find(identifier)
     if target is None:
         raise click.UsageError(f"No running model matches '{identifier}'.")
@@ -3035,7 +3047,8 @@ def speedtest(identifiers: tuple[str, ...], profile: str | None, menu: bool | No
         running = _models_running()
         if not running:
             raise click.UsageError("No running models.")
-        chosen_procs = running if len(running) == 1 else _pick_instances_interactively(running)
+        only = _only_model(running)
+        chosen_procs = [only] if only else _pick_instances_interactively(running)
     else:
         chosen_procs = []
         for ident in identifiers:
@@ -3047,6 +3060,10 @@ def speedtest(identifiers: tuple[str, ...], profile: str | None, menu: bool | No
     cv_models = [p.name for p in chosen_procs if p.backend in CV_BACKENDS]
     if cv_models:
         raise click.UsageError(f"speedtest has no CV models yet: {', '.join(cv_models)}.")
+    ocr = [p.name for p in chosen_procs if p.backend == backends.OCR]
+    if ocr:
+        raise click.UsageError(f"speedtest has no OCR endpoints: {', '.join(ocr)}. Test the "
+                               "model behind it.")
     targets = [st.target_of(p) for p in chosen_procs]
 
     typed = {k: v for k, v in dict(prompt=prompt, gen=gen, concurrency=concurrency,
@@ -3455,7 +3472,8 @@ def restart(ctx: click.Context, identifier: str | None,
 
     With no IDENTIFIER, restart everything that is running, one at a time:
     each model is back and answering before the next one stops (so memory
-    never holds two copies), then the decision endpoints, then the gateway.
+    never holds two copies), then the decision and OCR endpoints, then the
+    gateway.
     """
     if identifier is None:
         if overrides:
@@ -3468,9 +3486,9 @@ def _restart_all(ctx: click.Context) -> None:
     running = proc.list_running()
     if not running:
         raise click.UsageError("Nothing is running. Pass a name from `llmctl autostart list`.")
-    # Models before the decision endpoints in front of them; the gateway last,
-    # so it comes back on the freshly installed llmctl after everything else.
-    rank = {backends.DECIDE: 1, GATEWAY: 2}
+    # Models before the endpoints in front of them; the gateway last, so it
+    # comes back on the freshly installed llmctl after everything else.
+    rank = {**dict.fromkeys(backends.PROXIES, 1), GATEWAY: 2}
     order = sorted(running, key=lambda p: (rank.get(p.backend, 0), p.started_at))
     click.echo("Restarting one at a time: " + ", ".join(p.name for p in order))
     failed = []
@@ -3518,7 +3536,7 @@ def _restart_one(ctx: click.Context, identifier: str,
             time.sleep(0.25)
 
     if not spec.run_args:
-        # Recorded without `run` args (a decision endpoint, the gateway, or a
+        # Recorded without `run` args (a proxy's endpoint, the gateway, or a
         # legacy entry): relaunch the resolved server command, on the current
         # bind address.
         cmd = backends.with_bind_host(spec.cmd, spec.backend, config_mod.get_bind_host())
@@ -3541,7 +3559,144 @@ def _restart_one(ctx: click.Context, identifier: str,
     return proc.find(name)
 
 
-class _DecideGroup(click.Group):
+# ---------------------------------------- decision and OCR endpoints --
+# A proxy (backends.PROXIES) in front of a model, with one API for every model
+# of its kind. `run` starts it with the model; it stops, pauses and resumes
+# with it.
+
+def _backend_port(cmd: list[str]) -> int | None:
+    """The model port an endpoint's command points at."""
+    if "--backend" not in cmd[:-1]:
+        return None
+    return urllib.parse.urlsplit(cmd[cmd.index("--backend") + 1]).port
+
+
+def _proxy_attached_to(port: int) -> list[proc.RunningProcess]:
+    return [p for p in proc.list_running()
+            if p.backend in backends.PROXIES and _backend_port(p.cmd) == port]
+
+
+def _engines_of(kind: str) -> str:
+    engines = backends.PROXIES[kind].engines
+    return "llama-server" if engines == (LLAMA,) else ", ".join(
+        "llama-server" if e == LLAMA else e for e in engines)
+
+
+def _endpoint_kind(rec: proc.RunningProcess) -> str | None:
+    """The kind of endpoint a running model is for, if any."""
+    from llm_runner import labels as labels_mod
+    if rec.backend in backends.PROXIES[backends.DECIDE].engines \
+            and backends.is_decision_model(Path(rec.model_path)):
+        return backends.DECIDE
+    if rec.backend in backends.PROXIES[backends.OCR].engines and "ocr" in labels_mod.of_launch(
+            rec.name, rec.backend, rec.model_path, rec.cmd):
+        return backends.OCR
+    return None
+
+
+def _endpoint_profile(kind: str, binary: str, rec: proc.RunningProcess) -> str | None:
+    """The proxy's profile for a running model; None when it has none."""
+    paths = [rec.model_path]
+    if kind == backends.OCR:
+        # A checkpoint folder's own name may not say which model it is.
+        paths += [str(Path(rec.model_path).with_name(rec.name))]
+    for path in paths:
+        res = subprocess.run([binary, "detect", path], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    return None
+
+
+def _endpoint_concurrency(kind: str, rec: proc.RunningProcess) -> int:
+    """Calls in flight to the model: its slots."""
+    flags = ("--parallel",) if kind == backends.DECIDE else \
+        ("--parallel", "--max-num-seqs", "--max-running-requests")
+    for flag in flags:
+        if flag in rec.cmd[:-1] and rec.cmd[rec.cmd.index(flag) + 1].isdigit():
+            n = int(rec.cmd[rec.cmd.index(flag) + 1])
+            return n if kind == backends.DECIDE else min(n, 8)
+    return 1 if rec.backend == LLAMA else 4
+
+
+def _launch_endpoint(kind: str, target: proc.RunningProcess, *, binary: str, port: int,
+                     profile: str, concurrency: int | None = None, cache: str | None = None,
+                     args: list[str] | tuple = (), by: str | None = None
+                     ) -> proc.RunningProcess:
+    """Start ``target``'s endpoint (the caller checked the port is free)."""
+    px = backends.PROXIES[kind]
+    cmd = [binary, "serve", "--backend", config_mod.local_url(target.port),
+           "--host", config_mod.get_bind_host(), "--port", str(port), "--profile", profile,
+           "--concurrency", str(concurrency or _endpoint_concurrency(kind, target))]
+    if kind == backends.DECIDE:
+        cmd += ["--cache", cache or "off"]
+    rec = proc.start(name=target.name + px.suffix, cmd=[*cmd, *args], port=port,
+                     model_path=target.model_path, backend=kind, owner=target.owner,
+                     dedicated=getattr(target, "dedicated", False),
+                     group=",".join(g + px.suffix for g in registry.split_groups(
+                         registry.group_of(target.name, target.backend, target.model_path,
+                                           target.group))))
+    if by:
+        proc.record_event(rec.name, "started", f"by {by}, with {target.name}; pid {rec.pid} "
+                          f"port {rec.port}", pid=rec.pid, port=rec.port, by=by,
+                          log=rec.log_file, owner=rec.owner)
+    click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}  profile={profile}")
+    click.echo(f"Endpoint: POST {config_mod.local_url(rec.port)}{px.path}  "
+               f"(→ {target.name} :{target.port})")
+    click.echo(f"Contract: llmctl {kind} spec {target.name}   "
+               f"or GET {config_mod.local_url(rec.port)}/v1/spec")
+    click.echo(f"Logs:     llmctl logs {rec.name}")
+    return rec
+
+
+def _auto_endpoint(target: proc.RunningProcess, *, wait: bool,
+                   by: str = "run") -> proc.RunningProcess | None:
+    """`run`'s last step: the endpoint of a decision or OCR model, with the
+    settings it had last. Anything in the way of it (no proxy installed, no
+    profile for the model) is said, and never fails the model's start."""
+    from llm_runner import apply as apply_mod
+    try:
+        kind = _endpoint_kind(target)
+        if kind is None:
+            return None
+        px = backends.PROXIES[kind]
+        name = target.name + px.suffix
+        attached = next((p for p in _proxy_attached_to(target.port) if p.backend == kind), None)
+        if attached is not None:
+            return attached
+        spec = proc.autostart_find(name)
+        if by == "resume" and spec is not None and spec.paused:
+            return None                     # `resume` starts it next
+        binary = backends.find(kind)
+        if binary is None:
+            click.echo(f"note: no {px.what}: {backends.missing_hint(kind)}", err=True)
+            return None
+        # One that ran before keeps its port and settings; a live one here
+        # points at a port the model has left.
+        had = apply_mod.endpoint_settings(spec.cmd) if spec and spec.backend == kind else {}
+        profile = had.get("profile") or _endpoint_profile(kind, binary, target)
+        if profile is None:
+            click.echo(f"note: no {px.what}: {px.command} has no profile for "
+                       f"{Path(target.model_path).name} (`llmctl {kind} profiles`).", err=True)
+            return None
+        if proc.find(name) is not None:
+            proc.stop(name, keep_autostart=True)
+        port = had.get("port")
+        if port is None or _port_in_use(port):
+            port = _next_free_port(8090)
+        rec = _launch_endpoint(kind, target, binary=binary, port=port, profile=str(profile),
+                               concurrency=had.get("concurrency"), cache=had.get("cache"),
+                               args=had.get("args") or (), by=by)
+        if wait and not _wait_healthy(rec, timeout=300):
+            click.echo(f"warning: {rec.name} is not up yet; see `llmctl logs {rec.name}`.",
+                       err=True)
+        return rec
+    except (click.ClickException, OSError) as e:
+        why = e.format_message() if isinstance(e, click.ClickException) else str(e)
+        click.echo(f"warning: the model's endpoint did not start: {why}", err=True)
+        return None
+
+
+class _EndpointGroup(click.Group):
     """`llmctl decide MODEL` is shorthand for `llmctl decide start MODEL`."""
 
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
@@ -3550,106 +3705,182 @@ class _DecideGroup(click.Group):
         return super().parse_args(ctx, args)
 
 
-@cli.group(cls=_DecideGroup)
+@cli.group(cls=_EndpointGroup)
 def decide() -> None:
     """Serve a decision model's /v1/systemone API next to its llama-server.
 
-    \b
-      llmctl run rune-26b-a4b-v3-iq4_xs-dyn      # the model, as usual
-      llmctl decide rune-26b-a4b-v3-iq4_xs-dyn   # + the decision endpoint
-      llmctl decide spec rune-26b-a4b-v3-iq4_xs-dyn   # how it answers
+    `llmctl run` starts it with the model; this starts it on its own, or
+    again with other settings.
 
-    The endpoint is systemone-proxy (packages/systemone-proxy): it rebuilds
+    \b
+      llmctl run rune-26b-a4b-v3-iq4_xs-dyn      # the model and its endpoint
+      llmctl decide spec rune-26b-a4b-v3-iq4_xs-dyn   # how it answers
+      llmctl decide rune-26b-a4b-v3-iq4_xs-dyn --port 8095   # move the endpoint
+
+    The endpoint is systemone-proxy (packages/model-proxy): it rebuilds
     the model vendor's exact prompt, reads the option-letter probabilities
     from llama-server and answers in one format for every supported model.
     """
 
 
-def _backend_port(cmd: list[str]) -> int | None:
-    """The model port a decision endpoint's command points at."""
-    if "--backend" not in cmd[:-1]:
-        return None
-    return urllib.parse.urlsplit(cmd[cmd.index("--backend") + 1]).port
+@cli.group(cls=_EndpointGroup)
+def ocr() -> None:
+    """Serve an OCR model's /v1/ocr API: documents in, markdown and blocks out.
+
+    `llmctl run` starts it with the model; this starts it on its own, or
+    again with other settings.
+
+    \b
+      llmctl run unlimited-ocr-2-q8_0            # the model and its endpoint
+      llmctl ocr spec                            # how it answers
+      llmctl ocr unlimited-ocr-2-q8_0 --port 8095    # move the endpoint
+
+    The endpoint is ocr-proxy (packages/model-proxy): it renders PDFs to
+    pages, sends each model the prompt it was trained on and turns what it
+    writes into one format (blocks and markdown) for every supported model.
+    """
 
 
-def _proxy_attached_to(port: int) -> list[proc.RunningProcess]:
-    return [p for p in proc.list_running()
-            if p.backend == backends.DECIDE and _backend_port(p.cmd) == port]
+def _endpoint_target(kind: str, identifier: str | None) -> proc.RunningProcess:
+    """The running model ``decide start``/``ocr start`` is about."""
+    px = backends.PROXIES[kind]
+    if identifier is None:
+        fits = [p for p in proc.list_running() if _endpoint_kind(p) == kind]
+        if not fits:
+            column = "DECISION column" if kind == backends.DECIDE else "`ocr` label"
+            raise click.UsageError(f"No running {'decision' if kind == backends.DECIDE else 'OCR'}"
+                                   " model. `llmctl run <model>` first "
+                                   f"(`llmctl list` shows them: {column}).")
+        return fits[0] if len(fits) == 1 else _pick_instance_interactively(fits)
+    target = proc.find(identifier)
+    if target is None:
+        raise click.UsageError(f"No running model matches '{identifier}'. "
+                               f"`llmctl run {identifier}` first.")
+    if target.backend not in px.engines:
+        raise click.UsageError(f"'{target.name}' runs on {target.backend}; `llmctl {kind}` "
+                               f"needs a {_engines_of(kind)} instance.")
+    return target
+
+
+def _endpoint_start(kind: str, identifier: str | None, *, port: int | None,
+                    profile: str | None, concurrency: int | None, cache: str | None,
+                    extra: tuple[str, ...], wait: bool) -> None:
+    """`llmctl decide start` and `llmctl ocr start`."""
+    from llm_runner import apply as apply_mod
+    px = backends.PROXIES[kind]
+    target = _endpoint_target(kind, identifier)
+    binary = _require_backend(kind)
+    name = target.name + px.suffix
+    asked = {"port": port, "profile": profile, "concurrency": concurrency, "cache": cache,
+             "args": [tok for chunk in extra for tok in shlex.split(chunk)] or None}
+    asked = {k: v for k, v in asked.items() if v is not None}
+    live = proc.find(name)
+    settings = asked
+    if live is not None:
+        # `run` started it already: the same settings leave it, others move it.
+        settings = {**apply_mod.endpoint_settings(live.cmd), **asked}
+        why = apply_mod.endpoint_differs(settings, live.cmd, target.port)
+        if not why:
+            click.echo(f"{name} is already running on port {live.port}.")
+            if wait and not _wait_healthy(live, timeout=300):
+                raise SystemExit(1)
+            return
+        settings["port"] = asked.get("port", live.port)
+    if settings.get("port") and _port_in_use(settings["port"]) \
+            and (live is None or settings["port"] != live.port):
+        raise click.UsageError(f"Port {settings['port']} is already in use.")
+    profile = settings.get("profile") or _endpoint_profile(kind, binary, target)
+    if profile is None:
+        known = subprocess.run([binary, "profiles"], capture_output=True, text=True).stdout
+        raise click.UsageError(f"{px.command} has no profile for {Path(target.model_path).name}."
+                               f"\nSupported models:\n{known.rstrip()}")
+    if live is not None:
+        proc.stop(name)
+        click.echo(f"Stopped {name}  pid={live.pid}  port={live.port}  ({why})")
+        for _ in range(20):
+            if not _port_in_use(settings["port"]):
+                break
+            time.sleep(0.25)
+    rec = _launch_endpoint(kind, target, binary=binary,
+                           port=settings.get("port") or _next_free_port(8090),
+                           profile=str(profile), concurrency=settings.get("concurrency"),
+                           cache=settings.get("cache"), args=settings.get("args") or ())
+    _ensure_gateway()
+    if wait and not _wait_healthy(rec, timeout=300):
+        raise SystemExit(1)
+
+
+def _endpoint_options(kind: str):
+    """The options `decide start` and `ocr start` share."""
+    px = backends.PROXIES[kind]
+    detected = "the GGUF" if px.engines == (LLAMA,) else "the model"
+
+    def wrap(f):
+        for opt in reversed((
+            click.option("--port", "-p", type=int, default=None,
+                         help=f"Port for the {px.what} (default: first free from 8090)."),
+            click.option("--profile", default=None, help=f"Force a {px.command} profile "
+                         f"(default: detected from {detected})."),
+            click.option("--concurrency", type=click.IntRange(min=1), default=None,
+                         help="Backend calls in flight (default: the model's --parallel)."),
+            click.option("--wait/--no-wait", "wait", default=True, show_default=True,
+                         help="Wait until the endpoint is up."),
+            click.option("--extra", "-X", "extra", multiple=True,
+                         help=f"Extra argument(s) for `{px.command} serve`."),
+        )):
+            f = opt(f)
+        return f
+    return wrap
 
 
 @decide.command("start")
 @click.argument("identifier", required=False)
-@click.option("--port", "-p", type=int, default=None,
-              help="Port for the decision endpoint (default: first free from 8090).")
-@click.option("--profile", default=None,
-              help="Force a systemone-proxy profile (default: detected from the GGUF).")
-@click.option("--cache", type=click.Choice(["off", "request"]), default="off", show_default=True,
-              help="llama-server prompt-cache reuse: off, or within one request only.")
-@click.option("--concurrency", type=int, default=None,
-              help="Backend calls in flight per request (default: the model's --parallel).")
-@click.option("--wait/--no-wait", "wait", default=True, show_default=True,
-              help="Wait until the endpoint is up (it self-tests the GGUF first).")
-@click.option("--extra", "-X", "extra", multiple=True,
-              help="Extra argument(s) for `systemone-proxy serve`.")
-def decide_start(identifier: str | None, port: int | None, profile: str | None, cache: str,
-                 concurrency: int | None, wait: bool, extra: tuple[str, ...]) -> None:
-    """Start the decision endpoint for a running llama-server model (NAME or PID)."""
-    llama = [p for p in proc.list_running() if p.backend == LLAMA]
-    if identifier is None:
-        flagged = [p for p in llama if backends.is_decision_model(Path(p.model_path))]
-        if not flagged:
-            raise click.UsageError("No running decision model. `llmctl run <model>` first "
-                                   "(`llmctl list` flags them in the DECISION column).")
-        target = flagged[0] if len(flagged) == 1 else _pick_instance_interactively(flagged)
-    else:
-        target = proc.find(identifier)
-        if target is None:
-            raise click.UsageError(f"No running model matches '{identifier}'. "
-                                   f"`llmctl run {identifier}` first.")
-        if target.backend != LLAMA:
-            raise click.UsageError(f"'{target.name}' runs on {target.backend}; `llmctl decide` "
-                                   "needs a llama-server instance.")
+@_endpoint_options(backends.DECIDE)
+@click.option("--cache", type=click.Choice(["off", "request"]), default=None,
+              help="llama-server prompt-cache reuse: off (the default), or within one "
+                   "request only.")
+def decide_start(identifier: str | None, port: int | None, profile: str | None,
+                 concurrency: int | None, wait: bool, extra: tuple[str, ...],
+                 cache: str | None) -> None:
+    """Start the decision endpoint for a running llama-server model (NAME or PID).
 
-    binary = _require_backend(backends.DECIDE)
-    if profile is None:
-        res = subprocess.run([binary, "detect", target.model_path], capture_output=True, text=True)
-        if res.returncode != 0:
-            known = subprocess.run([binary, "profiles"], capture_output=True, text=True).stdout
-            raise click.UsageError(f"systemone-proxy has no profile for {Path(target.model_path).name}."
-                                   f"\nSupported models:\n{known.rstrip()}")
-        profile = res.stdout.strip()
+    One that already runs is left alone, or restarted with the options given.
+    """
+    _endpoint_start(backends.DECIDE, identifier, port=port, profile=profile, cache=cache,
+                    concurrency=concurrency, extra=extra, wait=wait)
 
-    name = f"{target.name}.decide"
-    if proc.find(name):
-        live = proc.find(name)
-        raise click.UsageError(f"{name} is already running on port {live.port}.")
-    if port is not None and _port_in_use(port):
-        raise click.UsageError(f"Port {port} is already in use.")
-    chosen_port = port or _next_free_port(8090)
-    if concurrency is None:
-        cmd = target.cmd
-        concurrency = (int(cmd[cmd.index("--parallel") + 1])
-                       if "--parallel" in cmd[:-1] and cmd[cmd.index("--parallel") + 1].isdigit()
-                       else 1)
-    cmd = [binary, "serve", "--backend", config_mod.local_url(target.port),
-           "--host", config_mod.get_bind_host(),
-           "--port", str(chosen_port), "--profile", profile,
-           "--concurrency", str(concurrency), "--cache", cache,
-           *[tok for chunk in extra for tok in shlex.split(chunk)]]
-    rec = proc.start(name=name, cmd=cmd, port=chosen_port, model_path=target.model_path,
-                     backend=backends.DECIDE, owner=target.owner,
-                     dedicated=getattr(target, "dedicated", False),
-                     group=",".join(f"{g}.decide" for g in registry.split_groups(registry.group_of(
-                         target.name, target.backend, target.model_path, target.group))))
-    click.echo(f"Started {rec.name}  pid={rec.pid}  port={rec.port}  profile={profile}")
-    click.echo(f"Endpoint: POST {config_mod.local_url(rec.port)}/v1/systemone  "
-               f"(→ llama-server :{target.port})")
-    click.echo(f"Contract: llmctl decide spec {target.name}   "
-               f"or GET {config_mod.local_url(rec.port)}/v1/spec")
-    click.echo(f"Logs:     llmctl logs {rec.name}")
-    _ensure_gateway()
-    if wait and not _wait_healthy(rec, timeout=300):
-        raise SystemExit(1)
+
+@ocr.command("start")
+@click.argument("identifier", required=False)
+@_endpoint_options(backends.OCR)
+def ocr_start(identifier: str | None, port: int | None, profile: str | None,
+              concurrency: int | None, wait: bool, extra: tuple[str, ...]) -> None:
+    """Start the OCR endpoint for a running OCR model (NAME or PID).
+
+    One that already runs is left alone, or restarted with the options given.
+    """
+    _endpoint_start(backends.OCR, identifier, port=port, profile=profile, cache=None,
+                    concurrency=concurrency, extra=extra, wait=wait)
+
+
+ENDPOINT_STARTS = {backends.DECIDE: decide_start, backends.OCR: ocr_start}
+
+
+def _endpoint_spec(kind: str, flag: str, target: str | None, as_json: bool) -> None:
+    binary = _require_backend(kind)
+    args = [binary, "spec"]
+    if target:
+        live = proc.find(target)
+        specs = {} if live else discover_models()
+        if live:
+            args += [flag, live.model_path]
+        elif _key(target, specs):
+            args += [flag, str(specs[_key(target, specs)].model_path)]
+        else:
+            args += ["--profile", target]
+    if as_json:
+        args.append("--json")
+    raise SystemExit(subprocess.run(args).returncode)
 
 
 @decide.command("spec")
@@ -3661,20 +3892,19 @@ def decide_spec(target: str | None, as_json: bool) -> None:
     TARGET is a running instance, a model key from `llmctl list`, or a profile
     id from `llmctl decide profiles`. Without TARGET: the common contract only.
     """
-    binary = _require_backend(backends.DECIDE)
-    args = [binary, "spec"]
-    if target:
-        live = proc.find(target)
-        specs = {} if live else discover_models()
-        if live:
-            args += ["--gguf", live.model_path]
-        elif _key(target, specs):
-            args += ["--gguf", str(specs[_key(target, specs)].model_path)]
-        else:
-            args += ["--profile", target]
-    if as_json:
-        args.append("--json")
-    raise SystemExit(subprocess.run(args).returncode)
+    _endpoint_spec(backends.DECIDE, "--gguf", target, as_json)
+
+
+@ocr.command("spec")
+@click.argument("target", required=False)
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON.")
+def ocr_spec(target: str | None, as_json: bool) -> None:
+    """Print the request/response contract a client should implement.
+
+    TARGET is a running instance, a model key from `llmctl list`, or a profile
+    id from `llmctl ocr profiles`. Without TARGET: the common contract only.
+    """
+    _endpoint_spec(backends.OCR, "--model", target, as_json)
 
 
 @decide.command("profiles")
@@ -3684,9 +3914,27 @@ def decide_profiles() -> None:
     raise SystemExit(subprocess.run([binary, "profiles"]).returncode)
 
 
+@ocr.command("profiles")
+def ocr_profiles() -> None:
+    """List the OCR models ocr-proxy supports."""
+    binary = _require_backend(backends.OCR)
+    raise SystemExit(subprocess.run([binary, "profiles"]).returncode)
+
+
 def _models_running() -> list[proc.RunningProcess]:
     """Running instances other than the gateway (what pickers offer)."""
     return [p for p in proc.list_running() if p.backend != GATEWAY]
+
+
+def _only_model(running: list[proc.RunningProcess]) -> proc.RunningProcess | None:
+    """The one running model: alone, or with just its own endpoint."""
+    models = [p for p in running if p.backend not in backends.PROXIES]
+    if len(running) == 1:
+        return running[0]
+    if len(models) == 1 and all(_backend_port(p.cmd) == models[0].port for p in running
+                                if p.backend in backends.PROXIES):
+        return models[0]
+    return None
 
 
 def _gateway_record() -> proc.RunningProcess | None:
@@ -3774,6 +4022,7 @@ def gateway(ctx: click.Context) -> None:
       GET  /v1/models                     the running models (+ an `llmctl` block)
       POST /v1/chat/completions ...       routed by the body's "model"
       POST /v1/systemone                  routed to a decision endpoint the same way
+      POST /v1/ocr                        routed to an OCR endpoint the same way
       ANY  /m/<name>/<path>               any path of that model (/completion, /props, ...)
 
     "model" may be an exact name or a unique prefix; with one model running it
@@ -4304,8 +4553,9 @@ def autostart() -> None:
 def _fmt_run_line(s: proc.LaunchSpec) -> str:
     """The `llmctl run …` line that reproduces a manifest entry, or a hint for
     entries recorded before run args were tracked."""
-    if s.backend == backends.DECIDE:
-        return f"llmctl decide {s.name.removesuffix('.decide')} --port {s.port}"
+    if s.backend in backends.PROXIES:
+        model = s.name.removesuffix(backends.PROXIES[s.backend].suffix)
+        return f"llmctl {s.backend} {model} --port {s.port}"
     if s.backend == GATEWAY:
         return f"llmctl gateway start --port {s.port}"
     if s.run_args:
@@ -5211,7 +5461,7 @@ def _plan_apply(entries: list, prune: bool) -> tuple[list, list[str]]:
     problems: list[str] = []
     live = proc.list_running()
     running = {p.name: p for p in live if p.backend in backends.BACKENDS}
-    decides = {p.name: p for p in live if p.backend == backends.DECIDE}
+    proxies = {p.name: p for p in live if p.backend in backends.PROXIES}
     autostart = {s.name: s for s in proc.autostart_list()}
     wanted = {e.name for e in entries}
     actions: list = []
@@ -5256,12 +5506,12 @@ def _plan_apply(entries: list, prune: bool) -> tuple[list, list[str]]:
                                 f"{other.name!r} (stop it, or apply with --prune)")
                 continue
         actions.append(apply_mod.Action(e.name, action, e.port, why, argv))
-        if e.decide is not None:
-            if backend != LLAMA:
-                problems.append(f"{e.where}: models.{e.name}.decide needs a llama-server "
-                                f"model, not {backend}")
+        for kind in e.endpoints:
+            if backend not in backends.PROXIES[kind].engines:
+                problems.append(f"{e.where}: models.{e.name}.{kind} needs a "
+                                f"{_engines_of(kind)} model, not {backend}")
                 continue
-            actions.append(_plan_decide(e, action, decides, live, stopping, problems))
+            actions.append(_plan_endpoint(e, kind, action, proxies, live, stopping, problems))
     for name in sorted(stopping):
         actions.append(apply_mod.Action(name, "stop", running[name].port,
                                         "not in the serving files (--prune)"))
@@ -5271,19 +5521,20 @@ def _plan_apply(entries: list, prune: bool) -> tuple[list, list[str]]:
     return actions, problems
 
 
-def _plan_decide(e, model_action: str, decides: dict, live: list, stopping: set,
-                 problems: list[str]):
-    """The action for entry ``e``'s ``decide:`` endpoint, which follows its model."""
+def _plan_endpoint(e, kind: str, model_action: str, proxies: dict, live: list,
+                   stopping: set, problems: list[str]):
+    """The action for entry ``e``'s ``decide:`` or ``ocr:`` endpoint, which
+    follows its model."""
     from llm_runner import apply as apply_mod
-    name, port = e.decide_name, e.decide["port"]
-    rec = decides.get(name)
+    name, port = e.endpoint_name(kind), e.endpoints[kind]["port"]
+    rec = proxies.get(name)
     if rec is None:
         action, why = "start", "not running"
     elif model_action != "unchanged":
         action, why = "restart", f"{e.name}: {model_action}"
     elif rec.port != port:
         action, why = "restart", f"port {rec.port} -> {port}"
-    elif why := apply_mod.decide_differs(e.decide, rec.cmd, e.port):
+    elif why := apply_mod.endpoint_differs(e.endpoints[kind], rec.cmd, e.port):
         action = "restart"
     else:
         action, why = "unchanged", ""
@@ -5291,9 +5542,9 @@ def _plan_decide(e, model_action: str, decides: dict, live: list, stopping: set,
         other = next((p for p in live if p.port == port and p.name != name
                       and p.name not in stopping), None)
         if other is not None:
-            problems.append(f"{e.where}: models.{e.name}.decide port {port} is in use by "
+            problems.append(f"{e.where}: models.{e.name}.{kind} port {port} is in use by "
                             f"{other.name!r}")
-    return apply_mod.Action(name, action, port, why, e.decide_argv(), kind="decide")
+    return apply_mod.Action(name, action, port, why, e.endpoint_argv(kind), kind=kind)
 
 
 @cli.command("apply")
@@ -5354,18 +5605,23 @@ def apply_cmd(files: tuple[Path, ...], dry_run: bool, prune: bool, wait: bool,
                                   reason=f"{a.action}: {a.reason}")
         for a in [a for a in actions if a.action in ("start", "restart")]:
             say(f"\n==> {shlex.join(a.command)}")
-            if a.kind == "decide" and any(m.name == a.name.removesuffix(".decide")
-                                          and m.action == "error" for m in actions):
+            if a.kind in backends.PROXIES and any(
+                    m.name == a.name.removesuffix(backends.PROXIES[a.kind].suffix)
+                    and m.action == "error" for m in actions):
                 a.action, a.reason, failed = "error", "its model did not start", True
                 say(f"error: {a.name}: {a.reason}")
                 continue
-            cmd, prog = (decide_start, "llmctl decide start") if a.kind == "decide" \
-                else (run, "llmctl run")
+            cmd, prog = (run, "llmctl run") if a.kind == "run" else \
+                (ENDPOINT_STARTS[a.kind], f"llmctl {a.kind} start")
+            # An endpoint the file asks for is started by its own action below.
+            pinned = any(m.kind != "run" and m.name == a.name + backends.PROXIES[m.kind].suffix
+                         for m in actions)
             try:
                 with contextlib.redirect_stdout(out):
                     cmd.main(args=[*a.argv, "--wait" if wait else "--no-wait"],
                              prog_name=prog, standalone_mode=False,
-                             obj={"by": "apply", "reason": f"{a.action}: {a.reason}"})
+                             obj={"by": "apply", "reason": f"{a.action}: {a.reason}",
+                                  "endpoint": not pinned})
             except SystemExit as ex:
                 if ex.code:
                     a.action, a.reason, failed = "error", "did not become healthy", True

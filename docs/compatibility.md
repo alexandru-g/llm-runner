@@ -75,6 +75,8 @@ against it.
 - (since 1.14) `llmctl run --json` prints one object: the `ps --json`
   keys from `name` to `runtime`, plus `log`, `ready` (`true`, `false`, or
   null without `--wait`) and `error`. With `ready: false` the exit code is 1.
+  (since 1.40) A decision or OCR model's also has `endpoint`: the `name`,
+  `port`, `backend` and API `path` of the proxy started with it.
 
 - `--json` output of `install`, `verify`, `cache export`, `apply`,
   `images`, `images load`, `images save`, (since 1.2) `ps`, (since 1.9)
@@ -89,7 +91,7 @@ against it.
 - **Serving files** for `llmctl apply`, `version: 1` (README, "Serving
   files"). New keys may be added; existing keys keep their meaning
   (`restart` and `restart_max` since 1.2, a list for `group` since 1.6,
-  `decide` since 1.7).
+  `decide` since 1.7, `ocr` and `proxy` since 1.40).
 - **`images.json`**, schema `llmctl-images/1`: per backend, `image` (pinned
   by digest), `tag`, `engine_version`, `entrypoint`, `platforms`, `license`,
   and (since 1.1) `by_platform` (per platform, `manifest` and `config`
@@ -222,4 +224,5 @@ that bumps the protocol version and is a major release.
   versions it was tested with (`images.json`, the README's install pins).
 - Python APIs inside the `llm_runner` package. It's a CLI, not a library.
 - The interactive menus and their profiles.
-- `systemone-proxy`, which has its own version.
+- `systemone-proxy` and `ocr-proxy` (the `model-proxy` package), which have their
+  own version.

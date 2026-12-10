@@ -22,7 +22,7 @@ from pathlib import Path
 
 from llm_runner import config as config_mod
 from llm_runner import llama_builds
-from llm_runner.backends import GATEWAY, launch_env, with_bind_host
+from llm_runner.backends import GATEWAY, launch_env, with_bind_host, with_installed_proxy
 
 
 def _resolve_state_dir() -> Path:
@@ -332,7 +332,8 @@ def restore(names: list[str] | None = None,
             continue
         claimed.add(spec.port)
         try:
-            cmd = spec.cmd if host is None else with_bind_host(spec.cmd, spec.backend, host)
+            cmd = with_installed_proxy(spec.cmd, spec.backend) if host is None else \
+                with_bind_host(spec.cmd, spec.backend, host)
             rec = start(name=spec.name, cmd=cmd, port=spec.port,
                         model_path=spec.model_path, run_args=spec.run_args,
                         backend=spec.backend, env=spec.env, group=spec.group,

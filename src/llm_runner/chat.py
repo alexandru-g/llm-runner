@@ -46,7 +46,7 @@ import click
 
 from llm_runner import speedtest as st
 from llm_runner.backends import GATEWAY
-from llm_runner.cluster import IMAGES, KSERVE, OPENAI, SYSTEMONE, split_pin
+from llm_runner.cluster import IMAGES, KSERVE, OCR, OPENAI, SYSTEMONE, split_pin
 
 # A reply is one long read: prefill sends nothing until the first token, and a
 # long history or a big image can take many minutes on the Orin.
@@ -75,6 +75,8 @@ def refusal(entry: dict) -> str | None:
         return "a computer-vision model: it takes frames, not text"
     if api == SYSTEMONE:
         return "a decision endpoint: it answers typed questions in JSON (`llmctl decide spec`)"
+    if api == OCR:
+        return "an OCR endpoint: it takes documents (`llmctl ocr spec`)"
     if info.get("decision"):
         return ("a decision model: it answers typed questions, not chat "
                 "(`llmctl decide` serves it)")

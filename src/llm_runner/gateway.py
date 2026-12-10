@@ -52,6 +52,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from llm_runner import __version__
 from llm_runner import auth
+from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import labels as labels_mod
 from llm_runner import logs
@@ -64,7 +65,7 @@ from llm_runner.evals.published import Published
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SGLANG, VLLM,
                                  health_path, hf_has_vision, is_decision_model)
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
-                                MIN_SCORE_HEADER, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
+                                MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
                                 SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
                                 Instance, RegistryTable, Route, parse_route, rank, reachable,
                                 Unroutable, has_images, is_context_error, limits, order, pick,
@@ -106,6 +107,8 @@ class Model:
             return IMAGES
         if self.backend in CV_BACKENDS:
             return KSERVE
+        if self.backend == backends.OCR:
+            return OCR
         return SYSTEMONE if self.backend in (DECIDE, DECIDER) else OPENAI
 
     @property
@@ -144,6 +147,18 @@ _CTX_FLAGS = {VLLM: ("--max-model-len",), SGLANG: ("--context-length",)}
 
 
 _decision_cache: dict[str, bool] = {}
+
+
+_FORM_MODEL = re.compile(rb'Content-Disposition:\s*form-data;[^\r\n]*\bname="?model"?[^\r\n]*'
+                         rb"(?:\r\n[^\r\n]+)*\r\n\r\n([^\r\n]{1,200})\r\n", re.I)
+
+
+def _form_model(ctype: str, body: bytes) -> str | None:
+    """The ``model`` field of a multipart form, None without one."""
+    if not ctype.lower().startswith("multipart/form-data"):
+        return None
+    m = _FORM_MODEL.search(body)
+    return (m[1].decode("utf-8", "replace").strip() or None) if m else None
 
 
 def _is_decision(path: str) -> bool:
@@ -399,8 +414,8 @@ class LocalModels:
         m = next((x for x in models if x.name == name), None)
         if m is None:
             return False
-        if m.backend == DECIDE:
-            # A decision endpoint is as busy as the llama-server behind it.
+        if m.backend in backends.PROXIES:
+            # A decision or OCR endpoint is as busy as the model behind it.
             port = urlsplit(_flag(m.cmd, "--backend") or "").port
             m = next((x for x in models if x.port == port), None)
             if m is None:
@@ -584,6 +599,9 @@ class LocalModels:
         elif m.backend == DECIDER:
             info["vision"] = False
             info["decision"] = True
+        elif m.backend == backends.OCR:
+            info["vision"] = True           # it reads pages, if nothing else
+            info["decision"] = False
         elif m.backend == OMNI or m.backend in CV_BACKENDS:
             info["vision"] = False
             info["decision"] = False
@@ -1354,7 +1372,8 @@ def make_handler(gw: Gateway):
                 return self._json(200, m)
 
             api = SYSTEMONE if path.rstrip("/") in ("/v1/systemone", "/v1/decisions",
-                                                    "/v1/spec") else \
+                                                    "/v1/spec", "/v1/systemone/spec") else \
+                OCR if path.rstrip("/") in ("/v1/ocr", "/v1/ocr/spec") else \
                 IMAGES if path.startswith("/v1/images/") else OPENAI
             self._obs["count"] = not hop
             payload = None
@@ -1368,10 +1387,15 @@ def make_handler(gw: Gateway):
                         return self._error(400, "invalid_json", "Body is not valid JSON.")
             by_header = not isinstance(payload, dict)
             requested = self.headers.get("X-Model") if by_header else payload.get("model")
+            if api == OCR and by_header and requested is None and \
+                    (field := _form_model(ctype, body)):
+                # An uploaded document can't name its model in JSON.
+                self.headers["X-Model"] = requested = field
             try:
-                # An image pipeline takes its input images itself (edits).
+                # An image pipeline takes its input images itself (edits), as
+                # an OCR endpoint does its documents.
                 cands = pick(gw.instances(local_only=hop), requested, api,
-                             needs_vision=api != IMAGES and has_images(payload),
+                             needs_vision=api not in (IMAGES, OCR) and has_images(payload),
                              prefer=labels_mod.preferences(),
                              route=None if hop else self._route_wanted())
             except Unroutable as e:

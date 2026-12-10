@@ -1,6 +1,6 @@
 ---
 name: llmctl-client
-description: Use a local LLM served by llmctl on the home cluster (lab, ws, orin) from any project: chat, tool calls, JSON output, reasoning, embeddings, reranking, image generation, decision or CV models. Use whenever code or an agent needs a locally served model, calls the llmctl gateway (http://lab:9000/v1 or any node's :9000), has to pick or name a model, get one started, size its VRAM or context, or handle its errors (404 model_not_found, 503, context_exceeded). Read it before writing client code against a local model.
+description: Use a local LLM served by llmctl on the home cluster (lab, ws, orin) from any project: chat, tool calls, JSON output, reasoning, embeddings, reranking, OCR of images and PDFs, image generation, decision or CV models. Use whenever code or an agent needs a locally served model, calls the llmctl gateway (http://lab:9000/v1 or any node's :9000), has to pick or name a model, get one started, size its VRAM or context, or handle its errors (404 model_not_found, 503, context_exceeded). Read it before writing client code against a local model.
 ---
 
 # Calling local models through llmctl
@@ -13,8 +13,9 @@ OpenAI-compatible API.
 next to this file. It is the reference for `/v1/models`, naming, capabilities,
 endpoints, errors and retries, and it is installed together with llmctl, so it
 matches the version that's deployed. This skill adds only the cluster and its rules.
-For decision models, the SystemOne request format is in `systemone-client-guide.md`,
-also next to this file (the guide's link to it points into the llm-runner repo).
+For decision models, the SystemOne request format is in `systemone-client-guide.md`;
+for documents to text (`POST /v1/ocr`), `ocr-client-guide.md`. Both are next to this
+file (the guide's links to them point into the llm-runner repo).
 
 ## The cluster
 

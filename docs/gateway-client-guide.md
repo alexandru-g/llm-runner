@@ -82,7 +82,7 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `llmctl.node` | Where a call goes right now: the first entry of `nodes`. |
 | `llmctl.local` | Whether the machine you asked also runs this model. |
 | `llmctl.status` | `ready`, `loading` or `down`, for the best copy. A running model that hasn't answered yet is `loading` (vLLM and Omni don't listen until they've loaded), and one too busy to answer its health check stays `ready` for up to 60 s. `evaluating` (1.32+): `llmctl eval` has it to itself; requests go to other copies, or get a 503 if there's none. |
-| `llmctl.api` | `openai` (chat, completions, embeddings), `images` (image generation: `/v1/images/*`, e.g. FLUX.1), `kserve` (CV models: Triton's HTTP API, `/v2/models/<m>/...`), or `systemone` (decision endpoints, see below). |
+| `llmctl.api` | `openai` (chat, completions, embeddings), `images` (image generation: `/v1/images/*`, e.g. FLUX.1), `kserve` (CV models: Triton's HTTP API, `/v2/models/<m>/...`), `systemone` (decision endpoints, see below), or `ocr` (OCR endpoints: `/v1/ocr`, llmctl 1.40+). |
 | `llmctl.group` | Another name that also reaches this model (see Groups). |
 | `llmctl.context`, `vision`, `embeddings`, `decision`, `parallel` | What the best copy can do. Per-machine values are in `nodes`. |
 | `llmctl.nodes` | Every copy, best first: ready copies, then lower priority number, then the machine you asked. |
@@ -213,6 +213,7 @@ aren't running.
 | Embeddings | `POST /v1/embeddings` | label `embed` (e.g. bge-m3) |
 | Reranking | `POST /v1/rerank` with `model`, `query`, `documents` (the engine's own endpoint) | label `rerank` |
 | Image generation | `POST /v1/images/generations`, `/v1/images/edits` | `api: "images"` (label `image`) |
+| Documents to text (OCR) | `POST /v1/ocr` with images or PDFs, the same for every OCR model; see [OCR endpoints](#ocr-endpoints) | `api: "ocr"` (label `ocr`) |
 | Decisions | `POST /v1/systemone`; see [Decision endpoints](#decision-endpoints-systemone) | `api: "systemone"` (label `decide`) |
 | Computer vision | `/v2/models/<name>/infer` (KServe) | `api: "kserve"` (label `cv`) |
 | Raw llama-server | `/m/<id>/completion`, `/tokenize`, `/props`, `/slots` | llama models |
@@ -332,6 +333,7 @@ an `error` event, not only for `[DONE]`.
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, any other `/v1/...` with a JSON body | The body's `model`. |
 | `POST /v1/images/generations`, `/v1/images/edits` | The body's `model` (a multipart upload: the `X-Model` header), among image models only. |
 | `POST /v1/systemone` (alias `/v1/decisions`) | The body's `model`, among decision endpoints only. |
+| `POST /v1/ocr`, `GET /v1/ocr/spec` | The body's `model` (an upload: the `model` form field, or the `X-Model` header), among OCR endpoints only. |
 | `ANY /v2/models/<name>/...` (`/infer`, `/config`, `/ready`, metadata) | `<name>` in the path, among CV models only (backends `onnx` and `triton`). Each copy gets its exact name in the path; the body (JSON, or KServe's binary tensor extension) passes through as is. |
 | `GET /v1/spec` | The `X-Model` header, among decision endpoints. |
 | `ANY /m/<name>/<path>` | `<name>`: an exact id, a group, or either with `@node`. `<path>` is passed through as is, for llama-server's `/completion`, `/tokenize`, `/detokenize`, `/props`, `/slots`, `/health`, or a decision endpoint's `/v1/spec`. |
@@ -344,8 +346,8 @@ model from the `X-Model` header. The body limit is 256 MiB.
 
 ## Decision endpoints (SystemOne)
 
-Decision models (Quyet, Rune, Xor, Bobcat, h2o-lightning) are served behind
-`llmctl decide` as SystemOne endpoints. They are listed with
+Decision models (Quyet, Rune, Xor, Bobcat, h2o-lightning) are served as
+SystemOne endpoints. They are listed with
 `"api": "systemone"` and an id ending in `.decide`, e.g.
 `quyet-1.0-large.q8_0.decide`.
 
@@ -353,10 +355,35 @@ Decision models (Quyet, Rune, Xor, Bobcat, h2o-lightning) are served behind
   `"quyet"` works as a prefix.
 - **Spec:** read it from `GET /m/<name>/v1/spec` before writing the client.
 - **Request format:** see
-  [the SystemOne client guide](../packages/systemone-proxy/docs/client-guide.md).
+  [the SystemOne client guide](../packages/model-proxy/docs/client-guide.md).
 
 Don't call the plain chat endpoint of a decision model (the id without
 `.decide`). Its chat output isn't meaningful.
+
+## OCR endpoints
+
+An OCR model (GLM-OCR, Unlimited-OCR-2, Granite Docling) comes with an OCR
+endpoint: `"api": "ocr"` and an id ending in `.ocr`. They all take the same
+request and give the same reply, so `"model": "ocr"` (the label) is enough:
+
+```bash
+curl http://lab:9000/v1/ocr -F model=ocr -F file=@scan.pdf -F pages=1-3
+```
+
+```python
+r = requests.post("http://lab:9000/v1/ocr", timeout=1800, json={
+    "model": "ocr", "documents": [base64.b64encode(pdf_bytes).decode()]}).json()
+r["markdown"]                  # the whole document
+r["pages"][0]["blocks"]        # type, text, bbox (fractions of the page, or null)
+r["warnings"]                  # pages cut short or failed: check it
+```
+
+The reply, the block types and the warnings are in
+[the OCR client guide](../packages/model-proxy/docs/ocr-client-guide.md). A page
+takes 10 to 60 s on the Orin: set a long timeout.
+
+The id without `.ocr` is the model itself, with its own prompt and format.
+Prefer the endpoint.
 
 ## Errors
 
