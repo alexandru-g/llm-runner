@@ -51,10 +51,12 @@ may get a temporary model on ws through gpuq:
    on disk.
 3. **Queue it:** `gpuq serve --vram <mib + ~1G> -- llmctl run MODEL …` (the
    `gpu-queue` skill has the details). Never run `llmctl run`, llama-server or vLLM
-   yourself on ws. gpuq makes the model `--dedicated`: call it by the exact name
-   `gpuq serve` prints. Stop it (`gpuq stop <job>`) when you're done.
+   yourself on ws. gpuq makes the model `--dedicated`: call it as **`<name>@ws`**,
+   `<name>` being what `gpuq serve` prints. Without `@ws`, your calls go to orin
+   whenever it shares a model with that name, and yours sits idle: check that
+   the reply's `X-Llmctl-Node` is `ws`. Stop it (`gpuq stop <job>`) when you're done.
    An OCR or decision model's endpoint starts with it and is dedicated too: call
-   `<that name>.ocr` on `/v1/ocr` or `<that name>.decide` on `/v1/systemone`, in
+   `<name>.ocr@ws` on `/v1/ocr` or `<name>.decide@ws` on `/v1/systemone`, in
    full. The labels (`ocr`, `decide`) and prefixes don't reach it.
 4. orin and lab aren't self-service even for development: ask the user.
 

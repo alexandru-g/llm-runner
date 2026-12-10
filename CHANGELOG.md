@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.40.3] - 2026-12-10
+
+### Fixed
+
+- **A dedicated model's owner could be calling another copy without knowing.**
+  When another node shares a model with the same id, the plain id goes there (so
+  that nobody else's calls land on a private copy), and nothing said so. `run
+  --dedicated` now prints the name to call, `id@node`, and warns when there is
+  such a copy; `run --json` and `ps --json` have it as `call_as`; and the client
+  guide and skill say to use it.
+
 ## [1.40.2] - 2026-12-10
 
 ### Fixed
@@ -1070,6 +1081,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.40.3]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.3
 [1.40.2]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.2
 [1.40.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.1
 [1.40.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.0

@@ -1929,7 +1929,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             if endpoint is not None:
                 px = backends.PROXIES[endpoint.backend]
                 out["endpoint"] = {"name": endpoint.name, "port": endpoint.port,
-                                   "backend": endpoint.backend, "path": px.path}
+                                   "backend": endpoint.backend, "path": px.path,
+                                   "call_as": _call_as(endpoint.name, endpoint.dedicated)}
             json_out.write(json.dumps(out, indent=2) + "\n")
             json_out.flush()
 
@@ -2277,6 +2278,11 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     if rt.get("cache_dir"):
         click.echo(f"Cache:   {rt['cache_dir']}  (shipped cache rule: {rt.get('cache_rule')})")
     _ensure_gateway()
+    if dedicated:
+        click.echo(f"Call it: {_call_as(name, True)}")
+        if others := _shared_elsewhere(name):
+            click.echo(f"warning: {', '.join(others)} shares a model named {name} too: calls to "
+                       f"plain \"{name}\" go there, not to this copy", err=True)
     if env:
         click.echo("Env:     " + " ".join(f"{k}={v}" for k, v in env.items()))
     if draft_path:
@@ -2371,7 +2377,7 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
         rows.append({"name": sp.name, "pid": None, "port": sp.port, "backend": sp.backend,
                      "started_at": None, **_group_fields(sp.group), "owner": sp.owner,
                      "model_path": sp.model_path, "runtime": sp.runtime,
-                     "dedicated": sp.dedicated,
+                     "dedicated": sp.dedicated, "call_as": _call_as(sp.name, sp.dedicated),
                      **_ps_state(states.get(sp.name), alive=False)})
     for sp in proc.paused_list():
         if sp.name not in live:
@@ -2379,6 +2385,7 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
                          "started_at": None, **_group_fields(sp.group), "owner": sp.owner,
                          "model_path": sp.model_path, "runtime": sp.runtime,
                          "dedicated": sp.dedicated,
+                         "call_as": _call_as(sp.name, sp.dedicated),
                          **_ps_state(None, alive=False), "state": "paused"})
     specs = {sp.name: sp for sp in [*proc.autostart_list(), *proc.paused_list()]}
     launches = {**specs, **{p.name: p for p in procs}}
@@ -2638,7 +2645,30 @@ def _model_fields(p: proc.RunningProcess) -> dict:
     supervisor's state)."""
     return {"name": p.name, "pid": p.pid, "port": p.port, "backend": p.backend,
             "started_at": p.started_at, **_group_fields(p.group), "owner": p.owner,
-            "model_path": p.model_path, "runtime": p.runtime, "dedicated": p.dedicated}
+            "model_path": p.model_path, "runtime": p.runtime, "dedicated": p.dedicated,
+            "call_as": _call_as(p.name, p.dedicated)}
+
+
+def _call_as(name: str, dedicated: bool) -> str:
+    """The ``model`` that reaches this copy and no other. A dedicated copy needs
+    its node too: if another node shares a model with the same id, the plain
+    id goes there (cluster.reachable)."""
+    return f"{name}@{config_mod.gateway_node()}" if dedicated else name
+
+
+def _shared_elsewhere(name: str) -> list[str]:
+    """The nodes sharing a copy called ``name``, as the local gateway sees the
+    cluster (best effort)."""
+    gw = next((p for p in proc.list_running() if p.backend == GATEWAY), None)
+    if gw is None:
+        return []
+    try:
+        with urllib.request.urlopen(config_mod.local_url(gw.port, "/v1/models"), timeout=2) as r:
+            data = json.loads(r.read())["data"]
+        return sorted({n["node"] for m in data if m["id"] == name
+                       for n in m["llmctl"].get("nodes") or [] if not n.get("dedicated")})
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 def _group_fields(group: str | None) -> dict:

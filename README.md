@@ -1831,9 +1831,11 @@ any$  llmctl ps --all                           # every model, and where calls g
   routes to it, it isn't a member of its group in `/v1/models`, and it never
   takes over a request for another copy (failover, spill-over). Use it for a
   test (`--dedicated --name gemma-bench`) or a model one client owns (an
-  agent's, with `--owner`). When a shared copy with the same id runs
-  elsewhere, the id reaches the shared one; `id@node` reaches the dedicated
-  one. `/v1/models` marks it `llmctl.dedicated: true` (and per copy in
+  agent's, with `--owner`). **Call it as `id@node`**: when a shared copy with
+  the same id runs elsewhere, the plain id reaches the shared one, so that
+  nobody else's calls land on a private copy. `run` prints the name to call
+  (and warns when there is such a copy), and `run --json` and `ps --json`
+  give it as `call_as` (1.40.3). `/v1/models` marks it `llmctl.dedicated: true` (and per copy in
   `nodes`), `llmctl ps` shows `dedicated` in GROUPS, and it's kept across
   restarts (`dedicated: true` in a serving file). Every node must run 1.20:
   the gateway that receives a request does the routing, and an older one

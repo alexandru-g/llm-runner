@@ -173,7 +173,7 @@ wheels = [
 
 [[package]]
 name = "llm-runner"
-version = "1.40.2"
+version = "1.40.3"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
