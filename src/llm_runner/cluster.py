@@ -42,6 +42,8 @@ IMAGES = "images"
 # Triton's HTTP API (KServe v2, /v2/models/<m>/...): CV models on the onnx
 # and triton backends. The model is named in the path, not the body.
 KSERVE = "kserve"
+# /v1/ocr: the ocr-proxy in front of an OCR model (documents to text).
+OCR = "ocr"
 
 _STATUS_RANK = {"ready": 0, "loading": 1}
 
@@ -349,7 +351,7 @@ def pick(instances: list[Instance], requested: object, api: str,
     pool = [i for i in instances if i.api == api]
     shared = [i for i in pool if not i.dedicated]
     kind = {SYSTEMONE: "decision endpoint", IMAGES: "image model",
-            KSERVE: "CV model"}.get(api, "model")
+            KSERVE: "CV model", OCR: "OCR endpoint"}.get(api, "model")
     ids = sorted({i.id for i in pool})
     open_ids = sorted({i.id for i in shared})
     groups = {g: [] for i in shared for g in i.groups if g not in ids}
@@ -424,7 +426,7 @@ def pick(instances: list[Instance], requested: object, api: str,
 # What a request to a bare name can rely on (1.22): worked out with pick's own
 # rules, so clients needn't copy them.
 
-_API_ORDER = (OPENAI, SYSTEMONE, IMAGES, KSERVE)
+_API_ORDER = (OPENAI, SYSTEMONE, IMAGES, KSERVE, OCR)
 
 
 def request_context(i: Instance) -> int | None:
@@ -451,7 +453,7 @@ def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None 
     """``{"groups": {name: …}, "labels": {name: …}}``: each name's limits, its
     models (best first) and API. A name served on several APIs (a decision
     model's label on openai and systemone) also has ``by_api``; the top
-    fields are those of the first of openai, systemone, images, kserve."""
+    fields are those of the first of openai, systemone, images, kserve, ocr."""
     shared = [i for i in instances if not i.dedicated]
     out: dict[str, dict] = {"groups": {}, "labels": {}}
     names = {"groups": sorted({g for i in shared for g in i.groups}),

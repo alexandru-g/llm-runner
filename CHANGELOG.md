@@ -7,6 +7,34 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **One API for OCR models: `POST /v1/ocr`.** Images and PDFs in, markdown and
+  blocks (with positions, where the model gives them) out, the same for
+  GLM-OCR, Unlimited-OCR-2 and Granite Docling V2. `ocr-proxy` renders the
+  pages, sends each model its own prompt and reads its own format. Through the
+  gateway, `"model": "ocr"` reaches whichever is running, and uploads work
+  (`curl -F model=ocr -F file=@scan.pdf`). `llmctl ocr start|spec|profiles`; an
+  `ocr:` key in serving files; `api: "ocr"` in `/v1/models`. See the
+  [OCR client guide](packages/model-proxy/docs/ocr-client-guide.md).
+- `GET /v1/ocr/spec` and `/v1/systemone/spec`: an endpoint's contract.
+
+### Changed
+
+- **`llmctl run` starts a decision or OCR model's endpoint with it.**
+  `--no-proxy` (`proxy: false` in a serving file) starts the model alone.
+  `run --json` has the endpoint under `endpoint`. `llmctl decide start` on a
+  model whose endpoint already runs used to be an error: now it leaves it
+  alone, or restarts it with the options given, so scripts that call it after
+  `run` keep working.
+- `stop`, `pause` and `speedtest` without a name take the one running model
+  when only its own endpoint runs beside it.
+- The `systemone-proxy` package is now `model-proxy`
+  (`packages/model-proxy`; its wheel is `model_proxy-*.whl`) and has both
+  commands, `systemone-proxy` and `ocr-proxy`. `install.sh` removes the old
+  one. A decision endpoint that was running keeps going on its old code:
+  `llmctl restart <model>.decide` after the upgrade.
+
 ## [1.39.0] - 2026-12-10
 
 ### Added

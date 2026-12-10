@@ -44,6 +44,7 @@ def test_cli_hands_the_command_to_the_node(monkeypatch):
 @pytest.mark.parametrize("argv,path", [
     (["run"], ("run",)), (["run", "gemma", "-i", "--ctx-size", "8192"], ("run",)),
     (["start", "gemma"], ("run",)), (["ls", "-t"], ("list",)), (["ps", "--json"], ("ps",)),
+    (["ocr", "scans"], ("ocr", "start")), (["ocr", "spec"], ("ocr", "spec")),
     (["decide", "quyet"], ("decide", "start")), (["decide", "spec", "q"], ("decide", "spec")),
     (["stop"], ("stop",)), (["chat"], ("chat",)), (["speedtest"], ("speedtest",)),
     (["download", "unsloth/x"], ("download",)), (["version"], ("version",)),

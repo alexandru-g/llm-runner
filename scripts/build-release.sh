@@ -3,7 +3,7 @@
 #
 #   dist/release-<v>/
 #     llm_runner-<v>-py3-none-any.whl, llm_runner-<v>.tar.gz
-#     systemone_proxy-<pv>-py3-none-any.whl
+#     model_proxy-<pv>-py3-none-any.whl
 #     llm-runner-<v>-wheelhouse-py3XX-<arch>.tar.gz   (x86_64, aarch64; 3.11, 3.12)
 #     images.json      the container images this version was tested with
 #     sha256sums.txt
@@ -11,8 +11,8 @@
 # A wheelhouse holds the wheels for llm-runner and every dependency for one
 # Python version and architecture, plus install.sh, so an air-gapped host
 # installs with `./install.sh --offline .`. Dependencies are the versions
-# pinned in uv.lock, with their hashes checked on download. systemone-proxy
-# (decision endpoints) pins its own versions and ships as a separate wheel.
+# pinned in uv.lock, with their hashes checked on download. model-proxy
+# (decision and OCR endpoints) pins its own versions and ships as a separate wheel.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +30,7 @@ say "Checking images.json against the registry"
 python3 scripts/pin-images.py --check
 say "Building llm-runner $VERSION"
 uv build --quiet --out-dir "$OUT" .
-uv build --quiet --wheel --out-dir "$OUT" packages/systemone-proxy
+uv build --quiet --wheel --out-dir "$OUT" packages/model-proxy
 cp src/llm_runner/images.json "$OUT/images.json"
 
 work="$(mktemp -d)"
@@ -53,10 +53,10 @@ for py in "${PYTHONS[@]}"; do
         cp "$OUT"/llm_runner-"$VERSION"-py3-none-any.whl "$dir/"
         cp install.sh src/llm_runner/images.json LICENSE "$work/requirements.txt" "$dir/"
         # The client skill and guides, at the paths install.sh looks for them.
-        mkdir -p "$dir/skills/llmctl-client" "$dir/docs" "$dir/packages/systemone-proxy/docs"
+        mkdir -p "$dir/skills/llmctl-client" "$dir/docs" "$dir/packages/model-proxy/docs"
         cp skills/llmctl-client/SKILL.md "$dir/skills/llmctl-client/"
         cp docs/gateway-client-guide.md "$dir/docs/"
-        cp packages/systemone-proxy/docs/client-guide.md "$dir/packages/systemone-proxy/docs/"
+        cp packages/model-proxy/docs/{client-guide,ocr-client-guide}.md "$dir/packages/model-proxy/docs/"
         cat > "$dir/README.txt" <<EOF
 llm-runner $VERSION offline install (Python $py, $arch)
 

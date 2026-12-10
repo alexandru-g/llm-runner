@@ -434,9 +434,9 @@ def group_of(name: str, backend: str, model_path: str, group: str | None) -> str
     were recorded) the default its launch would have given it."""
     if group is not None:
         return group
-    if not model_path or backend not in (backends.LLAMA, backends.DECIDE):
+    if not model_path or backend not in (backends.LLAMA, *backends.PROXIES):
         return ""
     base = default_group(Path(model_path))
-    if backend == backends.DECIDE:
-        return f"{base}.decide" if base else ""
+    if backend in backends.PROXIES:
+        return f"{base}{backends.PROXIES[backend].suffix}" if base else ""
     return "" if base == name else base

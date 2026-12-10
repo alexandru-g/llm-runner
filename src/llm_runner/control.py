@@ -64,7 +64,8 @@ ALLOWED = {
     ("download",), ("events",), ("label",), ("label", "add"), ("label", "create"),
     ("label", "delete"), ("label", "edit"), ("label", "list"), ("label", "prefer"),
     ("label", "reset"), ("label", "rm"), ("label", "show"), ("llama",), ("llama", "list"),
-    ("list",), ("logs",), ("pause",), ("profile",),
+    ("list",), ("logs",), ("ocr", "profiles"), ("ocr", "spec"), ("ocr", "start"),
+    ("pause",), ("profile",),
     ("profile", "list"), ("profile", "rm"), ("ps",), ("registry", "status"),
     ("restart",), ("restore",), ("resume",), ("rm",), ("run",), ("show",),
     ("speedtest",), ("stop",), ("update",), ("verify",), ("version",),
@@ -167,7 +168,7 @@ def check_argv(argv: list[str]) -> tuple[str, ...]:
     rest = list(argv)
     ctx = click.Context(cli, info_name="llmctl", resilient_parsing=True)
     while isinstance(cmd, click.Group) and rest and not rest[0].startswith("-"):
-        if path == ["decide"] and rest[0] not in cmd.commands:
+        if path in (["decide"], ["ocr"]) and rest[0] not in cmd.commands:
             rest = ["start", *rest]             # `decide MODEL` is `decide start MODEL`
         word = rest[0]
         try:
@@ -229,6 +230,8 @@ def stage_files(path: tuple[str, ...], argv: list[str], files: dict, workdir: Pa
 
 def _check_serving_files(paths: list[Path]) -> None:
     import yaml
+
+    from llm_runner import backends
     for p in paths:
         try:
             doc = yaml.safe_load(p.read_text()) or {}
@@ -241,8 +244,9 @@ def _check_serving_files(paths: list[Path]) -> None:
             bad = [k for k in FORBIDDEN_KEYS if k in entry]
             if "llama_bin" in entry and not _registered_build(entry["llama_bin"]):
                 bad.append("llama_bin (a path; a registered build name is fine)")
-            if isinstance(entry.get("decide"), dict) and "args" in entry["decide"]:
-                bad.append("decide.args")
+            for kind in backends.PROXIES:
+                if isinstance(entry.get(kind), dict) and "args" in entry[kind]:
+                    bad.append(f"{kind}.args")
             if bad:
                 raise Refused(403, "option_not_allowed",
                               f"models.{name}: {', '.join(bad)} can't be applied remotely.")

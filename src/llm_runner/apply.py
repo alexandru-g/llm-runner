@@ -23,6 +23,15 @@ A serving file says which models run on this host and how::
         decide:                           # its decision endpoint (`llmctl decide start`)
           port: 8192
           profile: h2o-lightning-4b       # default: detected from the GGUF
+      scans:
+        model: unlimited-ocr-2-q8_0       # an OCR model
+        port: 8103
+        ocr:                              # its OCR endpoint (`llmctl ocr start`)
+          port: 8193
+
+A decision or OCR model without ``decide:``/``ocr:`` still gets its endpoint
+(``run`` starts one, on the first free port); the key pins its port and
+settings. ``proxy: false`` leaves it out.
 
 Several files merge (a bundle ships a fragment per model, a host file lists
 the rest); the same model name in two of them is an error. Each entry becomes
@@ -41,6 +50,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+from llm_runner import backends
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 
@@ -95,16 +106,20 @@ OPTIONS: dict[str, tuple[str, str]] = {
     "restart": ("--restart", "str"),
     "restart_max": ("--restart-max", "int"),
     "owner": ("--owner", "str"),
+    "proxy": ("--proxy/--no-proxy", "bool"),
 }
-SPECIAL = ("model", "port", "args", "env", "decide")
-# `decide:` keys: (`decide start` option, kind). `port` is required (pinned).
-DECIDE_OPTIONS: dict[str, tuple[str, str]] = {
+SPECIAL = ("model", "port", "args", "env", *backends.PROXIES)
+# `decide:` and `ocr:` keys: (`decide start`/`ocr start` option, kind).
+# `port` is required (pinned).
+_ENDPOINT_OPTIONS: dict[str, tuple[str, str]] = {
     "port": ("--port", "int"),
     "profile": ("--profile", "str"),
-    "cache": ("--cache", "str"),
     "concurrency": ("--concurrency", "int"),
 }
-DECIDE_KEYS = (*DECIDE_OPTIONS, "args")
+ENDPOINT_OPTIONS = {
+    backends.DECIDE: {**_ENDPOINT_OPTIONS, "cache": ("--cache", "str")},
+    backends.OCR: _ENDPOINT_OPTIONS,
+}
 KEYS = (*SPECIAL, *OPTIONS)
 
 
@@ -117,18 +132,18 @@ class Entry:
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
     where: str = ""                 # "file:line" of the entry
-    # The decision endpoint: DECIDE_OPTIONS values plus "args" (a list), or None.
-    decide: dict | None = None
+    # The endpoints it asks for: {"decide" or "ocr": ENDPOINT_OPTIONS values
+    # plus "args" (a list)}.
+    endpoints: dict[str, dict] = field(default_factory=dict)
 
-    @property
-    def decide_name(self) -> str:
-        return f"{self.name}.decide"
+    def endpoint_name(self, kind: str) -> str:
+        return self.name + backends.PROXIES[kind].suffix
 
-    def decide_argv(self) -> list[str]:
-        """The ``llmctl decide start`` arguments for this entry's endpoint."""
-        d = self.decide or {}
+    def endpoint_argv(self, kind: str) -> list[str]:
+        """The ``llmctl decide start`` (or ``ocr start``) arguments for it."""
+        d = self.endpoints[kind]
         argv = [self.name]
-        for key, (opt, _) in DECIDE_OPTIONS.items():
+        for key, (opt, _) in ENDPOINT_OPTIONS[kind].items():
             if d.get(key) is not None:
                 argv += [opt, str(d[key])]
         if d.get("args"):
@@ -267,8 +282,10 @@ def _entry(path: Path, name_node: yaml.ScalarNode, node: yaml.Node,
                 entry.options["dns"] = ",".join(parse_dns(raw))
             except ValueError as err:
                 problems.append(f"{_at(path, v)}: {what}.dns: {err}")
-        elif key == "decide":
-            entry.decide = _decide(path, v, f"{what}.decide", problems)
+        elif key in backends.PROXIES:
+            d = _endpoint(path, v, key, f"{what}.{key}", problems)
+            if d is not None:
+                entry.endpoints[key] = d
         elif key == "env":
             env_pairs = _mapping(path, v, f"{what}.env", problems) or []
             for ek, ev in env_pairs:
@@ -293,15 +310,18 @@ def _entry(path: Path, name_node: yaml.ScalarNode, node: yaml.Node,
     return entry if len(problems) == before else None
 
 
-def _decide(path: Path, node: yaml.Node, what: str, problems: list[str]) -> dict | None:
+def _endpoint(path: Path, node: yaml.Node, kind: str, what: str,
+              problems: list[str]) -> dict | None:
     pairs = _mapping(path, node, what, problems)
     if pairs is None:
         return None
+    options = ENDPOINT_OPTIONS[kind]
+    known = (*options, "args")
     out: dict = {}
     for k, v in pairs:
-        if k.value not in DECIDE_KEYS:
+        if k.value not in known:
             problems.append(f"{_at(path, k)}: {what}.{k.value} is not a known setting "
-                            f"(known: {', '.join(DECIDE_KEYS)})")
+                            f"(known: {', '.join(known)})")
         elif k.value == "args":
             items = [yaml.safe_load(yaml.serialize(i)) if isinstance(i, yaml.ScalarNode)
                      else None for i in getattr(v, "value", [])]
@@ -311,7 +331,7 @@ def _decide(path: Path, node: yaml.Node, what: str, problems: list[str]) -> dict
                 continue
             out["args"] = [str(i) for i in items]
         else:
-            val = _scalar(path, v, DECIDE_OPTIONS[k.value][1], f"{what}.{k.value}", problems)
+            val = _scalar(path, v, options[k.value][1], f"{what}.{k.value}", problems)
             if val is None:
                 continue
             if k.value == "port" and not 1 <= val <= 65535:
@@ -327,22 +347,38 @@ def _decide(path: Path, node: yaml.Node, what: str, problems: list[str]) -> dict
     return out
 
 
-def decide_differs(d: dict, cmd: list[str], model_port: int) -> str:
-    """Why a running endpoint's ``systemone-proxy serve`` argv isn't what
-    ``decide:`` asks for ("" when it is). Unset keys accept whatever runs."""
+def endpoint_settings(cmd: list[str]) -> dict:
+    """The ENDPOINT_OPTIONS values (and ``args``) a proxy's ``serve`` command
+    was started with."""
     def val(flag: str) -> str | None:
         return cmd[cmd.index(flag) + 1] if flag in cmd[:-1] else None
-    backend = val("--backend") or ""
+    out: dict = {"port": val("--port"), "profile": val("--profile"),
+                 "concurrency": val("--concurrency")}
+    if "--cache" in cmd[:-1]:
+        out["cache"] = val("--cache")
+    out = {k: int(v) if v is not None and v.isdigit() else v
+           for k, v in out.items() if v is not None}
+    # llmctl writes the extra arguments last.
+    last = next((f for f in ("--cache", "--concurrency") if f in cmd[:-1]), None)
+    out["args"] = cmd[cmd.index(last) + 2:] if last else []
+    return out
+
+
+def endpoint_differs(d: dict, cmd: list[str], model_port: int) -> str:
+    """Why a running endpoint's ``serve`` argv isn't what ``decide:`` (or
+    ``ocr:``) asks for ("" when it is). Unset keys accept whatever runs."""
+    backend = cmd[cmd.index("--backend") + 1] if "--backend" in cmd[:-1] else ""
     if not backend.rstrip("/").endswith(f":{model_port}"):
         return f"backend {backend} -> port {model_port}"
+    runs = endpoint_settings(cmd)
     for key in ("port", "profile", "concurrency"):
-        if d.get(key) is not None and val(f"--{key}") != str(d[key]):
-            return f"{key} {val(f'--{key}')} -> {d[key]}"
-    if (val("--cache") or "off") != (d.get("cache") or "off"):
-        return f"cache {val('--cache')} -> {d.get('cache') or 'off'}"
-    extra = cmd[cmd.index("--cache") + 2:] if "--cache" in cmd[:-1] else []
-    if extra != list(d.get("args") or []):
-        return f"args {shlex.join(extra) or '(none)'} -> {shlex.join(d.get('args') or []) or '(none)'}"
+        if d.get(key) is not None and str(runs.get(key)) != str(d[key]):
+            return f"{key} {runs.get(key)} -> {d[key]}"
+    if (runs.get("cache") or "off") != (d.get("cache") or "off"):
+        return f"cache {runs.get('cache')} -> {d.get('cache') or 'off'}"
+    if runs["args"] != list(d.get("args") or []):
+        return (f"args {shlex.join(runs['args']) or '(none)'} -> "
+                f"{shlex.join(d.get('args') or []) or '(none)'}")
     return ""
 
 
@@ -387,17 +423,15 @@ def load(paths: list[Path]) -> list[Entry]:
                 problems.append(f"{entry.where}: model {entry.name!r} is also defined at "
                                 f"{entries[entry.name].where}")
                 continue
-            dport = (entry.decide or {}).get("port")
-            clash = next((p for p in (entry.port, dport) if p in ports), None)
-            if clash is not None or (dport is not None and dport == entry.port):
+            wants = [entry.port, *(d["port"] for d in entry.endpoints.values())]
+            clash = next((p for i, p in enumerate(wants) if p in ports or p in wants[:i]), None)
+            if clash is not None:
                 other = ports.get(clash) or entry
-                problems.append(f"{entry.where}: port {clash or dport} is also used by "
+                problems.append(f"{entry.where}: port {clash} is also used by "
                                 f"{other.name!r} ({other.where})")
                 continue
             entries[entry.name] = entry
-            ports[entry.port] = entry
-            if dport is not None:
-                ports[dport] = entry
+            ports.update(dict.fromkeys(wants, entry))
     if problems:
         raise ApplyError(problems)
     return list(entries.values())
@@ -412,11 +446,11 @@ class Action:
     port: int | None = None
     reason: str = ""
     argv: list[str] = field(default_factory=list)
-    kind: str = "run"               # run, or decide (argv is `decide start`'s)
+    kind: str = "run"               # run, or decide/ocr (argv is `decide start`'s)
 
     @property
     def command(self) -> list[str]:
-        return ["llmctl", *(["decide", "start"] if self.kind == "decide" else ["run"]),
+        return ["llmctl", *(["run"] if self.kind == "run" else [self.kind, "start"]),
                 *self.argv]
 
     def to_json(self) -> dict:

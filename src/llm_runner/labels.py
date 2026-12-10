@@ -160,11 +160,12 @@ def detect(path: Path, backend: str, name: str, *, vision: bool, decision: bool,
         out.append("embed")
     elif any(t.startswith("rerank") for t in toks):
         out.append("rerank")
-    elif "ocr" in toks or "docling" in toks:
+    elif backend == backends.OCR or "ocr" in toks or "docling" in toks:
         out.append("ocr")               # reads documents' text; not a model to chat with
     else:
         out.append("chat")
-    if vision and backend not in (backends.OMNI, *backends.CV_BACKENDS):
+    # An OCR endpoint takes documents, not a chat with images in it.
+    if vision and backend not in (backends.OMNI, backends.OCR, *backends.CV_BACKENDS):
         out.append("vision")
     if "chat" in out:
         feats = template_features(path)
