@@ -508,6 +508,36 @@ def hf_is_hybrid(path: Path) -> bool:
     return False
 
 
+# vLLM flags a model's card asks for that vLLM can't take from the checkpoint,
+# by config.json ``model_type``. `run` adds each unless -X already sets it.
+_VLLM_MODEL_FLAGS: dict[str, tuple[tuple[str, str], ...]] = {
+    # Granite Docling V2 (IBM's card): DocLang's tags and location tokens are
+    # special tokens, which vLLM drops from the text unless skip_special_tokens
+    # is false (a request can still set it); one page per request; the
+    # densest page's image tokens fit in one 16k batch.
+    "granite_docling": (
+        ("--override-generation-config", '{"skip_special_tokens":false}'),
+        ("--limit-mm-per-prompt", '{"image":1}'),
+        ("--max-num-batched-tokens", "16384"),
+    ),
+}
+
+
+def vllm_model_flags(path: Path, extra: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """The flags :data:`_VLLM_MODEL_FLAGS` gives ``path``'s model type, less
+    those ``extra`` sets (``--flag V``, ``--flag=V`` or ``--flag.key V``)."""
+    try:
+        cfg = json.loads((path / "config.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    flags = _VLLM_MODEL_FLAGS.get(cfg.get("model_type", "")) if isinstance(cfg, dict) else None
+    if not flags:
+        return []
+    given = {a.partition("=")[0].partition(".")[0] if a.startswith("--") else a
+             for a in extra}
+    return [tok for flag, val in flags if flag not in given for tok in (flag, val)]
+
+
 def _gguf_general_tags(path: Path) -> list[str]:
     """``general.tags`` from a GGUF header, or [] if absent/unreadable. Only
     the leading ``general.*`` block is read (a few KB), never the tensors."""

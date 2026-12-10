@@ -123,7 +123,8 @@ def builtin_drafter(model_path: Path) -> str | None:
     """vLLM's speculative method for the drafter a checkpoint carries itself:
     ``dspark`` for Inkling 2's block drafter (``mtp_config`` with the weights in
     ``mtp.safetensors``), ``mtp`` for MTP layers (Qwen3.5's
-    ``mtp_num_hidden_layers``, DeepSeek/GLM's ``num_nextn_predict_layers``).
+    ``mtp_num_hidden_layers``, DeepSeek/GLM's ``num_nextn_predict_layers``,
+    Granite Docling V2's ``num_mtp_layers``).
     For a GGUF, ``mtp`` when it declares MTP layers
     (``<arch>.nextn_predict_layers``, Qwen4), which llama-server loads for
     ``--spec-type draft-mtp``. None without one."""
@@ -145,7 +146,8 @@ def builtin_drafter(model_path: Path) -> str | None:
     for d in (cfg, cfg.get("text_config"), cfg.get("mtp_config")):
         if isinstance(d, dict) and any(
                 isinstance(d.get(k), int) and d[k] > 0
-                for k in ("mtp_num_hidden_layers", "num_nextn_predict_layers")):
+                for k in ("mtp_num_hidden_layers", "num_nextn_predict_layers",
+                          "num_mtp_layers")):
             return "mtp"
     return None
 

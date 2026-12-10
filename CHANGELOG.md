@@ -7,6 +7,15 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Granite Docling V2 (`ibm-granite/granite-docling-v2-2b`, vllm). `run` adds
+  the vLLM flags its card asks for (`Model flags:`). The main one keeps
+  DocLang's special tokens in the answer, which vLLM otherwise drops. `-X` with
+  the same flag replaces one. `--draft builtin` finds its MTP layers
+  (`num_mtp_layers`): on orin a dense page takes 55 s instead of 102 s, with
+  the same output. A `docling` name is labeled `ocr`, not `chat`.
+
 ## [1.38.0] - 2026-12-09
 
 ### Added
