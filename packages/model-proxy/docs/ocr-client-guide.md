@@ -99,6 +99,7 @@ The request fails only when every page did.
 | `page_truncated` | The page hit the output limit; its end is missing. |
 | `repetition_cut` | The model started repeating itself; the copies were cut, and whatever came after is missing. |
 | `page_failed` | See the page's `error`. |
+| `no_text` | The model found no text on a page that isn't blank: a photo, or a page it failed to read. A blank page has empty `markdown` and no warning. |
 | `unstructured_output`, `unparsed_output` | The model didn't write its own format, so the blocks are plain text. |
 
 | status | code | |
@@ -114,6 +115,8 @@ The request fails only when every page did.
 - **Set a long timeout.** A page takes 10 to 60 seconds on the Orin, and a
   request is answered when all its pages are done. For a long document, send
   a few pages at a time (`pages`) to see progress.
+- Hanging up (or timing out) drops the request: the page being read is stopped
+  and the rest aren't read. Nothing is kept, so a retry starts over.
 - The pages of a request already run in parallel as far as the model can, so
   one worker is enough.
 - Results aren't bit-for-bit repeatable: two runs of a hard page can differ in

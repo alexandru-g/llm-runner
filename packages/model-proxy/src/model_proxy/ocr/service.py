@@ -4,11 +4,12 @@ from __future__ import annotations
 import sys
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 
-from model_proxy.core.errors import ApiError, invalid
+from model_proxy.core.errors import ApiError, ClientGone, invalid
 from model_proxy.ocr import inputs
-from model_proxy.ocr.backend import ChatBackend
+from model_proxy.ocr.backend import Abort, ChatBackend
 from model_proxy.ocr.blocks import Block, to_markdown, trim_loop
 from model_proxy.ocr.inputs import Page
 from model_proxy.ocr.profiles.base import OcrProfile
@@ -19,6 +20,7 @@ INCLUDE = ("markdown", "blocks", "raw")
 class OcrService:
     kind = "ocr"
     post_paths = ("/v1/ocr",)
+    watches_client = True
     parse_multipart = staticmethod(inputs.parse_multipart)
 
     def __init__(self, profile: OcrProfile, backend: ChatBackend, *, concurrency: int = 1,
@@ -41,15 +43,23 @@ class OcrService:
     def backend_url(self) -> str:
         return self.backend.url
 
-    def handle(self, body) -> dict:
+    def handle(self, body, gone: Callable[[], bool] = lambda: False) -> dict:
         t0 = time.monotonic()
         if not isinstance(body, dict):
             raise invalid("the request must be a JSON object")
         include = _include(body.get("include"))
         pages = inputs.load(body, max_side=self.profile.max_side, dpi=self.profile.dpi)
-        jobs = [self.pool.submit(self._page, page, include) for page in pages]
+        abort = Abort()
+        jobs = [self.pool.submit(self._page, page, include, abort) for page in pages]
         done, failures = [], []
         for page, job in zip(pages, jobs):
+            while not wait([job], timeout=0.5).done:
+                if gone():
+                    # Nobody reads the rest: free the model for the next request.
+                    for j in jobs:
+                        j.cancel()
+                    abort()
+                    raise ClientGone
             try:
                 done.append(job.result())
             except ApiError as e:
@@ -72,9 +82,10 @@ class OcrService:
         out["latency_ms"] = round((time.monotonic() - t0) * 1000)
         return out
 
-    def _page(self, page: Page, include) -> tuple[dict, tuple[int, int], list[dict]]:
+    def _page(self, page: Page, include, abort: Abort | None = None
+              ) -> tuple[dict, tuple[int, int], list[dict]]:
         c = self.backend.chat(self.profile.content(page.data_uri), max_tokens=self.max_tokens,
-                              extra=self.profile.extra_body)
+                              extra=self.profile.extra_body, abort=abort)
         warnings = [{**w, "page": page.number} for w in self.profile.problems(c.text)]
         text = c.text
         if c.finish == "length":
@@ -85,6 +96,9 @@ class OcrService:
                             {"code": "page_truncated", "page": page.number, "message":
                              f"the page didn't fit in {self.max_tokens} output tokens"})
         blocks = self._blocks(text, page, warnings)
+        if not any(b.text.strip() or b.html for b in blocks) and not inputs.is_blank(page):
+            warnings.append({"code": "no_text", "page": page.number, "message":
+                             "the model found no text on this page, and the page isn't blank"})
         out = _page_info(page)
         out["finish_reason"] = c.finish
         if "markdown" in include:
