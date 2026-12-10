@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.40.0] - 2026-12-10
+
 ### Added
 
 - **One API for OCR models: `POST /v1/ocr`.** Images and PDFs in, markdown and
@@ -1049,6 +1051,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.40.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.0
 [1.39.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.39.0
 [1.38.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.38.0
 [1.37.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.37.0
