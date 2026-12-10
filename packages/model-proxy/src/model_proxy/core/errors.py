@@ -29,3 +29,7 @@ def too_long(message: str) -> ApiError:
 
 def backend_error(message: str) -> ApiError:
     return ApiError(502, "backend_error", message)
+
+
+class ClientGone(Exception):
+    """The client hung up: nobody is left to answer."""

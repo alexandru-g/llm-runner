@@ -8,13 +8,15 @@ multipart bodies, ``/health``, ``/v1/spec``, ``/v1/models`` and error replies.
 from __future__ import annotations
 
 import json
+import select
+import socket
 import sys
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Protocol
 
 from model_proxy.core import images as imagelib
-from model_proxy.core.errors import ApiError
+from model_proxy.core.errors import ApiError, ClientGone
 
 # room for a few 20 MB images (or a long PDF) as base64
 MAX_BODY = 128 * 1024 * 1024
@@ -30,6 +32,9 @@ class Service(Protocol):
     @property
     def backend_url(self) -> str: ...
 
+    # With ``watches_client = True``, called as ``handle(body, gone=...)``:
+    # ``gone()`` says whether the client has hung up, for work long enough to be
+    # worth dropping (raise :class:`~model_proxy.core.errors.ClientGone`).
     def handle(self, body) -> dict: ...
 
 
@@ -38,6 +43,7 @@ def make_handler(service: Service, spec: dict):
     post_paths = tuple(getattr(service, "post_paths", ("/v1/systemone", "/v1/decisions")))
     # a kind that takes other files than images (OCR: PDFs) parses its own
     parse_multipart = getattr(service, "parse_multipart", None) or imagelib.parse_multipart
+    watches_client = getattr(service, "watches_client", False)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -100,12 +106,29 @@ def make_handler(service: Service, spec: dict):
                 self._error(ApiError(400, "bad_request", f"body is not valid JSON: {e}"))
                 return
             try:
-                self._send(200, service.handle(body))
+                self._send(200, service.handle(body, gone=self._gone) if watches_client
+                           else service.handle(body))
+            except ClientGone:
+                self.log_message("%s", "the client hung up; its request was dropped")
+                self.close_connection = True
             except ApiError as e:
                 self._error(e)
             except Exception as e:  # noqa: BLE001 — report, keep serving
                 traceback.print_exc(file=sys.stderr)
                 self._error(ApiError(500, "internal_error", f"{type(e).__name__}: {e}"))
+
+        def _gone(self) -> bool:
+            """Whether the client closed the connection (its whole request is
+            read, so an end of file means it)."""
+            try:
+                poll = select.poll()
+                poll.register(self.connection, select.POLLIN)
+                return bool(poll.poll(0)) and \
+                    not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
 
         def log_message(self, fmt: str, *args) -> None:
             sys.stderr.write(f"{self.address_string()} {fmt % args}\n")

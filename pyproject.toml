@@ -1,6 +1,6 @@
 [project]
 name = "llm-runner"
-version = "1.40.1"
+version = "1.40.2"
 description = "Run local model servers (llama-server, vLLM, SGLang) on hosts or in containers, behind one OpenAI-compatible gateway."
 readme = "README.md"
 requires-python = ">=3.11"

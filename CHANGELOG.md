@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.40.2] - 2026-12-10
+
+### Fixed
+
+- `/v1/ocr`: what is filled in a PDF's form fields was missing from the page
+  the model saw, without a warning.
+- `/v1/ocr`: a client that hung up left the rest of its pages to be read. Now the
+  page being read is stopped and the others are dropped.
+- `/v1/ocr`: a page the model found no text on looked like a blank one. Unless it
+  is blank, it now comes with a `no_text` warning.
+
 ## [1.40.1] - 2026-12-10
 
 ### Fixed
@@ -1059,6 +1070,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.40.2]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.2
 [1.40.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.1
 [1.40.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.0
 [1.39.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.39.0

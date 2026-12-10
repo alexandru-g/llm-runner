@@ -162,6 +162,8 @@ class _Pdf:
         with _PDFIUM:
             try:
                 self.doc = pypdfium2.PdfDocument(raw)
+                # or what is filled in a form isn't drawn; before any page is opened
+                self.doc.init_forms()
                 self.count = len(self.doc)
             except pypdfium2.PdfiumError as e:
                 raise invalid(f"{self.what} is not a readable PDF (damaged, or it needs a "
@@ -219,6 +221,21 @@ class _Image:
 
     def close(self) -> None:
         self.img.close()
+
+
+def is_blank(page: Page) -> bool:
+    """Whether a page's image is empty paper. Shrinking it averages specks
+    away, and the edges don't count (a scan's shadow); what is left must be
+    about one shade. Anything else, however faint, isn't blank."""
+    from PIL import Image
+    img = Image.open(io.BytesIO(page.data)).convert("L")
+    w, h = img.size
+    img = img.crop((w // 30, h // 30, w - w // 30, h - h // 30))
+    # no more than 4 times: a line of small print must not fade away
+    f = min(4, max(1, max(img.size) // 400))
+    px = sorted(img.reduce(f).tobytes()) if min(img.size) >= f else sorted(img.tobytes())
+    paper = px[len(px) // 2]
+    return sum(abs(v - paper) > 48 for v in px) < max(4, len(px) // 20000)
 
 
 def _encode(img):

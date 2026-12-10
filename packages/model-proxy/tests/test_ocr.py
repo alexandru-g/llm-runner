@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -168,6 +169,41 @@ def test_a_profile_sets_the_dpi_unless_the_request_does(ocr):
         assert abs(d["pages"][0]["width"] - width) <= 1
 
 
+def _form_pdf() -> bytes:
+    """A page with a filled form field that has an appearance (top), one
+    without (middle), and nothing else."""
+    def stream(text, extra=""):
+        return f"<<{extra}/Length {len(text)}>>\nstream\n{text}\nendstream"
+    font = "/Font<</F1 4 0 R>>"
+    field = "<</Type/Annot/Subtype/Widget/FT/Tx/F 4/P 3 0 R/DA(/F1 24 Tf 0 g)"
+    objs = [f"<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[5 0 R 7 0 R]/DR<<{font}>>/DA(/F1 24 Tf 0 g)>>>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Annots[5 0 R 7 0 R]>>",
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+            f"{field}/T(a)/V(FILLED)/Rect[50 200 250 240]/AP<</N 6 0 R>>>>",
+            stream("/Tx BMC BT /F1 24 Tf 2 10 Td (FILLED) Tj ET EMC",
+                   f"/Type/XObject/Subtype/Form/BBox[0 0 200 40]/Resources<<{font}>>"),
+            f"{field}/T(b)/V(FILLED)/Rect[50 100 250 140]>>"]
+    out, at = b"%PDF-1.7\n", []
+    for i, o in enumerate(objs, 1):
+        at.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n".encode()
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{n:010d} 00000 n \n".encode() for n in at)
+    return out + (f"trailer\n<</Size {len(objs) + 1}/Root 1 0 R>>\n"
+                  f"startxref\n{xref}\n%%EOF\n").encode()
+
+
+def test_filled_form_fields_are_drawn():
+    [page] = inputs.load({"documents": [_b64(_form_pdf())], "dpi": 72}, max_side=2000)
+    img = Image.open(io.BytesIO(page.data)).convert("L")
+    dark = [sum(v < 100 for v in img.crop((50, y, 250, y + 40)).tobytes()) for y in (60, 160)]
+    assert min(dark) > 50, dark
+    # only the text: no highlight over the fields, as a form viewer has
+    assert img.getpixel((240, 65)) == 255 and img.getpixel((10, 10)) == 255
+
+
 @pytest.mark.parametrize("body", [
     {}, {"documents": ["https://example.com/a.pdf"]}, {"documents": ["not base64!"]},
     {"documents": [_b64(_img())], "pages": "0"}, {"documents": [_b64(_img())], "pages": [2]},
@@ -186,6 +222,8 @@ class _Model(BaseHTTPRequestHandler):
     """A stand-in model server; ``replies`` maps the call number to a reply."""
     replies: list = []
     seen: list = []
+    hold = threading.Event()        # clear: calls wait until it's set, or the caller hangs up
+    cut = 0
 
     def _json(self, obj, status=200):
         raw = json.dumps(obj).encode()
@@ -203,6 +241,15 @@ class _Model(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         n = len(_Model.seen)
         _Model.seen.append(body)
+        while not _Model.hold.wait(0.02):
+            try:
+                gone = self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except BlockingIOError:
+                gone = False
+            if gone:
+                _Model.cut += 1
+                self.close_connection = True
+                return
         reply = _Model.replies[n % len(_Model.replies)]
         if isinstance(reply, int):
             return self._json({"error": "boom"}, reply)
@@ -227,7 +274,8 @@ def ocr():
     up = []
 
     def start(profile, *replies):
-        _Model.replies, _Model.seen = list(replies), []
+        _Model.replies, _Model.seen, _Model.cut = list(replies), [], 0
+        _Model.hold.set()
         model, model_url = _up(_Model)
         backend = ChatBackend(model_url)
         backend.wait_ready(5)
@@ -280,6 +328,73 @@ def test_one_failed_page_does_not_lose_the_others(ocr):
     assert [(w["code"], w["page"]) for w in d["warnings"]] == [("page_failed", 2)]
     url = ocr("glm-ocr", 500)
     assert _post(url, {"documents": [_b64(_img())]})[0] == 502
+
+
+def _text_page(size=(1240, 1754), at=(100, 200), text="Total 42,00", fill=0) -> bytes:
+    from PIL import ImageDraw, ImageFont
+    img = Image.new("L", size, 250)
+    ImageDraw.Draw(img).text(at, text, fill=fill, font=ImageFont.load_default(22))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_no_text_on_a_page_that_is_not_blank_warns(ocr):
+    for reply in ("", "<PAGE><BLOCK>image[0,0,1000,1000]<FORK>"):
+        url = ocr("unlimited-ocr-2", (reply, "stop"))
+        _, d = _post(url, {"documents": [_b64(_text_page()), _b64(_img(size=(1240, 1754)))]})
+        assert [p["markdown"] for p in d["pages"]] == ["", ""]
+        assert [(w["page"]) for w in d["warnings"] if w["code"] == "no_text"] == [1]
+    _, d = _post(ocr("glm-ocr", ("", "stop")), {"documents": [_b64(_img())]})
+    assert d["warnings"] == []                      # blank paper, and nothing else to say
+
+
+def test_blank_pages():
+    def blank(raw):
+        return inputs.is_blank(inputs.load({"documents": [_b64(raw)]}, max_side=2560)[0])
+    assert blank(_img(size=(1240, 1754))) and blank(_img(size=(20, 20)))
+    assert not blank(_text_page()) and not blank(_text_page(text="7", at=(900, 1500)))
+    assert not blank(_text_page(size=(2480, 3508), fill=120))
+    # a speckled scan with a dark edge is still blank
+    import random
+    rng, img = random.Random(1), Image.new("L", (1240, 1754), 245)
+    for _ in range(300):
+        img.putpixel((rng.randrange(1240), rng.randrange(1754)), 0)
+    for y in range(1754):
+        for x in range(15):
+            img.putpixel((x, y), 40)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    assert blank(buf.getvalue())
+
+
+def test_a_client_that_hangs_up_stops_its_pages(ocr):
+    import time
+    url = ocr("glm-ocr", ("slow", "stop"))
+    _Model.hold.clear()
+    try:
+        body = json.dumps({"documents": [_b64(_pdf(5))]}).encode()
+        host, port = url.removeprefix("http://").split(":")
+        sock = socket.create_connection((host, int(port)))
+        sock.sendall(b"POST /v1/ocr HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        _until(lambda: len(_Model.seen) == 1)
+        sock.close()
+        _until(lambda: _Model.cut == 1)             # the page being read is stopped
+    finally:
+        _Model.hold.set()
+    status, d = _post(url, {"documents": [_b64(_img())]})         # and the proxy is free
+    assert status == 200 and d["markdown"] == "slow"
+    time.sleep(0.2)
+    assert len(_Model.seen) == 2                    # the other four were never sent
+
+
+def _until(ok, seconds=10):
+    import time
+    end = time.monotonic() + seconds
+    while not ok():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.02)
 
 
 def test_cut_answers_warn(ocr):

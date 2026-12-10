@@ -39,7 +39,7 @@ CONTRACT = {
             "error": "instead of the above, for a page that failed while others didn't",
         }],
         "usage": {"pages": "read", "input_tokens": "sum", "output_tokens": "sum"},
-        "warnings": [{"code": "page_truncated | repetition_cut | page_failed | "
+        "warnings": [{"code": "page_truncated | repetition_cut | page_failed | no_text | "
                               "unstructured_output | unparsed_output",
                       "page": "number", "message": "text"}],
         "latency_ms": "int",
