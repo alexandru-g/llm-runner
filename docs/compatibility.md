@@ -60,7 +60,8 @@ against it.
   Since 1.19 also `labels`. Since 1.41 the object has `pins`, in their own
   order: each with `name` (what `llmctl run` takes), `model` (the name it runs
   under), `backend`, `run_args`, `settings` (one line for people), `vram_mib`
-  (when it was pinned, or null), `pinned_at`, `on_disk`, `size`, `labels`,
+  (when it was pinned, or null; carried over to a clone for a model of the
+  same size), `pinned_at`, `on_disk`, `size`, `labels`,
   `state` (the model's, as in `ps --json`, when it runs as this pin, else null)
   and `model_state` (the model's however it runs, else null). In both, a
   running model the supervisor hasn't seen yet is `running`.

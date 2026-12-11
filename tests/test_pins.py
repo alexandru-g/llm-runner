@@ -201,6 +201,42 @@ def test_a_remote_caller_may_pin_and_run_pins(tuned):
         control.check_argv(["run", "fast", "-X", "--special"])
 
 
+@pytest.fixture
+def twin(tuned):
+    """big-q4's finetune: the same size, under another key; and a small one."""
+    from llm_runner import registry
+    for key, gib in (("twin", 4), ("small", 1)):
+        (registry.MODELS_DIR / key).mkdir()
+        with open(registry.MODELS_DIR / key / f"{key}-Q4.gguf", "wb") as f:
+            f.truncate(gib * 1024 ** 3)
+    return tuned
+
+
+def test_clone_a_pin_for_another_model(twin, monkeypatch):
+    pid = proc.find("big-q4").pid
+    monkeypatch.setattr(gpu, "process_mib", lambda: {pid: 6100})
+    _cli("pin", "big-q4", "fast")
+    r = _cli("pin", "twin-q4", "fast-2", "--like", "fast")
+    assert "Pinned 'fast-2': twin-q4, 80k, --special, drafts 2 (as 'fast')" in r.output
+    _cli("pin", "small-q4", "fast-3", "--like", "fast")
+    fast, two, three = pins.load()
+    assert two["model"] == "twin-q4" and two["args"] == ["twin-q4", *fast["args"][1:]]
+    assert (two["vram_mib"], three["vram_mib"]) == (6100, None)     # as large: about as much
+    _cli("run", "fast-2", "--no-menu")                              # another model: big-q4 stays
+    assert "81920" in proc.find("twin-q4").cmd and proc.find("big-q4")
+    assert _list()["pins"][1]["state"] == "running"
+
+
+def test_what_cannot_be_cloned(twin):
+    _cli("pin", "big-q4", "fast")
+    assert "No pin 'nope'" in _cli("pin", "twin-q4", "x", "--like", "nope", code=2).output
+    assert "Unknown model" in _cli("pin", "nope", "x", "--like", "fast", code=2).output
+    assert "already a pin" in _cli("pin", "twin-q4", "fast", "--like", "fast", code=2).output
+    vllm = next(m["key"] for m in _list()["models"] if m["backend"] == "vllm")
+    assert "runs on llama" in _cli("pin", vllm, "x", "--like", "fast", code=2).output
+    assert [p["name"] for p in pins.load()] == ["fast"]
+
+
 class _Answers:
     """Stands in for questionary's prompts: answers each in turn (checking a
     picked value was offered), and keeps what was shown."""
@@ -258,6 +294,15 @@ def test_menu_starts_a_pin(tuned, monkeypatch):
     _Answers(monkeypatch, ("pin", "fast"), "start")
     _cli("pin")
     assert "81920" in proc.find("big-q4").cmd
+
+
+def test_menu_clones_a_pin(twin, monkeypatch):
+    _cli("pin", "big-q4", "fast")
+    a = _Answers(monkeypatch, ("pin", "fast"), "clone", "twin-q4", "fast-2", ("done", ""))
+    _cli("pin")
+    assert pins.find("fast-2")["model"] == "twin-q4" and not a.answers
+    offered = " ".join(a.shown[2][1])
+    assert "twin-q4" in offered and "big-q4" not in offered
 
 
 def test_menu_with_nothing_to_show(gguf, monkeypatch):  # noqa: F811

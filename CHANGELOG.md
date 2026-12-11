@@ -7,6 +7,13 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.42.0] - 2026-12-11
+
+### Added
+
+- `llmctl pin MODEL NAME --like PIN` clones a pin for another model: the same
+  options, a new name. Also in the `llmctl pin` menu.
+
 ## [1.41.0] - 2026-12-11
 
 ### Added
@@ -1097,6 +1104,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.42.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.42.0
 [1.41.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.41.0
 [1.40.3]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.3
 [1.40.2]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.2

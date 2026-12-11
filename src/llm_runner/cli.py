@@ -1527,6 +1527,40 @@ def _pin_launch(name: str, model: str) -> None:
     click.echo(f"Start it with: llmctl run {name}")
 
 
+def _clonable(pin: dict, specs: dict[str, ModelSpec]) -> dict[str, ModelSpec]:
+    """The models ``pin``'s options can be given to: those on its engine (or on
+    one that serves the same kind of model)."""
+    kin = next((set(x) for x in (HF_ENGINES, CV_BACKENDS) if pin["backend"] in x),
+               {pin["backend"]})
+    return {k: x for k, x in specs.items() if x.backend in kin}
+
+
+def _clone_pin(pin: dict, key: str, name: str) -> None:
+    """Pin model ``key`` as ``name``, with ``pin``'s options."""
+    specs = discover_models()
+    if not pin["args"] or pin["args"][0].startswith("-"):
+        raise click.UsageError(f"'{pin['name']}' pins a file (--ft), not a model on disk.")
+    if key not in _clonable(pin, specs):
+        raise click.UsageError(f"'{pin['name']}' runs on {pin['backend']}; {key} runs on "
+                               f"{specs[key].backend}.")
+    # Measured, so only worth something for a model as large (another finetune
+    # of the same one); otherwise it's known once it's pinned running.
+    was = specs.get(registry.resolve_key(pin["args"][0], specs)[0] or "")
+    alike = was is not None and was.size and specs[key].size \
+        and abs(specs[key].size / was.size - 1) < 0.02
+    old = pins_mod.find(name)
+    new = {"name": name, "model": key, "backend": pin["backend"],
+           "args": [key, *pin["args"][1:]],
+           "vram_mib": pin.get("vram_mib") if alike else None, "pinned_at": time.time()}
+    pins_mod.put(new)
+    click.echo(f"{'Updated' if old else 'Pinned'} '{name}': {key}, {_pin_settings(new)} "
+               f"(as '{pin['name']}')")
+    for flag, value in _pin_options(new["args"], new["backend"])[1]:
+        if flag != "--llama-bin" and value and "/" in value:
+            click.echo(f"note: it keeps {flag} {value}; check that it suits {key}.")
+    click.echo(f"Start it with: llmctl run {name}")
+
+
 def _questionary():
     try:
         import questionary
@@ -1553,6 +1587,13 @@ def _ask_pin_name(prompt: str, default: str = "", *, taken: str = "confirm") -> 
             q.confirm(f"Replace the pin '{name}'?", default=False)):
         return None
     return name
+
+
+def _pick_clone_target(pin: dict, specs: dict[str, ModelSpec]) -> str:
+    others = {k: x for k, x in _clonable(pin, specs).items() if k != pin["model"]}
+    if not others:
+        raise click.UsageError(f"No other model here runs on {pin['backend']}.")
+    return _pick_model_interactively(others, f"Model to run as '{pin['name']}' does:")
 
 
 def _pin_menu(ctx: click.Context) -> None:
@@ -1614,6 +1655,9 @@ def _pin_submenu(ctx: click.Context, row: dict, rows: list[dict], *,
             choices.append(q.Choice("▶ Start", value="start"))
         if can_update:
             choices.append(q.Choice("↻ Update to how it runs now", value="update"))
+        specs = discover_models()
+        if row["run_args"][0] in specs and set(_clonable(row, specs)) - {row["model"]}:
+            choices.append(q.Choice("⧉ Clone for another model", value="clone"))
         choices.append(q.Choice("✎ Rename", value="rename"))
         if at > 0:
             choices.append(q.Choice("↑ Move up", value=-1))
@@ -1628,6 +1672,13 @@ def _pin_submenu(ctx: click.Context, row: dict, rows: list[dict], *,
         if picked == "update":
             _pin_launch(name, row["model"])
             return False, ("pin", name)
+        if picked == "clone":
+            key = _pick_clone_target(row, specs)
+            new = _ask_pin_name(f"Name for {key}'s pin:")
+            if new is None:
+                continue
+            _clone_pin(pins_mod.find(name), key, new)
+            return False, ("pin", new)
         if picked == "rename":
             new = _ask_pin_name("New name:", name, taken="refuse")
             if new and new != name:
@@ -1652,12 +1703,35 @@ def _start_pin(ctx: click.Context, name: str) -> None:
         run.invoke(sub)
 
 
+def _pin_name(key: str, name: str | None, replace: bool) -> str:
+    """The name `pin MODEL [NAME]` gives the pin: checked, or asked for."""
+    if name is None:
+        if not _interactive():
+            raise click.UsageError(f"Name the pin: llmctl pin {key} NAME")
+        name = _ask_pin_name("Name for the pin:")
+        if name is None:
+            raise click.Abort()
+        return name
+    ask = _interactive() and not replace
+    problem = _pin_name_problem(name, pins_mod.load(), replace=replace or ask)
+    if problem:
+        raise click.UsageError(problem + (
+            " --replace replaces it." if pins_mod.find(name) else ""))
+    if ask and pins_mod.find(name) and not click.confirm(
+            f"Replace the pin '{name}'?", default=False):
+        raise click.Abort()
+    return name
+
+
 @cli.command("pin")
 @click.argument("model", required=False)
 @click.argument("name", required=False)
+@click.option("--like", metavar="PIN",
+              help="Clone PIN: pin MODEL, any model on disk, with PIN's options.")
 @click.option("--replace", is_flag=True, help="Replace the pin of that name, without asking.")
 @click.pass_context
-def pin_cmd(ctx: click.Context, model: str | None, name: str | None, replace: bool) -> None:
+def pin_cmd(ctx: click.Context, model: str | None, name: str | None, like: str | None,
+            replace: bool) -> None:
     """Keep how MODEL runs now as a pin called NAME.
 
     `llmctl run NAME` starts it again the same way: every option it was started
@@ -1666,9 +1740,26 @@ def pin_cmd(ctx: click.Context, model: str | None, name: str | None, replace: bo
 
     MODEL is the name or PID of a running (or paused) model. Without NAME you're
     asked for one. A bare `llmctl pin` opens a menu to pin what's running, and to
-    start, rename, reorder or remove pins; away from a terminal it lists them.
+    start, clone, rename, reorder or remove pins; away from a terminal it lists
+    them.
+
+    `llmctl pin MODEL NAME --like PIN` pins another model with PIN's options; it
+    needn't be running.
     """
     try:
+        if like is not None:
+            source, specs = pins_mod.find(like), discover_models()
+            if source is None:
+                raise click.UsageError(f"No pin '{like}'. Yours: " + (
+                    ", ".join(p["name"] for p in pins_mod.load()) or "(none)"))
+            if model is None:
+                if not _interactive():
+                    raise click.UsageError(f"Name the model: llmctl pin MODEL NAME --like {like}")
+                model = _pick_clone_target(source, specs)
+            key = _key(model, specs)
+            if key is None:
+                raise click.UsageError(f"Unknown model '{model}'. `llmctl list` shows them.")
+            return _clone_pin(source, key, _pin_name(key, name, replace))
         if model is None:
             if replace:
                 raise click.UsageError("--replace needs MODEL and NAME.")
@@ -1689,21 +1780,7 @@ def pin_cmd(ctx: click.Context, model: str | None, name: str | None, replace: bo
             raise click.UsageError(
                 f"'{model}' isn't running. Start it the way you want it, then pin it."
                 + (f" Running now: {', '.join(up)}." if up else ""))
-        if name is None:
-            if not _interactive():
-                raise click.UsageError(f"Name the pin: llmctl pin {key} NAME")
-            name = _ask_pin_name("Name for the pin:")
-            if name is None:
-                raise click.Abort()
-        else:
-            ask = _interactive() and not replace
-            problem = _pin_name_problem(name, pins_mod.load(), replace=replace or ask)
-            if problem:
-                raise click.UsageError(problem + (
-                    " --replace replaces it." if pins_mod.find(name) else ""))
-            if ask and pins_mod.find(name) and not click.confirm(
-                    f"Replace the pin '{name}'?", default=False):
-                raise click.Abort()
+        name = _pin_name(key, name, replace)
         _pin_launch(name, key)
     except pins_mod.PinError as e:
         raise click.ClickException(str(e)) from e
