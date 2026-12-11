@@ -1210,7 +1210,8 @@ When a model runs just the way you want it, pin it:
 ```bash
 llmctl pin qwen4-35b-a3b-ud-iq4_xs qwen-fast   # how it runs now, as "qwen-fast"
 llmctl run qwen-fast                           # start it again, exactly so
-llmctl pin                                     # menu: pin what runs; start, rename, move or remove pins
+llmctl pin gemma-4-31b-it-q4_k_m gemma --like qwen-fast   # another model, with that pin's options
+llmctl pin                                     # menu: pin what runs; start, clone, rename, move or remove pins
 llmctl unpin qwen-fast
 ```
 
@@ -1230,6 +1231,9 @@ docling    granite-docling-v2-2b-text-q8_0  4.8G   -      32k, llama.cpp ocr, --
 - It doesn't follow the model: options typed with it (`llmctl run qwen-fast -c
   32768`) are for that start only. To change a pin, pin again under its name
   (`--replace`), or pick Update in the menu.
+- `--like PIN` clones a pin for another model on the same engine, which needn't
+  be running. GPU is carried over only to a model of the same size (another
+  finetune), where it's about the same.
 - The name is for starting it. Its API name stays the model's, so clients don't
   notice which pin runs.
 - Nothing is stopped to make room. A pin whose model already runs doesn't start;
