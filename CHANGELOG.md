@@ -7,6 +7,22 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.41.0] - 2026-12-11
+
+### Added
+
+- **Pins.** `llmctl pin MODEL NAME` keeps how a running model was started, with
+  every option and its llama.cpp build, and `llmctl run NAME` starts it again the
+  same way. `llmctl list` and the picker of a bare `llmctl run` show the pins
+  first. A bare `llmctl pin` opens a menu to pin what runs, and to start, update,
+  rename, reorder and remove pins. `list --json` has them as `pins`, and
+  `ps --json` the pin a model runs as.
+
+### Changed
+
+- `llmctl setup vllm` installs vLLM 0.35.0 (was 0.29.0) with transformers
+  5.25.1. It serves Granite Docling V2 on a desktop GPU too.
+
 ## [1.40.3] - 2026-12-10
 
 ### Fixed
@@ -1081,6 +1097,7 @@ Highlights of the 0.x series: the SGLang backend and uv-installed engines
 API keys, offline mode, telemetry off, `/healthz` and `/readyz`, launch
 profiles, decision endpoints, vLLM and decider support.
 
+[1.41.0]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.41.0
 [1.40.3]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.3
 [1.40.2]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.2
 [1.40.1]: https://github.com/alexandru-g/llm-runner/releases/tag/v1.40.1

@@ -57,7 +57,7 @@ def test_versions_come_from_dist_info(tmp_path):
 
 
 def test_status_rows(host):
-    tool = _venv(host.home / ".local/share/uv/tools/vllm", "vllm==0.29.0")
+    tool = _venv(host.home / ".local/share/uv/tools/vllm", "vllm==0.35.0")
     host.found["vllm"] = str(tool / "bin" / "vllm")
     sg = _venv(host.home / "sg", "sglang==0.5.21")
     host.found["sglang"] = str(sg / "bin" / "sglang")
@@ -65,7 +65,7 @@ def test_status_rows(host):
     host.found["onnx"] = str(ort / "bin" / "python")
     rows = {r.backend: r for r in engines.status(proc.STATE_DIR, {})}
     assert [r for r in rows] == list(engines.SETUP_BACKENDS)
-    assert (rows["vllm"].state, rows["vllm"].version) == ("ok", "0.29.0")
+    assert (rows["vllm"].state, rows["vllm"].version) == ("ok", "0.35.0")
     assert rows["sglang"].state == "differs" and "--upgrade" in rows["sglang"].note
     assert rows["omni"].state == "missing" and rows["omni"].note == "llmctl setup omni"
     assert rows["onnx"].state == "ok" and rows["onnx"].note == "onnxruntime"
@@ -76,7 +76,7 @@ def test_status_rows(host):
 def test_plan_a_uv_tool(host):
     [step] = engines.plan_engine("vllm")
     assert step.argv == [host.uv, "tool", "install", "--python", "3.12", "--torch-backend",
-                         "auto", "vllm==0.29.0", "--with", "transformers==5.16.1"]
+                         "auto", "vllm==0.35.0", "--with", "transformers==5.25.1"]
     sg = engines.plan_engine("sglang", find_links=Path("/w"))[0].argv
     assert sg[sg.index("--find-links") - 2:sg.index("--find-links") + 2] == [
         "--offline", "--no-index", "--find-links", "/w"]
@@ -89,7 +89,7 @@ def test_an_installed_engine_is_kept(host):
     with pytest.raises(engines.SetupError, match="0.28.1 is installed.*--upgrade"):
         engines.plan_engine("vllm")
     assert engines.plan_engine("vllm", upgrade=True)[0].argv[3] == "--python"
-    ok = _venv(host.home / "o", "vllm==0.29.0")
+    ok = _venv(host.home / "o", "vllm==0.35.0")
     host.found["vllm"] = str(ok / "bin" / "vllm")
     assert engines.plan_engine("vllm") == []
 
@@ -178,14 +178,14 @@ def test_setup_runs_the_plan_and_checks(host, monkeypatch):
     def run(argv, **kw):
         ran.append(argv)
         if argv[1:3] == ["tool", "install"]:
-            _venv(host.home / ".local/share/uv/tools/vllm", "vllm==0.29.0")
+            _venv(host.home / ".local/share/uv/tools/vllm", "vllm==0.35.0")
             host.found["vllm"] = str(host.home / ".local/share/uv/tools/vllm/bin/vllm")
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(cli.subprocess, "run", run)
     monkeypatch.setattr(cli, "_require_online", lambda what: None)
     out = CliRunner().invoke(cli.cli, ["setup", "vllm", "--yes"])
     assert out.exit_code == 0, out.output
-    assert ran[0][:3] == [host.uv, "tool", "install"] and "vllm: ok, 0.29.0" in out.output
+    assert ran[0][:3] == [host.uv, "tool", "install"] and "vllm: ok, 0.35.0" in out.output
     again = CliRunner().invoke(cli.cli, ["setup", "vllm"])
     assert "already set up" in again.output
 
@@ -262,7 +262,7 @@ def test_orin_takes_its_own_versions_and_no_torch_backend(orin):
 
 def test_other_hosts_keep_their_pins(host):
     argv = engines.plan_engine("vllm")[0].argv
-    assert "vllm==0.29.0" in argv and "--torch-backend" in argv
+    assert "vllm==0.35.0" in argv and "--torch-backend" in argv
     assert not any(s.call for s in engines.plan_engine("omni"))
 
 

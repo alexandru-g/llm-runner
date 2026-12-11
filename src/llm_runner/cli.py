@@ -32,6 +32,7 @@ from llm_runner import config as config_mod
 from llm_runner import process as proc
 from llm_runner import tool_schemas as tool_schemas_mod
 from llm_runner import usage as usage_mod
+from llm_runner import pins as pins_mod
 from llm_runner import registry
 from llm_runner import cv
 from llm_runner import engines as engines_mod
@@ -290,8 +291,14 @@ def _run_option_args(ctx: click.Context) -> list[str]:
     left out: the manifest pins it separately. So are ``--wait``, ``--menu``,
     ``--profile`` and ``--json``: they're about this invocation, not the launch (a
     profile's values are recorded as the flags they set)."""
+    return [x for flag, value in _run_option_pairs(ctx)
+            for x in ((flag,) if value is None else (flag, value))]
+
+
+def _run_option_pairs(ctx: click.Context) -> list[tuple[str, str | None]]:
+    """:func:`_run_option_args` as ``(flag, value)``; a switch's value is None."""
     src = click.core.ParameterSource.COMMANDLINE
-    args: list[str] = []
+    args: list[tuple[str, str | None]] = []
     for p in ctx.command.params:
         if not isinstance(p, click.Option) or p.name in ("port", "wait", "menu", "profile",
                                                           "as_json", "force", "estimate"):
@@ -305,14 +312,13 @@ def _run_option_args(ctx: click.Context) -> list[str]:
         val = ctx.params[p.name]
         if p.is_flag:
             if p.secondary_opts:  # --x/--no-x pair: emit whichever side was chosen
-                args.append(p.opts[0] if val else p.secondary_opts[0])
+                args.append((p.opts[0] if val else p.secondary_opts[0], None))
             elif val:
-                args.append(p.opts[0])
+                args.append((p.opts[0], None))
         elif p.multiple:
-            for v in val:
-                args += [p.opts[0], str(v)]
+            args += [(p.opts[0], str(v)) for v in val]
         elif val is not None:
-            args += [p.opts[0], str(val)]
+            args.append((p.opts[0], str(val)))
     return args
 
 
@@ -1174,25 +1180,31 @@ def list_cmd(sort_by: str, by_time: bool, with_labels: tuple[str, ...], as_json:
     LABELS says what each model is or can do (chat, vision, reasoning, tools,
     embed, image, decide, ...): detected from its files, with your changes
     (`llmctl label`).
+
+    Your pins come first, in their own order (`llmctl pin`).
     """
     specs = discover_models()
     tags = {key: labels_mod.of_spec(spec) for key, spec in specs.items()}
     if with_labels:
         want = {labels_mod.check_name(x) for x in with_labels}
         specs = {k: v for k, v in specs.items() if want <= set(tags[k])}
+    pinned = [r for r in _pin_rows(tags) if not with_labels or r["model"] in specs]
     used = _last_used(specs)
     if by_time or sort_by == "used":
         specs = dict(sorted(specs.items(), key=lambda kv: (-(used.get(kv[0]) or 0), kv[0])))
     elif sort_by == "size":
         specs = dict(sorted(specs.items(), key=lambda kv: (-(kv[1].size or 0), kv[0])))
     if as_json:
-        click.echo(json.dumps({"models_dir": str(MODELS_DIR), "models": [
+        click.echo(json.dumps({"models_dir": str(MODELS_DIR), "pins": pinned, "models": [
             {"key": key, "backend": spec.backend, "size": spec.size,
              "last_used": used.get(key), "vision": spec.has_vision, "draft": spec.has_draft,
              "decision": spec.decision, "labels": tags[key], "path": str(spec.model_path)}
             for key, spec in specs.items()]}, indent=2))
         return
     click.echo(f"Models dir: {MODELS_DIR}")
+    if pinned:
+        click.echo("")
+        _print_pins(pinned)
     if not specs:
         click.echo(f"\n(no models labelled {', '.join(with_labels)})" if with_labels else
                    "\n(no models found — use `llmctl download <repo>` to fetch one)")
@@ -1302,6 +1314,423 @@ def profile_rm(name: str) -> None:
         raise click.UsageError(f"No profile '{name}'. Yours: "
                                + (", ".join(launch.user_profiles()) or "(none)"))
     click.echo(f"Deleted profile '{name}'.")
+
+
+# --------------------------------------------------------------- pins --
+
+def _pins() -> list[dict]:
+    """The pins; a pins.json that can't be read is said once and counts as none."""
+    try:
+        return pins_mod.load()
+    except pins_mod.PinError as e:
+        click.echo(f"warning: {e}", err=True)
+        return []
+
+
+def _pin_options(args: list[str], backend: str, *, binary: str | None = None
+                 ) -> tuple[list[str], list[tuple[str, str | None]]]:
+    """A launch's ``run`` argv (without ``--port``) as a pin holds it:
+    ``(what comes before the options, the options)``. Left out is whose run it was
+    (``--owner``, ``--dedicated``: gpuq adds both to its jobs), and
+    ``--gpu-mem`` where it does nothing. ``binary`` is the llama-server it runs
+    on, pinned when the launch leaves that to the machine's default: a build
+    that's fine today may not be tomorrow's default."""
+    ctx = run.make_context("run", list(args))
+    src = click.core.ParameterSource
+    drop = ["owner", "dedicated"] + (["gpu_mem"] if backend == LLAMA else [])
+    for name in drop:
+        ctx.set_parameter_source(name, src.DEFAULT)
+    if binary and not ctx.params["llama_bin"]:
+        ctx.params["llama_bin"] = llama_builds.name_of(binary) or binary
+        ctx.set_parameter_source("llama_bin", src.COMMANDLINE)
+    model = ctx.params["model"]
+    return [model] if model else [], _run_option_pairs(ctx)
+
+
+def _pin_args(args: list[str], backend: str, *, binary: str | None = None) -> list[str]:
+    head, options = _pin_options(args, backend, binary=binary)
+    return head + [x for flag, value in options
+                   for x in ((flag,) if value is None else (flag, value))]
+
+
+def _pin_settings(pin: dict) -> str:
+    try:
+        return pins_mod.summary(_pin_options(pin["args"], pin["backend"])[1])
+    except click.ClickException:
+        return shlex.join(pin["args"][1:])      # an option this llmctl doesn't have
+
+
+def _launch_args(spec: proc.LaunchSpec, live: proc.RunningProcess | None) -> list[str] | None:
+    """``spec``'s launch as a pin would hold it; None if it can't be one (an
+    endpoint, the gateway, or started before llmctl kept a launch's options)."""
+    if not spec.run_args or spec.backend in (GATEWAY, *backends.PROXIES):
+        return None
+    binary = None
+    if spec.backend == LLAMA and (spec.runtime or {}).get("kind") != containers.DOCKER:
+        binary = llama_builds.running(live.pid) if live else None
+        if not binary or Path(binary).name != llama_builds.BINARY:
+            try:
+                binary = llama_builds.resolve(spec.llama_bin, spec.env)
+            except llama_builds.BuildError:
+                binary = None
+    try:
+        return _pin_args(spec.run_cmd()[1:-2], spec.backend, binary=binary)   # -2: --port N
+    except click.ClickException:
+        return None
+
+
+def _launches() -> dict[str, tuple[proc.LaunchSpec, proc.RunningProcess | None, list[str]]]:
+    """What can be pinned: every model started and not stopped, running or not."""
+    live = {p.name: p for p in proc.list_running()}
+    out = {}
+    for spec in [*proc.autostart_list(), *proc.paused_list()]:
+        args = _launch_args(spec, live.get(spec.name))
+        if args is not None:
+            out[spec.name] = (spec, live.get(spec.name), args)
+    return out
+
+
+def _pin_of(args: list[str], pins: list[dict]) -> str | None:
+    """The pin that stands for a launch."""
+    for p in pins:
+        try:
+            if _pin_args(p["args"], p["backend"]) == args:
+                return p["name"]
+        except click.ClickException:
+            continue
+    return None
+
+
+def _pins_running() -> dict[str, str | None]:
+    """``{model: the pin it runs as}``."""
+    pins = _pins()
+    return {name: _pin_of(args, pins) for name, (_, _, args) in _launches().items()} \
+        if pins else {}
+
+
+def _launch_state(spec: proc.LaunchSpec, live: proc.RunningProcess | None, states: dict) -> str:
+    if live is None and spec.paused:
+        return "paused"
+    return _ps_state(states.get(spec.name), alive=live is not None)["state"] or "running"
+
+
+def _pin_rows(tags: dict[str, list[str]] | None = None) -> list[dict]:
+    """The pins as ``list --json`` gives them. ``state`` is the model's when it
+    runs as this pin, ``model_state`` the model's however it runs; null when
+    it isn't up (or paused, or crashed)."""
+    from llm_runner import supervisor
+    pins = _pins()
+    if not pins:
+        return []
+    specs, up, states = discover_models(), _launches(), supervisor.read_states()
+    rows = []
+    for p in pins:
+        key = p["args"][0] if p["args"] and not p["args"][0].startswith("-") else None
+        spec = specs.get(registry.resolve_key(key, specs)[0] or "") if key else None
+        state = None
+        if p["model"] in up:
+            launch, live, args = up[p["model"]]
+            state = _launch_state(launch, live, states)
+        rows.append({
+            "name": p["name"], "model": p["model"], "backend": p["backend"],
+            "run_args": p["args"], "settings": _pin_settings(p),
+            "vram_mib": p.get("vram_mib"), "pinned_at": p.get("pinned_at"),
+            "on_disk": spec is not None or key is None,
+            "size": spec.size if spec else None,
+            "labels": (tags or {}).get(spec.key) or labels_mod.of_spec(spec) if spec else [],
+            "state": state if state and _pin_of(args, [p]) else None,
+            "model_state": state})
+    return rows
+
+
+def _pin_state_text(row: dict) -> str:
+    if not row["on_disk"]:
+        return "not on disk"
+    if row["model_state"] and not row["state"]:
+        return f"{row['model_state']}, changed"
+    return row["state"] or "-"
+
+
+def _print_pins(rows: list[dict]) -> None:
+    cells = [(r["name"], r["model"],
+              f"{r['vram_mib'] / 1024:.1f}G" if r["vram_mib"] else "-",
+              _pin_state_text(r), r["settings"]) for r in rows]
+    head = ("PIN", "MODEL", "GPU", "STATE", "SETTINGS")
+    w = [max(len(c[i]) for c in [head, *cells]) for i in range(4)]
+    for c in [head, None, *cells]:
+        click.echo("-" * (sum(w) + 30) if c is None else
+                   "  ".join([*(f"{x:<{w[i]}}" for i, x in enumerate(c[:4])), c[4]]).rstrip())
+    if any(r["model_state"] and not r["state"] and r["on_disk"] for r in rows):
+        click.echo("changed = the model is up, but not as it was pinned.")
+
+
+def _run_pin(ctx: click.Context, pin: dict) -> None:
+    """``llmctl run`` PIN: the pin's options, then those typed with it (which win)."""
+    for name, flag in (("profile", "--profile"), ("menu", "--menu")):
+        if ctx.params[name]:
+            raise click.UsageError(f"'{pin['name']}' is a pin: it starts as it was pinned, "
+                                   f"without {flag}. Options typed with it win.")
+    model = pin["model"]
+    if pin["args"] and not pin["args"][0].startswith("-"):
+        specs = discover_models()
+        if registry.resolve_key(pin["args"][0], specs)[0] is None:
+            raise click.UsageError(f"'{pin['name']}' pins {pin['args'][0]}, which isn't on disk "
+                                   f"any more. `llmctl unpin {pin['name']}` removes the pin.")
+    live = proc.find(model)
+    if live and not ctx.params["estimate"]:
+        as_pin = _pins_running().get(model) == pin["name"]
+        raise click.ClickException(
+            f"{model} is already running on port {live.port}"
+            + (f", as '{pin['name']}'." if as_pin else
+               f", but not as '{pin['name']}'."
+               + (f" It belongs to {live.owner}." if live.owner else "")
+               + f" Stop it first: llmctl stop {model}"))
+    sub = run.make_context("run", [*pin["args"], *_run_option_args(ctx)], parent=ctx)
+    for name in ("port", "wait", "as_json", "force", "estimate"):
+        sub.params[name] = ctx.params[name]
+        sub.set_parameter_source(name, ctx.get_parameter_source(name))
+    sub.params["menu"] = False
+    ctx.meta["llmctl.pin"] = pin["name"]
+    with sub:
+        return run.invoke(sub)
+
+
+def _pin_name_problem(name: str, pins: list[dict], *, replace: bool) -> str | None:
+    """Why ``name`` can't name a pin; None if it can."""
+    if not pins_mod.NAME.fullmatch(name):
+        return "A pin's name is letters, digits, '.', '_' and '-'."
+    specs = discover_models()
+    if registry.resolve_key(name, specs)[0] is not None:
+        return f"'{name}' is a model; pick another name."
+    if name in labels_mod.known([]) or any(name in labels_mod.of_spec(x) for x in specs.values()):
+        return f"'{name}' is a label (`llmctl run {name}`); pick another name."
+    if not replace and any(p["name"] == name for p in pins):
+        return f"There is already a pin '{name}'."
+    return None
+
+
+def _pin_launch(name: str, model: str) -> None:
+    """Pin how ``model`` is up now, as ``name`` (replacing that pin)."""
+    from llm_runner import gpu
+    spec, live, args = _launches()[model]
+    old = next((p for p in pins_mod.load() if p["name"] == name), None)
+    vram = None
+    if live and (spec.runtime or {}).get("kind") != containers.DOCKER:
+        vram = gpu.tree_mib([live.pid], gpu.process_mib()).get(live.pid)
+    if vram is None and old and old["args"] == args:
+        vram = old.get("vram_mib")
+    pins_mod.put({"name": name, "model": model, "backend": spec.backend, "args": args,
+                  "vram_mib": vram, "pinned_at": time.time()})
+    pin = pins_mod.find(name)
+    click.echo(f"{'Updated' if old else 'Pinned'} '{name}': {model}, {_pin_settings(pin)}"
+               + (f" ({vram / 1024:.1f} GiB on the GPU)" if vram else ""))
+    click.echo(f"Start it with: llmctl run {name}")
+
+
+def _questionary():
+    try:
+        import questionary
+    except ImportError as e:
+        raise click.UsageError("questionary not installed. Use `llmctl pin MODEL NAME` and "
+                               "`llmctl unpin NAME`.") from e
+    return questionary
+
+
+def _asked(question):
+    answer = question.ask()
+    if answer is None:
+        raise click.Abort()
+    return answer
+
+
+def _ask_pin_name(prompt: str, default: str = "", *, taken: str = "confirm") -> str | None:
+    """A pin's name; None when it's another pin's and shouldn't be replaced."""
+    q, pins = _questionary(), pins_mod.load()
+    ok = taken == "confirm"
+    name = _asked(q.text(prompt, default=default, validate=lambda x: _pin_name_problem(
+        x.strip(), pins, replace=ok) or True)).strip()
+    if ok and any(p["name"] == name for p in pins) and not _asked(
+            q.confirm(f"Replace the pin '{name}'?", default=False)):
+        return None
+    return name
+
+
+def _pin_menu(ctx: click.Context) -> None:
+    """A bare ``llmctl pin``: pin what's up, and start, change or drop pins."""
+    q = _questionary()
+    cursor = None
+    while True:
+        rows, up = _pin_rows(), _launches()
+        if not rows and not up:
+            click.echo("Nothing is running, and nothing is pinned. Start a model with "
+                       "`llmctl run`, then pin it.")
+            return
+        from llm_runner import supervisor
+        states, choices = supervisor.read_states(), []
+        pins = pins_mod.load()
+        as_pin = {m: _pin_of(args, pins) for m, (_, _, args) in up.items()}
+        w = max(len(x) for x in [*up, *(r["name"] for r in rows)])
+        if up:
+            choices.append(q.Separator("Pin a model as it runs now"))
+        for m, (spec, live, args) in up.items():
+            settings = _pin_settings({"args": args, "backend": spec.backend})
+            choices.append(q.Choice(
+                f"＋ {m:<{w}}  {_launch_state(spec, live, states):<10}  {settings}"
+                + (f"  (pinned as '{as_pin[m]}')" if as_pin[m] else ""), value=("new", m)))
+        if rows:
+            choices.append(q.Separator("Your pins"))
+        for r in rows:
+            choices.append(q.Choice(
+                f"  {r['name']:<{w}}  {_pin_state_text(r):<10}  {r['model']}: {r['settings']}",
+                value=("pin", r["name"])))
+        choices += [q.Separator(" "), q.Choice("  Done", value=("done", ""))]
+        kind, what = _asked(q.select(
+            "Pins", choices=choices, use_shortcuts=False, instruction=" ",
+            default=next((c for c in choices if getattr(c, "value", None) == cursor), None)))
+        if kind == "done":
+            return
+        cursor = (kind, what)
+        if kind == "new":
+            name = _ask_pin_name("Name for the pin:", as_pin[what] or "")
+            if name is not None:
+                _pin_launch(name, what)
+                cursor = ("pin", name)
+            continue
+        row = next(r for r in rows if r["name"] == what)
+        done, cursor = _pin_submenu(ctx, row, rows, can_update=(
+            row["model"] in up and not row["state"]))
+        if done:
+            return
+
+
+def _pin_submenu(ctx: click.Context, row: dict, rows: list[dict], *,
+                 can_update: bool) -> tuple[bool, tuple[str, str]]:
+    """One pin's actions: ``(whether the menu is done, where its cursor goes)``."""
+    q, name = _questionary(), row["name"]
+    while True:
+        at = [r["name"] for r in pins_mod.load()].index(name)
+        choices = []
+        if row["on_disk"] and not (row["model_state"] and proc.find(row["model"])):
+            choices.append(q.Choice("▶ Start", value="start"))
+        if can_update:
+            choices.append(q.Choice("↻ Update to how it runs now", value="update"))
+        choices.append(q.Choice("✎ Rename", value="rename"))
+        if at > 0:
+            choices.append(q.Choice("↑ Move up", value=-1))
+        if at < len(rows) - 1:
+            choices.append(q.Choice("↓ Move down", value=1))
+        choices += [q.Choice("✕ Unpin", value="unpin"), q.Choice("← Back", value="back")]
+        title = f"{name}  ({at + 1} of {len(rows)}: {row['model']}, {row['settings']})"
+        picked = _asked(q.select(title, choices=choices, use_shortcuts=False, instruction=" "))
+        if picked == "start":
+            _start_pin(ctx, name)
+            return True, ("pin", name)
+        if picked == "update":
+            _pin_launch(name, row["model"])
+            return False, ("pin", name)
+        if picked == "rename":
+            new = _ask_pin_name("New name:", name, taken="refuse")
+            if new and new != name:
+                pins_mod.rename(name, new)
+                return False, ("pin", new)
+            continue
+        if picked in (-1, 1):
+            pins_mod.move(name, picked)
+            continue
+        if picked == "unpin" and _asked(q.confirm(f"Remove the pin '{name}'? (The model stays.)",
+                                                  default=False)):
+            pins_mod.remove(name)
+            click.echo(f"Unpinned '{name}'.")
+        elif picked == "unpin":
+            continue
+        return False, ("pin", name)
+
+
+def _start_pin(ctx: click.Context, name: str) -> None:
+    sub = run.make_context("run", [name, "--no-menu"], parent=ctx)
+    with sub:
+        run.invoke(sub)
+
+
+@cli.command("pin")
+@click.argument("model", required=False)
+@click.argument("name", required=False)
+@click.option("--replace", is_flag=True, help="Replace the pin of that name, without asking.")
+@click.pass_context
+def pin_cmd(ctx: click.Context, model: str | None, name: str | None, replace: bool) -> None:
+    """Keep how MODEL runs now as a pin called NAME.
+
+    `llmctl run NAME` starts it again the same way: every option it was started
+    with, on the same llama.cpp build. `llmctl list` shows the pins first. Its
+    API name doesn't change: clients keep asking for MODEL.
+
+    MODEL is the name or PID of a running (or paused) model. Without NAME you're
+    asked for one. A bare `llmctl pin` opens a menu to pin what's running, and to
+    start, rename, reorder or remove pins; away from a terminal it lists them.
+    """
+    try:
+        if model is None:
+            if replace:
+                raise click.UsageError("--replace needs MODEL and NAME.")
+            if _interactive():
+                return _pin_menu(ctx)
+            rows = _pin_rows()
+            return _print_pins(rows) if rows else click.echo(
+                "No pins. `llmctl pin MODEL NAME` pins how a model runs now.")
+        live, up = proc.find(model), _launches()
+        key = live.name if live else model
+        if key not in up:
+            if live and live.backend in (GATEWAY, *backends.PROXIES):
+                raise click.UsageError(f"{key} is an endpoint: pin the model it serves, and "
+                                       "it starts with it.")
+            if live or proc.autostart_find(key):
+                raise click.UsageError(f"llmctl doesn't know the options {key} was started with. "
+                                       "Stop it, start it with `llmctl run`, and pin that.")
+            raise click.UsageError(
+                f"'{model}' isn't running. Start it the way you want it, then pin it."
+                + (f" Running now: {', '.join(up)}." if up else ""))
+        if name is None:
+            if not _interactive():
+                raise click.UsageError(f"Name the pin: llmctl pin {key} NAME")
+            name = _ask_pin_name("Name for the pin:")
+            if name is None:
+                raise click.Abort()
+        else:
+            ask = _interactive() and not replace
+            problem = _pin_name_problem(name, pins_mod.load(), replace=replace or ask)
+            if problem:
+                raise click.UsageError(problem + (
+                    " --replace replaces it." if pins_mod.find(name) else ""))
+            if ask and pins_mod.find(name) and not click.confirm(
+                    f"Replace the pin '{name}'?", default=False):
+                raise click.Abort()
+        _pin_launch(name, key)
+    except pins_mod.PinError as e:
+        raise click.ClickException(str(e)) from e
+
+
+@cli.command("unpin")
+@click.argument("name", required=False)
+def unpin_cmd(name: str | None) -> None:
+    """Remove the pin called NAME. The model itself stays."""
+    try:
+        pins = pins_mod.load()
+        if name is None:
+            if not pins:
+                raise click.UsageError("No pins.")
+            if not _interactive():
+                raise click.UsageError("Name the pin: " + ", ".join(p["name"] for p in pins))
+            q = _questionary()
+            w = max(len(p["name"]) for p in pins)
+            name = _asked(q.select("Select a pin to remove:", use_shortcuts=False, choices=[
+                q.Choice(f"{p['name']:<{w}}  {p['model']}: {_pin_settings(p)}", value=p["name"])
+                for p in pins]))
+        if not pins_mod.remove(name):
+            raise click.UsageError(f"No pin '{name}'. Yours: "
+                                   + (", ".join(p["name"] for p in pins) or "(none)"))
+        click.echo(f"Unpinned '{name}'.")
+    except pins_mod.PinError as e:
+        raise click.ClickException(str(e)) from e
 
 
 # ------------------------------------------------------- llama builds --
@@ -1907,8 +2336,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     Runtime, or on Triton with --backend triton, and answer Triton's HTTP API
     (/v2/models/NAME/infer). Use --ft <path> to bypass the registry.
 
-    MODEL can also be a label (`llmctl run image`): you pick one of the models
-    labelled so, or it starts the only one. `llmctl label` lists the labels.
+    MODEL can also be a pin (`llmctl pin`), which starts as it was pinned, with
+    any options typed here on top; or a label (`llmctl run image`): you pick one
+    of the models labelled so, or it starts the only one. `llmctl label` lists
+    the labels.
     """
     if as_json and "run_json_out" not in ctx.meta:
         # Messages (here, in the menu and in helpers) go to stderr; stdout
@@ -1950,8 +2381,16 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                 "or use --ft <path> to point at a GGUF directly."
             )
         picked = not model
+        # A pin starts here again as its model, with its options.
+        pins = {} if "llmctl.pin" in ctx.meta else {p["name"]: p for p in _pins()}
         if picked:
-            model = _pick_model_interactively(specs)
+            model, pin = _pick_model_or_pin_interactively(specs, pins)
+        else:
+            pin = pins.get(model) if model not in specs else None
+        if pin is not None:
+            return _run_pin(ctx, pin)
+        if picked:
+            pass
         elif model not in specs and registry.resolve_key(model, specs)[0] is None \
                 and labels_mod.NAME.fullmatch(model):
             # A label: pick one of its models (the only one, without asking).
@@ -2408,6 +2847,10 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
             # A container's engine isn't a child of the `docker run` llmctl knows.
             docker = (r.get("runtime") or {}).get("kind") == containers.DOCKER
             r["vram_mib"] = None if not r["pid"] or docker else vram.get(r["pid"])
+        # The pin it runs as: started with the same options, by name or not.
+        as_pin = _pins_running()
+        for r in rows:
+            r["pin"] = as_pin.get(r["name"])
         click.echo(json.dumps({"models": rows, "gpus": [g.as_dict() for g in gpu.gpus()]},
                               indent=2))
         return
@@ -4810,6 +5253,14 @@ def _pick_paused_interactively(paused: list[proc.LaunchSpec]) -> proc.LaunchSpec
     return selected
 
 
+def _model_title(key: str, spec: ModelSpec, key_w: int) -> str:
+    return (f"{key:<{key_w}}  {spec.backend:<5}  "
+            f"{_fmt_size(spec.size).strip():>8}  "
+            f"{'[vision]' if spec.has_vision else '        '}  "
+            f"{'[mtp]' if spec.has_draft else '     '}  "
+            f"{'[decision]' if spec.decision else ''}")
+
+
 def _pick_model_interactively(specs: dict[str, ModelSpec],
                               prompt: str = "Select a model to run:") -> str:
     try:
@@ -4819,17 +5270,8 @@ def _pick_model_interactively(specs: dict[str, ModelSpec],
             "questionary not installed. Pass a MODEL key explicitly, or reinstall."
         ) from e
     key_w = max(len(k) for k in specs)
-    choices = [
-        questionary.Choice(
-            title=f"{key:<{key_w}}  {spec.backend:<5}  "
-                  f"{_fmt_size(spec.size).strip():>8}  "
-                  f"{'[vision]' if spec.has_vision else '        '}  "
-                  f"{'[mtp]' if spec.has_draft else '     '}  "
-                  f"{'[decision]' if spec.decision else ''}",
-            value=key,
-        )
-        for key, spec in specs.items()
-    ]
+    choices = [questionary.Choice(title=_model_title(key, spec, key_w), value=key)
+               for key, spec in specs.items()]
     selected = questionary.select(
         prompt,
         choices=choices,
@@ -4838,6 +5280,28 @@ def _pick_model_interactively(specs: dict[str, ModelSpec],
     if selected is None:
         raise click.Abort()
     return selected
+
+
+def _pick_model_or_pin_interactively(specs: dict[str, ModelSpec], pins: dict[str, dict]
+                                     ) -> tuple[str | None, dict | None]:
+    """The picker of a bare ``llmctl run``: ``(model key, None)`` or ``(None, pin)``."""
+    if not pins:
+        return _pick_model_interactively(specs), None
+    import questionary
+    key_w = max(len(x) for x in [*specs, *pins])
+    choices = [questionary.Separator("Pins")]
+    choices += [questionary.Choice(
+        f"{name:<{key_w}}  {p['model']}: {_pin_settings(p)}", value=("pin", name))
+        for name, p in pins.items()]
+    choices.append(questionary.Separator("Models"))
+    choices += [questionary.Choice(_model_title(k, s, key_w), value=("model", k))
+                for k, s in specs.items()]
+    selected = questionary.select("Select a model to run:", choices=choices,
+                                  use_shortcuts=False).ask()
+    if selected is None:
+        raise click.Abort()
+    kind, name = selected
+    return (None, pins[name]) if kind == "pin" else (name, None)
 
 
 def _derive_subdir(repo_id: str) -> str:
@@ -6344,6 +6808,9 @@ def rm(model: str | None, yes: bool) -> None:
             proc.autostart_remove(s.name)
             click.echo(f"Removed {s.name} from the autostart manifest.")
     click.echo(f"Deleted {model}.")
+    orphans = [p["name"] for p in _pins() if p["model"] == model]
+    if orphans:
+        click.echo(f"Still pinned: {', '.join(orphans)} (`llmctl unpin NAME` removes a pin).")
 
 
 def _document_node_option() -> None:

@@ -52,11 +52,18 @@ against it.
   `build_on_restart` (the build a restart would run, when it differs; else
   null). Non-llama rows have nulls. Since 1.29 `placement`: for a running
   llama model `{gpu_pct, cpu_mib}` (the share of its weights on the GPU, and
-  the MiB in system RAM from `--cpu-moe` or `--n-gpu-layers`), else null.
+  the MiB in system RAM from `--cpu-moe` or `--n-gpu-layers`), else null. Since
+  1.41 `pin`: the pin a model runs as, or null.
 - (since 1.18) `llmctl list --json` prints `{"models_dir", "models": [...]}`,
   each with `key`, `backend`, `size` (bytes), `last_used` (epoch seconds or
   null), `vision`, `draft`, `decision` and `path`, in the order `--sort` asks.
-  Since 1.19 also `labels`.
+  Since 1.19 also `labels`. Since 1.41 the object has `pins`, in their own
+  order: each with `name` (what `llmctl run` takes), `model` (the name it runs
+  under), `backend`, `run_args`, `settings` (one line for people), `vram_mib`
+  (when it was pinned, or null), `pinned_at`, `on_disk`, `size`, `labels`,
+  `state` (the model's, as in `ps --json`, when it runs as this pin, else null)
+  and `model_state` (the model's however it runs, else null). In both, a
+  running model the supervisor hasn't seen yet is `running`.
 - (since 1.19) Labels: the names llmctl detects (`chat`, `vision`,
   `reasoning`, `tools`, `ocr`, `embed`, `rerank`, `image`, `decide`, `cv`)
   keep their meaning; how they're detected may improve. A request's `model`
@@ -218,7 +225,7 @@ that bumps the protocol version and is a major release.
   never contain prompt or reply text.
 - State files under the state directory (`running.json`, `autostart.json`,
   `usage.json` (1.17), `label-cache.json` (1.19),
-  `profiles.json`, `images.json`, `supervisor.json`, `events.jsonl`,
+  `profiles.json`, `pins.json` (1.41), `images.json`, `supervisor.json`, `events.jsonl`,
   `holds.json`, `cache/`, `evals/` (1.32)) and `config.json`. Use `llmctl ps --json` and `llmctl events
   --json`. Use the commands that manage
   them.

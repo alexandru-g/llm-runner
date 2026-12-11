@@ -65,10 +65,10 @@ ALLOWED = {
     ("label", "delete"), ("label", "edit"), ("label", "list"), ("label", "prefer"),
     ("label", "reset"), ("label", "rm"), ("label", "show"), ("llama",), ("llama", "list"),
     ("list",), ("logs",), ("ocr", "profiles"), ("ocr", "spec"), ("ocr", "start"),
-    ("pause",), ("profile",),
+    ("pause",), ("pin",), ("profile",),
     ("profile", "list"), ("profile", "rm"), ("ps",), ("registry", "status"),
     ("restart",), ("restore",), ("resume",), ("rm",), ("run",), ("show",),
-    ("speedtest",), ("stop",), ("update",), ("verify",), ("version",),
+    ("speedtest",), ("stop",), ("unpin",), ("update",), ("verify",), ("version",),
 }
 # Options that would run any program, or write anywhere, on the node.
 FORBIDDEN = {"extra": "-X/--extra", "env_pairs": "-E/--env", "ft_path": "--ft",
