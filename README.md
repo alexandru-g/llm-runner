@@ -79,7 +79,7 @@ the version found on this host and the one this llmctl was tested with:
 $ llmctl setup
 BACKEND  STATE     VERSION              TESTED   WHERE
 llama    found     b11805 (2c54a5ed2)   -        /home/alex/.local/bin/llama-server
-vllm     ok        0.29.0               0.29.0   /home/alex/.local/bin/vllm
+vllm     ok        0.35.0               0.35.0   /home/alex/.local/bin/vllm
 sglang   missing   -                    0.5.22   -   [llmctl setup sglang]
 omni     ok        0.30.0               0.30.0   /home/alex/.venvs/vllm-omni/bin/vllm
 decider  found     -                    -        /fast/ml/jev/decider
@@ -258,7 +258,7 @@ which can be newer than the vLLM release was built against. vLLM 0.29 needs
 imports), so pin it there; `uv tool upgrade` keeps a `--with` pin:
 
 ```bash
-uv tool install --python 3.12 --torch-backend auto vllm==0.29.0 --with transformers==5.16.1
+uv tool install --python 3.12 --torch-backend auto vllm==0.35.0 --with transformers==5.25.1
 ```
 
 SGLang pins two pre-release dependencies, which uv only installs when they
@@ -584,7 +584,8 @@ flux.1-dev              31G   never       image                               fl
 ```
 
 `llmctl list --label vision` lists only the models with that label (repeat
-`--label` to need several). See [Labels](#labels).
+`--label` to need several). See [Labels](#labels). Your [pins](#pin-a-model-as-it-runs-now) come before the
+models.
 
 **LAST USED** is the later of a model's last request through this machine's
 gateway and its last start by `llmctl run`. A request that another node's
@@ -1201,6 +1202,43 @@ supervisor or brought back at boot, its port isn't handed to another `run`,
 and the gateway answers 503 `model_unavailable` for it. A decision endpoint
 attached to it is paused and resumed with it. `llmctl stop NAME` forgets a
 paused model.
+
+### Pin a model as it runs now
+
+When a model runs just the way you want it, pin it:
+
+```bash
+llmctl pin qwen4-35b-a3b-ud-iq4_xs qwen-fast   # how it runs now, as "qwen-fast"
+llmctl run qwen-fast                           # start it again, exactly so
+llmctl pin                                     # menu: pin what runs; start, rename, move or remove pins
+llmctl unpin qwen-fast
+```
+
+`llmctl list` shows your pins first, and so does the picker of a bare `llmctl
+run`:
+
+```
+PIN        MODEL                            GPU    STATE  SETTINGS
+qwen-fast  qwen4-35b-a3b-ud-iq4_xs          23.1G  ready  80k, llama.cpp b12977, MTP, drafts 2, 1 slot
+docling    granite-docling-v2-2b-text-q8_0  4.8G   -      32k, llama.cpp ocr, --special, 1 slot
+```
+
+- A pin keeps every option the model was started with, `-X` and `--llama-bin`
+  included, and the llama.cpp build it runs on even when that's just the
+  machine's default. (A profile keeps the launch menu's rows, and applies to any
+  model.) It doesn't keep the port, `--owner`, `--dedicated` or `--force`.
+- It doesn't follow the model: options typed with it (`llmctl run qwen-fast -c
+  32768`) are for that start only. To change a pin, pin again under its name
+  (`--replace`), or pick Update in the menu.
+- The name is for starting it. Its API name stays the model's, so clients don't
+  notice which pin runs.
+- Nothing is stopped to make room. A pin whose model already runs doesn't start;
+  stop that one first. STATE `ready, changed` means the model is up, but not as
+  this pin.
+- GPU is what the model used when it was pinned (`-` on a Jetson or in a
+  container, which don't say).
+- Pins belong to one machine (`pins.json` in the state dir); `--node` reaches
+  another's.
 
 ### Re-run a model with its last arguments
 
@@ -1941,7 +1979,7 @@ exemption (no key needed from the local network) never applies to control.
 Calls from the machine itself (loopback) are always let in once control is on.
 
 What runs remotely: `run` (`start`), `stop`, `ps`, `list`, `chat`,
-`speedtest`, `download`, `update`, `rm`, `restart`, `pause`, `resume`,
+`speedtest`, `download`, `update`, `rm`, `restart`, `pause`, `resume`, `pin`, `unpin`,
 `restore`, `logs`, `events`, `apply`, `decide`, `ocr`, `show`, `verify`, `profile`,
 `autostart list|status`, `registry status` and `version`. What doesn't: set-up
 of the machine (`config`, `gateway`, `registry set|serve|token|clear`, `node`,
