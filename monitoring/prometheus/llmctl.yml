@@ -1,0 +1,26 @@
+# Scrape jobs for the llmctl cluster: add them under `scrape_configs:` in
+# prometheus.yml (or vmagent's). From the local networks no token is needed;
+# from outside, make one with `llmctl gateway metrics-token` and add
+# `bearer_token_file:` to each job and each http_sd_configs entry.
+#
+# `pc` is ws's LAN name. The dashboard (grafana/llmctl.json) expects these
+# job names only loosely: it selects by the `node` and `model` labels.
+
+  - job_name: llmctl
+    # The gateways' own metrics: calls, errors, latency, model states.
+    scrape_interval: 5s
+    static_configs:
+      - targets: ['lab:9000', 'pc:9000', 'orin:9000']
+
+  - job_name: llmctl-engines
+    # Each running engine (llama-server, vLLM, SGLang) through its gateway,
+    # found by /metrics/sd: models that start or stop are picked up by
+    # themselves.
+    scrape_interval: 5s
+    http_sd_configs:
+      - url: http://lab:9000/metrics/sd
+        refresh_interval: 30s
+      - url: http://pc:9000/metrics/sd
+        refresh_interval: 30s
+      - url: http://orin:9000/metrics/sd
+        refresh_interval: 30s
