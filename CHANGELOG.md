@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.43.0] - 2026-12-14
+
 ### Added
 
 - GPU metrics on every gateway's `/metrics`: memory total and used, busy
