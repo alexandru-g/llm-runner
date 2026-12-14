@@ -6,7 +6,8 @@ It reads what the gateways serve (README, "Monitoring and operations"): the
 gateway's own llmctl_* metrics, and each engine's metrics re-exported under
 /metrics/backends/<model> with `model`, `node` and `backend` labels.
 llama-server (llamacpp:*) and vLLM (vllm:*) are both drawn; a panel shows
-whichever the selected models have. The scrape config is in
+whichever the selected models have. The GPU section needs llmctl 1.43+
+(llmctl_gpu_*). The scrape config is in
 monitoring/prometheus/llmctl.yml.
 """
 import json
@@ -189,6 +190,41 @@ panels += [
            0, y, unit="percentunit", fill=0),
     series("Draft acceptance by model", [target(accept(SLOW, "node, model"), "{{model}} @ {{node}}")],
            12, y, unit="percentunit", fill=0),
+]
+y += 8
+
+panels.append(row("GPUs", y)); y += 1
+G = '{node=~"$node"}'
+GL = "{{node}} gpu {{gpu}}"
+dashed = {"matcher": {"id": "byRegexp", "options": "^limit.*|^total.*"},
+          "properties": [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}},
+                         {"id": "custom.fillOpacity", "value": 0}]}
+panels += [
+    series("Power draw",
+           [target(f"llmctl_gpu_power_watts{G}", GL, "A"),
+            target(f"llmctl_gpu_power_limit_watts{G}", "limit " + GL, "B")],
+           0, y, unit="watt", overrides=[dashed],
+           desc="A Jetson reports its GPU+SoC rail and no limit."),
+    series("GPU busy", [target(f"llmctl_gpu_utilization_ratio{G}", GL)],
+           12, y, unit="percentunit"),
+]
+y += 8
+panels += [
+    series("GPU memory",
+           [target(f"llmctl_gpu_memory_used_bytes{G}", "used " + GL, "A"),
+            target(f"llmctl_gpu_memory_total_bytes{G}", "total " + GL, "B")],
+           0, y, unit="bytes", overrides=[dashed],
+           desc="A Jetson shares the machine's memory: used = MemTotal - MemAvailable."),
+    series("GPU memory by model",
+           [target(f"llmctl_model_gpu_memory_bytes{F}", "{{model}} @ {{node}}")],
+           12, y, unit="bytes", stack=True,
+           desc="Each model's processes, as in `llmctl ps --json`. None on a Jetson."),
+]
+y += 8
+panels += [
+    series("Temperature", [target(f"llmctl_gpu_temperature_celsius{G}", GL)],
+           0, y, unit="celsius", fill=0),
+    series("Core clock", [target(f"llmctl_gpu_clock_hertz{G}", GL)], 12, y, unit="hertz", fill=0),
 ]
 y += 8
 

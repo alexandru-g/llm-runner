@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- GPU metrics on every gateway's `/metrics`: memory total and used, busy
+  share, power draw and limit, temperature and core clock of each GPU
+  (`llmctl_gpu_*`), and each local model's GPU memory
+  (`llmctl_model_gpu_memory_bytes`). A Jetson reports its GPU load, GPU+SoC
+  power rail and temperature from sysfs.
+- `monitoring/`: a Grafana dashboard (engine speed, prompt cache, drafts,
+  gateway calls and latency, model states, GPUs) and the Prometheus scrape
+  jobs for the cluster.
+
 ## [1.42.0] - 2026-12-11
 
 ### Added

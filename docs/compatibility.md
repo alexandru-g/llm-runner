@@ -153,6 +153,7 @@ against it.
   `/metrics/backends/<model>`, the `llmctl_*` metric names, types and
   labels listed in the README ("Monitoring and operations"). New metrics
   and label values may appear; the engines' own metrics are theirs.
+  Since 1.43 the `llmctl_gpu_*` gauges and `llmctl_model_gpu_memory_bytes`.
 - In `GET /v1/models`, each model's `llmctl` object: `backend`, `api`,
   `port`, `path_prefix`, `status` (`ready`, `loading`, `down`, since 1.2
   `restarting`, `crashed`, and since 1.32 `evaluating`: `llmctl eval` holds it), `restarts` (1.2), `group`, `model_path`, `runtime`,

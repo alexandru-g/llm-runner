@@ -905,7 +905,7 @@
     {
       "id": 16,
       "type": "row",
-      "title": "Gateway",
+      "title": "GPUs",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -918,6 +918,425 @@
     {
       "id": 17,
       "type": "timeseries",
+      "title": "Power draw",
+      "description": "A Jetson reports its GPU+SoC rail and no limit.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_power_watts{node=~\"$node\"}",
+          "legendFormat": "{{node}} gpu {{gpu}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_power_limit_watts{node=~\"$node\"}",
+          "legendFormat": "limit {{node}} gpu {{gpu}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "watt",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^limit.*|^total.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "GPU busy",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 41,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_utilization_ratio{node=~\"$node\"}",
+          "legendFormat": "{{node}} gpu {{gpu}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "GPU memory",
+      "description": "A Jetson shares the machine's memory: used = MemTotal - MemAvailable.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 49,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_memory_used_bytes{node=~\"$node\"}",
+          "legendFormat": "used {{node}} gpu {{gpu}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_memory_total_bytes{node=~\"$node\"}",
+          "legendFormat": "total {{node}} gpu {{gpu}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^limit.*|^total.*"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "GPU memory by model",
+      "description": "Each model's processes, as in `llmctl ps --json`. None on a Jetson.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 49,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_model_gpu_memory_bytes{node=~\"$node\", model=~\"$model\"}",
+          "legendFormat": "{{model}} @ {{node}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Temperature",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 57,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_temperature_celsius{node=~\"$node\"}",
+          "legendFormat": "{{node}} gpu {{gpu}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "celsius",
+          "custom": {
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Core clock",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 57,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "llmctl_gpu_clock_hertz{node=~\"$node\"}",
+          "legendFormat": "{{node}} gpu {{gpu}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "hertz",
+          "custom": {
+            "fillOpacity": 0,
+            "lineWidth": 2,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 23,
+      "type": "row",
+      "title": "Gateway",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 65,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
       "title": "Requests/s by model and status",
       "description": "Counted by the gateway the client called (lab, ws or orin), once.",
       "datasource": {
@@ -926,7 +1345,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 41,
+        "y": 66,
         "w": 12,
         "h": 8
       },
@@ -973,7 +1392,7 @@
       }
     },
     {
-      "id": 18,
+      "id": 25,
       "type": "timeseries",
       "title": "Errors/s by code",
       "description": "",
@@ -983,7 +1402,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 41,
+        "y": 66,
         "w": 12,
         "h": 8
       },
@@ -1030,7 +1449,7 @@
       }
     },
     {
-      "id": 19,
+      "id": 26,
       "type": "timeseries",
       "title": "Time to first token (streamed calls)",
       "description": "",
@@ -1040,7 +1459,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 49,
+        "y": 74,
         "w": 12,
         "h": 8
       },
@@ -1096,7 +1515,7 @@
       }
     },
     {
-      "id": 20,
+      "id": 27,
       "type": "timeseries",
       "title": "Request duration",
       "description": "",
@@ -1106,7 +1525,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 49,
+        "y": 74,
         "w": 12,
         "h": 8
       },
@@ -1162,7 +1581,7 @@
       }
     },
     {
-      "id": 21,
+      "id": 28,
       "type": "timeseries",
       "title": "In flight and queued in the gateway",
       "description": "",
@@ -1172,7 +1591,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 57,
+        "y": 82,
         "w": 12,
         "h": 8
       },
@@ -1228,7 +1647,7 @@
       }
     },
     {
-      "id": 22,
+      "id": 29,
       "type": "timeseries",
       "title": "Tokens per minute (from replies' usage)",
       "description": "Streams count only with stream_options.include_usage.",
@@ -1238,7 +1657,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 57,
+        "y": 82,
         "w": 12,
         "h": 8
       },
@@ -1285,20 +1704,20 @@
       }
     },
     {
-      "id": 23,
+      "id": 30,
       "type": "row",
       "title": "Cluster",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 65,
+        "y": 90,
         "w": 24,
         "h": 1
       },
       "panels": []
     },
     {
-      "id": 24,
+      "id": 31,
       "type": "table",
       "title": "Models",
       "description": "",
@@ -1308,7 +1727,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 66,
+        "y": 91,
         "w": 12,
         "h": 8
       },
@@ -1361,7 +1780,7 @@
       }
     },
     {
-      "id": 25,
+      "id": 32,
       "type": "table",
       "title": "Nodes",
       "description": "Nodes in the cluster view (lab's registry) and their llmctl version.",
@@ -1371,7 +1790,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 66,
+        "y": 91,
         "w": 6,
         "h": 8
       },
@@ -1422,7 +1841,7 @@
       }
     },
     {
-      "id": 26,
+      "id": 33,
       "type": "stat",
       "title": "Restarts (time range)",
       "description": "Supervisor restarts of crashed models.",
@@ -1432,7 +1851,7 @@
       },
       "gridPos": {
         "x": 18,
-        "y": 66,
+        "y": 91,
         "w": 6,
         "h": 4
       },
@@ -1471,7 +1890,7 @@
       }
     },
     {
-      "id": 27,
+      "id": 34,
       "type": "stat",
       "title": "Spills + failovers (time range)",
       "description": "Calls handed to another node because the first was busy or down.",
@@ -1481,7 +1900,7 @@
       },
       "gridPos": {
         "x": 18,
-        "y": 70,
+        "y": 95,
         "w": 6,
         "h": 4
       },

@@ -54,6 +54,7 @@ from llm_runner import __version__
 from llm_runner import auth
 from llm_runner import backends
 from llm_runner import config as config_mod
+from llm_runner import gpu as gpu_mod
 from llm_runner import labels as labels_mod
 from llm_runner import logs
 from llm_runner import metrics as metrics_mod
@@ -656,6 +657,22 @@ def _answers_as(url: str, node: str, timeout: float = 1.0) -> bool:
         return False
 
 
+_MIB = 1024 * 1024
+_GPU_TTL = 2.0      # s: one GPU reading serves every gauge of a scrape
+# (metric, help, gpu.Reading field, factor to the metric's unit)
+_GPU_GAUGES = (
+    ("llmctl_gpu_memory_total_bytes", "GPU memory (a Jetson: the machine's memory).",
+     "total_mib", _MIB),
+    ("llmctl_gpu_memory_used_bytes", "GPU memory in use (a Jetson: MemTotal - MemAvailable).",
+     "used_mib", _MIB),
+    ("llmctl_gpu_utilization_ratio", "Share of time the GPU was busy, 0..1.", "utilization", 1),
+    ("llmctl_gpu_power_watts", "Power draw (a Jetson: the GPU+SoC rail).", "power_w", 1),
+    ("llmctl_gpu_power_limit_watts", "Power limit (none on a Jetson).", "power_limit_w", 1),
+    ("llmctl_gpu_temperature_celsius", "GPU temperature.", "temperature_c", 1),
+    ("llmctl_gpu_clock_hertz", "GPU core (SM) clock.", "clock_mhz", 1e6),
+)
+
+
 class GatewayMetrics:
     """What ``/metrics`` reports. Calls are counted by the gateway the client
     called (a call another gateway hands on is not counted again where it
@@ -700,6 +717,41 @@ class GatewayMetrics:
         r.gauge("llmctl_build_info", "The llmctl version.", ("version", "node"),
                 collect=lambda: [({"version": __version__, "node": gw.node}, 1)])
         self._seen_nodes: set[str] = set()
+        # This machine's GPUs, read once per scrape (every gauge shares it).
+        self.read_gpus: Callable[[], list] = gpu_mod.readings
+        self.process_mib: Callable[[], dict | None] = gpu_mod.process_mib
+        self._gpu_lock = threading.Lock()
+        self._gpu_at, self._gpu = 0.0, ([], {})
+        for name, help_, attr, scale in _GPU_GAUGES:
+            r.gauge(name, help_, ("node", "gpu", "name"), collect=self._gpu_gauge(attr, scale))
+        r.gauge("llmctl_model_gpu_memory_bytes",
+                "GPU memory of each local model's processes (not on a Jetson, "
+                "not for container runtimes).", ("model", "node", "backend"),
+                collect=self._model_gpu_memory)
+
+    def _gpu_snapshot(self) -> tuple[list, dict]:
+        with self._gpu_lock:
+            if time.monotonic() - self._gpu_at > _GPU_TTL:
+                models = [m for m in self.gw.local.models()
+                          if m.pid and m.runtime[0] != "docker"]
+                per_pid = self.process_mib() if models else None
+                vram = gpu_mod.tree_mib([m.pid for m in models], per_pid)
+                self._gpu = (self.read_gpus(),
+                             {m: vram[m.pid] for m in models if vram.get(m.pid) is not None})
+                self._gpu_at = time.monotonic()
+            return self._gpu
+
+    def _gpu_gauge(self, attr: str, scale: float):
+        def collect():
+            for g in self._gpu_snapshot()[0]:
+                v = getattr(g, attr)
+                if v is not None:
+                    yield {"node": self.gw.node, "gpu": str(g.index), "name": g.name}, v * scale
+        return collect
+
+    def _model_gpu_memory(self):
+        for m, mib in self._gpu_snapshot()[1].items():
+            yield {"model": m.name, "node": self.gw.node, "backend": m.backend}, mib * _MIB
 
     def _queued(self):
         for m in self.gw.local.models():

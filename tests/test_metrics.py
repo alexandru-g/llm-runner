@@ -72,6 +72,9 @@ def env(tmp_path):
                                  _record("bad", port, backend="vllm"),
                                  _record("quyet.decide", port, backend="decide")]))
     gateway = gw.Gateway(gw.LocalModels(state))
+    # Scrapes never run nvidia-smi here; GPU tests set their own readings.
+    gateway.metrics.read_gpus = lambda: []
+    gateway.metrics.process_mib = lambda: None
     httpd = gw.make_server(0, "127.0.0.1", gateway)
     threading.Thread(target=httpd.serve_forever, args=(0.05,), daemon=True).start()
     yield {"port": httpd.server_address[1], "gw": gateway}
@@ -232,3 +235,80 @@ def test_llama_server_gets_metrics():
     for emb in (False, True):
         cmd = cli._build_llama_cmd(Path("/m/x.gguf"), None, 1, 4096, True, embeddings=emb)
         assert "--metrics" in cmd
+
+
+# -------------------------------------------------------------------- GPU --
+
+def test_gpu_gauges_and_each_models_memory(env):
+    import os
+    from llm_runner import gpu
+    met = env["gw"].metrics
+    calls = []
+
+    def read():
+        calls.append(1)
+        return [gpu.Reading(0, "RTX 4090", False, 24564, 23774, 0.82, 241.0, 500.0, 51.5, 2760.0),
+                gpu.Reading(1, "Old card", False, 16384, None, None, None, None, None, None)]
+    met.read_gpus = read
+    met.process_mib = lambda: {os.getpid(): 1000}
+    met._gpu_at = 0.0
+    text = _get(env["port"], "/metrics")[2]
+    node = env["gw"].node
+    g0 = f'{{node="{node}",gpu="0",name="RTX 4090"}}'
+    assert _value(text, "llmctl_gpu_memory_total_bytes" + g0) == 24564 * 1024 ** 2
+    assert _value(text, "llmctl_gpu_memory_used_bytes" + g0) == 23774 * 1024 ** 2
+    assert _value(text, "llmctl_gpu_utilization_ratio" + g0) == 0.82
+    assert _value(text, "llmctl_gpu_power_watts" + g0) == 241
+    assert _value(text, "llmctl_gpu_power_limit_watts" + g0) == 500
+    assert _value(text, "llmctl_gpu_temperature_celsius" + g0) == 51.5
+    assert _value(text, "llmctl_gpu_clock_hertz" + g0) == 2760e6
+    # What a card can't report is left out, not 0.
+    g1 = f'{{node="{node}",gpu="1",name="Old card"}}'
+    assert _value(text, "llmctl_gpu_memory_total_bytes" + g1) == 16384 * 1024 ** 2
+    assert "llmctl_gpu_power_watts" + g1 not in text
+    assert _value(text, f'llmctl_model_gpu_memory_bytes{{model="qwen",node="{node}",'
+                        f'backend="vllm"}}') == 1000 * 1024 ** 2
+    # One reading serves the whole scrape.
+    assert len(calls) == 1
+
+
+def test_smi_values_it_cannot_read_are_none(monkeypatch, tmp_path):
+    from llm_runner import gpu
+    monkeypatch.setattr(gpu, "_smi", lambda *q: [
+        ["0", "Tesla", "32768", "100", "[N/A]", "[Not Supported]", "250.00", "40", "1380"]])
+    (r,) = gpu.readings(root=tmp_path)    # no nv_tegra_release: nvidia-smi
+    assert (r.total_mib, r.used_mib, r.utilization, r.power_w, r.power_limit_w) == \
+        (32768, 100, None, None, 250.0)
+
+
+def test_jetson_reading_from_sysfs(tmp_path):
+    from llm_runner import gpu
+
+    def put(rel, text):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    put("etc/nv_tegra_release", "# R36")
+    put("proc/device-tree/model", "NVIDIA Jetson AGX Orin Developer Kit\x00")
+    put("proc/meminfo", "MemTotal:       64335872 kB\nMemAvailable:   13721600 kB\n")
+    put("sys/devices/platform/gpu.0/load", "512\n")
+    put("sys/class/thermal/thermal_zone0/type", "cpu-thermal\n")
+    put("sys/class/thermal/thermal_zone0/temp", "50906\n")
+    put("sys/class/thermal/thermal_zone1/type", "gpu-thermal\n")
+    put("sys/class/thermal/thermal_zone1/temp", "45187\n")
+    hw = "sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon1/"
+    put(hw + "in1_label", "VDD_GPU_SOC\n")
+    put(hw + "in1_input", "19888\n")
+    put(hw + "curr1_input", "2400\n")
+    put(hw + "in2_label", "VDD_CPU_CV\n")
+    put(hw + "in2_input", "19888\n")
+    put(hw + "curr2_input", "140\n")
+    put("sys/class/devfreq/17000000.gpu/cur_freq", "1300500000\n")
+    (r,) = gpu.readings(root=tmp_path)
+    assert r.unified and r.name == "NVIDIA Jetson AGX Orin Developer Kit"
+    assert (r.total_mib, r.used_mib) == (62828, 62828 - 13400)
+    assert r.utilization == 0.512
+    assert r.temperature_c == 45.187
+    assert abs(r.power_w - 19.888 * 2.4) < 1e-9
+    assert r.power_limit_w is None
+    assert r.clock_mhz == 1300.5

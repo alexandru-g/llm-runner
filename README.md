@@ -2324,6 +2324,23 @@ Gateway metrics, labelled `model`, `node` (where the model ran) and
 | `llmctl_instance_restarts_total{model,node}` | supervisor restarts |
 | `llmctl_build_info{version,node}` | 1 |
 
+GPU readings of the machine the gateway runs on, labelled `node`, `gpu`
+(the index) and `name`, taken once per scrape. A value the card can't report
+is left out. On a Jetson memory is the machine's (used = `MemTotal` −
+`MemAvailable`), power is the GPU+SoC rail, and there is no power limit.
+
+| Metric | Type |
+|---|---|
+| `llmctl_gpu_memory_total_bytes`, `llmctl_gpu_memory_used_bytes` | gauges |
+| `llmctl_gpu_utilization_ratio` | gauge, 0..1 |
+| `llmctl_gpu_power_watts`, `llmctl_gpu_power_limit_watts` | gauges |
+| `llmctl_gpu_temperature_celsius` | gauge |
+| `llmctl_gpu_clock_hertz` | gauge, core (SM) clock |
+| `llmctl_model_gpu_memory_bytes{model,node,backend}` | gauge, each local model's processes (as in `ps --json`; not on a Jetson or for container runtimes) |
+
+[monitoring/](monitoring/) has a Grafana dashboard for all of these and the
+engines' metrics, and the Prometheus scrape jobs for it.
+
 A call is counted by the gateway the client called, not again by a node it
 was handed to, so sums over all scraped gateways don't double count.
 llama-server runs with `--metrics` (models started before 1.2 get it at

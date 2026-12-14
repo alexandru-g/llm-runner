@@ -78,6 +78,107 @@ def read_gpus() -> list[GPU]:
     return [GPU(_int(r[0]) or 0, r[1], _int(r[2]), _int(r[3])) for r in rows or [] if len(r) >= 4]
 
 
+@dataclass(frozen=True)
+class Reading:
+    """One GPU's state now, for ``/metrics``. ``None`` where it can't tell.
+
+    On a Jetson memory is the machine's (used = MemTotal - MemAvailable),
+    power is the GPU+SoC rail (VDD_GPU_SOC) and there is no power limit.
+    """
+    index: int
+    name: str
+    unified: bool = False
+    total_mib: int | None = None
+    used_mib: int | None = None
+    utilization: float | None = None     # 0..1
+    power_w: float | None = None
+    power_limit_w: float | None = None
+    temperature_c: float | None = None
+    clock_mhz: float | None = None       # SM / GPU core clock
+
+
+def _float(s: str) -> float | None:
+    try:
+        return float(s)
+    except ValueError:                   # "[N/A]", "[Not Supported]"
+        return None
+
+
+_SMI_READING = ("index,name,memory.total,memory.used,utilization.gpu,power.draw,"
+                "power.limit,temperature.gpu,clocks.sm")
+
+
+def readings(root: Path = Path("/")) -> list[Reading]:
+    """Memory, load, power, temperature and clock of each GPU."""
+    if (root / "etc/nv_tegra_release").exists():
+        return [_jetson_reading(root)]
+    out = []
+    for r in _smi(f"--query-gpu={_SMI_READING}") or []:
+        if len(r) < 9:
+            continue
+        f = [_float(c) for c in r]
+        util = None if f[4] is None else f[4] / 100
+        out.append(Reading(_int(r[0]) or 0, r[1], False,
+                           None if f[2] is None else int(f[2]),
+                           None if f[3] is None else int(f[3]),
+                           util, f[5], f[6], f[7], f[8]))
+    return out
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text().strip("\x00 \n")
+    except OSError:                      # some thermal zones answer EAGAIN
+        return None
+
+
+def _jetson_reading(root: Path) -> Reading:
+    m = _meminfo() if root == Path("/") else _meminfo_at(root)
+    total, avail = m.get("MemTotal"), m.get("MemAvailable")
+    name = _read(root / "proc/device-tree/model") or "Jetson"
+    load = None
+    for p in ("sys/devices/platform/gpu.0/load", "sys/devices/gpu.0/load"):
+        v = _read(root / p)
+        if v is not None and _float(v) is not None:
+            load = _float(v) / 1000      # per mille
+            break
+    temp = None
+    for z in sorted((root / "sys/class/thermal").glob("thermal_zone*")):
+        if _read(z / "type") == "gpu-thermal":
+            v = _read(z / "temp")
+            temp = None if v is None or _float(v) is None else _float(v) / 1000
+            break
+    power = None
+    for label in sorted((root / "sys/bus/i2c/drivers/ina3221").glob("*/hwmon/hwmon*/in*_label")):
+        if _read(label) == "VDD_GPU_SOC":
+            n = label.name[2:-len("_label")]
+            mv, ma = _read(label.parent / f"in{n}_input"), _read(label.parent / f"curr{n}_input")
+            if mv is not None and ma is not None and _float(mv) is not None \
+                    and _float(ma) is not None:
+                power = _float(mv) * _float(ma) / 1e6
+            break
+    clock = None
+    for f in sorted((root / "sys/class/devfreq").glob("*gpu*/cur_freq")):
+        v = _read(f)
+        if v is not None and _float(v) is not None:
+            clock = _float(v) / 1e6      # Hz -> MHz
+            break
+    return Reading(0, name, True, total,
+                   None if total is None or avail is None else total - avail,
+                   load, power, None, temp, clock)
+
+
+def _meminfo_at(root: Path) -> dict[str, int]:
+    out = {}
+    for line in (_read(root / "proc/meminfo") or "").splitlines():
+        key, _, rest = line.partition(":")
+        try:
+            out[key] = int(rest.split()[0]) // 1024
+        except (ValueError, IndexError):
+            pass
+    return out
+
+
 def visible(all_gpus: list[GPU], spec: str | None) -> list[GPU]:
     """The GPUs a launch's ``--gpu`` spec ("all", "0", "0,1") gives it."""
     if not spec or spec == "all":
