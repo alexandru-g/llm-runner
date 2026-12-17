@@ -247,8 +247,7 @@ All notable changes to llm-runner (`llmctl`). The format follows
 - `llmctl eval NAME [--full]` scores a running chat model on how well it
   answers and how fast. Suites: knowledge (MMLU-Pro), math (GSM8K), coding
   (HumanEval, run with no network), instructions (IFEval), tools (BFCL), json,
-  long_context, vision, and two project suites written with their agents: `helpdesk`
-  (an assistant) and `reports` (the Romanian analytics assistant). Your
+  long_context and vision. Your
   own suites go in `<config dir>/evals/*.yaml`. Answers are checked by code.
   The light tier stops starting items after 10 minutes (30 for a model that
   reasons before answering); `--full` runs every item. While it runs the

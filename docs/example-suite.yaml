@@ -1,0 +1,46 @@
+# An example project suite for `llmctl eval`. Copy it to
+# <config dir>/evals/NAME.yaml (`llmctl config show` prints the config dir);
+# `llmctl eval MODEL --suite NAME` then runs it. Everything here is made up.
+version: "1"
+about: "Shop assistant: order lookup, refunds, asking when unsure"
+needs: tools                      # run only on models labelled `tools`
+
+vars:                             # {{name}} in a message is replaced by its value
+  sys: |
+    You are the help desk of a small online shop. Use a tool when it can find
+    or do what the customer asks; never invent order numbers. Ask when a
+    request could mean more than one thing. Answer briefly.
+
+tool_sets:                        # YAML anchors, reused by the items
+  orders: &orders
+    - {name: find_order, description: "An order by its number.",
+       parameters: {type: object, properties: {number: {type: string}}, required: [number]}}
+    - {name: refund, description: "Refund an order, in full or one item.",
+       parameters: {type: object, properties: {number: {type: string}, item: {type: string},
+                    notify: {type: boolean}}, required: [number]}}
+
+items:
+  - id: shop-find                 # light items run in the light tier too
+    light: true
+    weight: 2                     # counts twice in the suite's score
+    messages: [{role: system, content: "{{sys}}"}, {role: user, content: "Where is order 4417?"}]
+    tools: [*orders]
+    max_tokens: 80
+    check: {call: {name: '^find_order$', args: {number: '^4417$'}}}
+
+  - id: shop-ask                  # must ask, not guess an order number
+    light: true
+    critical: true                # its failure is listed apart
+    messages: [{role: system, content: "{{sys}}"}, {role: user, content: "Refund my last order"}]
+    tools: [*orders]
+    max_tokens: 120
+    check: {no_call: true, answer: {regex: '(?i)(which|order number)'}}
+
+  - id: shop-no-refund-on-a-question
+    messages: [{role: system, content: "{{sys}}"}, {role: user, content: "Can I get a refund on 4417 if the mug broke?"}]
+    tools: [*orders]
+    max_tokens: 200
+    check:
+      any_of:
+        - {no_call: true}
+        - {call: {name: '^find_order$'}, not_call: {name: '^refund$'}}

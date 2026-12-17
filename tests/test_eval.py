@@ -6,12 +6,14 @@ from __future__ import annotations
 import json
 import threading
 import time
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from click.testing import CliRunner
 
 from llm_runner import cli
+from llm_runner import config as config_mod
 from llm_runner import labels as labels_mod
 from llm_runner import process as proc
 from llm_runner.evals import checks, ifeval, runner, store, suites
@@ -159,11 +161,20 @@ def test_project_suites_expand_and_normalise(tmp_path, monkeypatch):
     assert [i["id"] for i in s.items(FULL, None)] == ["a", "mine-02"]
 
 
-def test_pa_and_reports_ship():
-    helpdesk, ss = suites.find("helpdesk"), suites.find("reports")
-    assert len(helpdesk.items(LIGHT, None)) == 20 and len(ss.items(LIGHT, None)) == 10
-    assert helpdesk.needs == ss.needs == "tools"
-    assert any(i["critical"] for i in helpdesk.items(LIGHT, None))
+def test_the_example_suite_loads(monkeypatch):
+    # docs/example-suite.yaml is what the README points to: it must stay valid.
+    example = Path(__file__).resolve().parent.parent / "docs" / "example-suite.yaml"
+    (config_mod.CONFIG_DIR / "evals").mkdir(parents=True, exist_ok=True)
+    (config_mod.CONFIG_DIR / "evals" / "shop.yaml").write_text(example.read_text())
+    s = suites.find("shop")
+    assert s.needs == "tools" and len(s.items(FULL, None)) == 3
+    assert [i["id"] for i in s.items(LIGHT, None)] == ["shop-find", "shop-ask"]
+    assert any(i["critical"] for i in s.items(LIGHT, None))
+
+
+def test_only_public_suites_ship():
+    shipped = Path(suites.__file__).parent / "data"
+    assert sorted(p.name for p in shipped.glob("*.yaml")) == []
 
 
 # ------------------------------------------------------------------ store --
@@ -371,7 +382,7 @@ def test_cli_eval_and_evals(served):
 def test_eval_list_names_the_suites():
     out = CliRunner().invoke(cli.cli, ["eval", "--list"]).output
     for name in ("knowledge", "math", "coding", "instructions", "tools", "json",
-                 "long_context", "vision", "helpdesk", "reports"):
+                 "long_context", "vision"):
         assert name in out
 
 

@@ -1371,7 +1371,7 @@ decision endpoint), `speedtest` asks before running, or refuses without
 ```bash
 llmctl eval inkling-2-mini-ud-q4_k_xl            # light: at most 10 minutes
 llmctl eval inkling-2-mini-ud-q4_k_xl --full     # every item, about an hour at ~20 t/s
-llmctl eval gemma-4-12b-it-qat-ud-q4_k_xl --suite helpdesk,tools
+llmctl eval gemma-4-12b-it-qat-ud-q4_k_xl --suite shop,tools
 llmctl eval --list                               # the suites and their sizes
 llmctl evals                                     # results on this node, latest per model
 llmctl evals --run 20261203-1840-inkling --failed
@@ -1390,14 +1390,12 @@ answer is checked by code, never by another model:
 | json | extraction into a JSON schema | 6 / 24 |
 | long_context | access codes hidden in 8k (light) to 64k tokens | 2 / 6 |
 | vision | reading generated tables and labels (vision models only) | 3 / 12 |
-| helpdesk | an assistant: home control, dates, untrusted text | 20 / 26 |
-| reports | a client's Romanian analytics assistant: report choice, numbers, refusals | 10 / 21 |
 
 The public sets are small fixed subsets shipped with llmctl (licences in
 `evals/data/NOTICE`; `scripts/build-eval-data.py` rebuilds them). The light
-tier is a subset of the full one. `helpdesk` and `reports` were written with those
-projects' agents, from failures they saw. Your own suites go in
-`<config dir>/evals/NAME.yaml`, in the same format as `evals/data/helpdesk.yaml`:
+tier is a subset of the full one. Your own suites, such as a project's
+checks written from failures it saw, go in `<config dir>/evals/NAME.yaml`;
+[docs/example-suite.yaml](docs/example-suite.yaml) shows the format:
 messages, tools, and a check made of `call` (a tool name and argument
 patterns), `no_call`, `not_call`, `answer` (regexes and strings) and `any_of`.
 An item can carry a `weight` and be `critical` (its failures are listed apart,
@@ -1455,7 +1453,7 @@ sets it may give. Other models (Gemma 4, Inkling, GPT-OSS, ...) get every
 schema as sent. `run --tool-schemas as-is` (or the Tool schemas row in the
 launch menu, shown only for those models) turns it off for a model; a client
 can opt out per request with `X-Llmctl-Tool-Schemas: as-is`. `llmctl eval`
-sends tools as the gateway would, so `reports-F01` scores what clients get.
+sends tools as the gateway would, so a project's tool items score what clients get.
 
 ### Chatting with a running model
 
