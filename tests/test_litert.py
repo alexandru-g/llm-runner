@@ -388,3 +388,18 @@ def test_typed_arguments_only_for_known_tools():
     assert m.typed_arguments("f", {"x": "True", "y": "1"}, schemas) == {"x": True, "y": "1"}
     assert m.typed_arguments("g", {"x": "True"}, schemas) == {"x": "True"}
     assert m.tool_schemas({"tools": "nope"}) == {} and m.tool_schemas(None) == {}
+
+
+def test_the_gpu_accelerator_comes_from_ai_edge_litert(tmp_path, monkeypatch):
+    m = _litert_server()
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import importlib
+    importlib.invalidate_caches()
+    assert m.gpu_accelerator() is None or "ai_edge_litert" in m.gpu_accelerator()
+    pkg = tmp_path / "ai_edge_litert"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("raise ImportError('never imported')\n")
+    importlib.invalidate_caches()
+    assert m.gpu_accelerator() is None                   # the package, but no library
+    (pkg / m.ACCELERATOR).write_bytes(b"")
+    assert m.gpu_accelerator() == str(pkg / m.ACCELERATOR)

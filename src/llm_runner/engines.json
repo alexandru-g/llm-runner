@@ -67,7 +67,7 @@
       "tool": "litert-lm-nightly",
       "python": "3.12",
       "packages": ["litert-lm-nightly==0.21.0.dev20261213"],
-      "with": ["ai-edge-litert-sdk-nvidia-nightly==2.5.0.dev20261215"],
+      "with": ["ai-edge-litert-sdk-nvidia-nightly==2.5.0.dev20261215", "ai-edge-litert-nightly==2.5.0.dev20261216"],
       "dist": "litert-lm-nightly",
       "version": "0.21.0.dev20261213"
     }

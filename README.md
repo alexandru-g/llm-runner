@@ -100,7 +100,8 @@ sections below describe, at the versions pinned in `engines.json`:
   On a Jetson PyPI only has the CPU build; `--index-url URL` names the
   (third-party) index with the onnxruntime-gpu wheel for its JetPack;
 - `litert`: a uv tool, `litert-lm-nightly` with NVIDIA's TensorRT-RTX plugin
-  (`ai-edge-litert-sdk-nvidia-nightly`);
+  (`ai-edge-litert-sdk-nvidia-nightly`) and LiteRT's GPU accelerator
+  (`ai-edge-litert-nightly`);
 - `triton`: the image pinned in `images.json` (NGC's iGPU build on a
   Jetson), pulled by digest, or `--archive FILE` from `llmctl images save`;
 - `vllm`, `sglang`, `llama` with `--runtime docker`: their image, and
@@ -373,10 +374,12 @@ docker --image …`.
 ### 7. LiteRT-LM (optional, for `.litertlm` models)
 
 The `litert` backend runs llmctl's `litert_server.py` with the Python of a
-LiteRT-LM venv. On an NVIDIA RTX GPU it needs NVIDIA's TensorRT-RTX plugin:
+LiteRT-LM venv. On an NVIDIA RTX GPU it needs NVIDIA's TensorRT-RTX plugin,
+and elsewhere (a Jetson) LiteRT's GPU accelerator:
 
 ```bash
-uv tool install litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly
+uv tool install litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly \
+    --with ai-edge-litert-nightly
 ```
 
 (`llmctl setup litert` installs the tested versions.) llmctl finds the
@@ -957,8 +960,12 @@ llmctl run qwen4-35b-a3b-litert-q4 --ctx-size 262144 --wait
 `--ctx-size` is LiteRT-LM's `max_num_tokens`, `--reasoning/--no-reasoning`
 its thinking default (a request's `reasoning_effort` still wins). On an
 NVIDIA GPU it runs on TensorRT-RTX (LiteRT-LM's `npu` backend), elsewhere on
-its GPU backend; `-X '--backend gpu'` picks it, and `-X '--vision-backend
-gpu'` moves the image encoder off the CPU. Docker is not offered.
+its GPU backend (WebGPU on Vulkan, from `ai-edge-litert-nightly`, which
+`llmctl setup litert` installs too); `-X '--backend gpu'` picks it, and
+`-X '--vision-backend gpu'` moves the image encoder off the CPU. Docker is
+not offered. On a Jetson AGX Orin the GPU backend works but is slow next to
+llama.cpp: the same Qwen4 file wrote 20 tokens/s and read 320 tokens/s of
+prompt, where llama.cpp's IQ4_XS writes about 50.
 
 What LiteRT-LM's server does, and llmctl doesn't change:
 

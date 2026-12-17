@@ -29,6 +29,12 @@ needs around it:
   the schema wants a boolean, number, integer, array or object is converted when
   it reads as one, anything else is left as the model wrote it.
 
+- The GPU backend's accelerator. ``litert-lm-nightly`` doesn't ship it on
+  Linux; ``ai-edge-litert-nightly`` does (``libLiteRtWebGpuAccelerator.so``,
+  WebGPU on Vulkan), and LiteRT-LM finds it only on its library path. When
+  that package is installed, the accelerator is loaded before the engine, so
+  ``--backend gpu`` works (a Jetson's GPU, for one).
+
 Its own state (config.json, imported-model folder) lives in a private
 temporary directory, never in ``~/.litert-lm``. Compiled TensorRT-RTX
 artifacts (``--cache disk``) are written next to the model file.
@@ -149,6 +155,20 @@ def typed_arguments(name: str, arguments: Any, schemas: dict[str, Any]) -> Any:
     if name not in schemas or not isinstance(arguments, dict):
         return arguments
     return coerce(arguments, schemas[name] or {"type": "object"})
+
+
+ACCELERATOR = "libLiteRtWebGpuAccelerator.so"
+
+
+def gpu_accelerator() -> str | None:
+    """ai-edge-litert's WebGPU accelerator, when that package is installed."""
+    import importlib.util
+    spec = importlib.util.find_spec("ai_edge_litert")   # not imported: just its folder
+    for d in (spec.submodule_search_locations or []) if spec else []:
+        path = os.path.join(d, ACCELERATOR)
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def _args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -288,6 +308,17 @@ def main(argv: list[str] | None = None) -> None:
         def server_activate(self) -> None:
             if self.bound:
                 super().server_activate()
+
+    if a.backend in (None, "gpu") or a.vision_backend == "gpu":
+        accel = gpu_accelerator()
+        if accel:
+            # LiteRT-LM dlopens it by name; once loaded, that name resolves.
+            import ctypes
+            ctypes.CDLL(accel, mode=ctypes.RTLD_GLOBAL)
+            print(f"litert_server: GPU accelerator {accel}", flush=True)
+        elif a.backend == "gpu":
+            print("litert_server: no GPU accelerator found (install ai-edge-litert-nightly "
+                  "in this venv); LiteRT-LM may fall back to the CPU", flush=True)
 
     server = Server((a.host, a.port), Handler, ())
     t0 = time.time()

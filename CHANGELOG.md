@@ -7,6 +7,13 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The `litert` backend's GPU backend (`--backend gpu`, the default on a
+  Jetson) found no GPU accelerator: `litert-lm-nightly` doesn't ship one on
+  Linux. `llmctl setup litert` now installs `ai-edge-litert-nightly`, whose
+  WebGPU accelerator (on Vulkan) `litert_server.py` loads before the engine.
+
 ## [1.44.0] - 2026-12-17
 
 ### Added
