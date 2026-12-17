@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.44.1] - 2026-12-17
+
 ### Fixed
 
 - The `litert` backend's GPU backend (`--backend gpu`, the default on a
