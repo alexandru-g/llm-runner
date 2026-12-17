@@ -71,7 +71,16 @@ def _template_text(path: Path) -> str:
             if p.is_file():
                 text += p.read_text(errors="replace")
         return text
+    if path.suffix == backends.LITERT_SUFFIX:
+        # A .litertlm keeps its chat template as text in its metadata, at the
+        # start of the file (Qwen4's at 18 KB).
+        with path.open("rb") as f:
+            return f.read(LITERT_HEAD).decode("utf-8", errors="replace")
     return ""
+
+
+# How much of a .litertlm file's start holds its metadata (template included).
+LITERT_HEAD = 1 << 20
 
 
 def _stamp(path: Path) -> tuple[int, int]:
@@ -88,6 +97,11 @@ def _stamp(path: Path) -> tuple[int, int]:
         return size, mtime
     st = path.stat()
     return st.st_size, st.st_mtime_ns
+
+
+# Bumped when the features of a file already cached can come out differently
+# (2: .litertlm templates are read; before, they were empty).
+FEATURES_VERSION = 2
 
 
 def template_features(path: Path) -> dict:
@@ -114,7 +128,7 @@ def template_features(path: Path) -> dict:
         disk = {}
     rec = disk.get(key)
     if isinstance(rec, dict) and rec.get("size") == size and rec.get("mtime") == mtime \
-            and "tool_format" in rec:
+            and rec.get("v") == FEATURES_VERSION and "tool_format" in rec:
         feats = {"reasoning": bool(rec.get("reasoning")), "tools": bool(rec.get("tools")),
                  "effort": bool(rec.get("effort")), "tool_format": rec.get("tool_format")}
     else:
@@ -127,7 +141,7 @@ def template_features(path: Path) -> dict:
                  # llama.cpp's parser for it drops parameters (tool_schemas).
                  "tool_format": tool_schemas.dropping_parser(text)
                  if path.suffix == ".gguf" else None}
-        disk[key] = {"size": size, "mtime": mtime, **feats}
+        disk[key] = {"size": size, "mtime": mtime, "v": FEATURES_VERSION, **feats}
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache_file.with_name(f".{CACHE}.{os.getpid()}")
@@ -349,6 +363,8 @@ def of_launch(name: str, backend: str, model_path: str | None, cmd: list[str] | 
         if backend in (backends.VLLM, backends.SGLANG):
             vision = backends.hf_has_vision(path) and not any(
                 a.partition("=")[0] in ("--language-model-only", "--language-only") for a in cmd)
+        elif backend == backends.LITERT:
+            vision = backends.litert_has_vision(path)
         else:
             vision = "--mmproj" in cmd
         decision = backend in (backends.DECIDE, backends.DECIDER) or (

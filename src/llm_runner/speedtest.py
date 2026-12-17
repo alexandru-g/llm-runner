@@ -41,7 +41,7 @@ import click
 from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import process as proc
-from llm_runner.backends import DECIDE, DECIDER, LLAMA, OMNI, SGLANG, VLLM
+from llm_runner.backends import DECIDE, DECIDER, LITERT, LLAMA, OMNI, SGLANG, VLLM
 
 STATE_FILE = proc.STATE_DIR / "speedtest.json"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -571,6 +571,11 @@ def context_size(t: Target) -> int | None:
             data = _get_json(t, "/v1/models")["data"]
             n = data[0].get("max_model_len") if data else None
             return int(n) if n else None
+        if t.backend == LITERT:
+            # Its server takes the launch's --max-num-tokens and nothing else.
+            cmd = list(t.cmd)
+            return int(cmd[cmd.index("--max-num-tokens") + 1]) \
+                if "--max-num-tokens" in cmd else None
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return None
     return None

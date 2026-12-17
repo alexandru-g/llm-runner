@@ -34,7 +34,7 @@ import click
 from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import process as proc
-from llm_runner.backends import CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LLAMA, OMNI, VLLM
+from llm_runner.backends import CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LITERT, LLAMA, OMNI, VLLM
 from llm_runner.registry import (ModelSpec, builtin_drafter, default_group, generation_config,
                                  looks_like_embedding_model, sampling_summary)
 
@@ -208,7 +208,7 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend in (VLLM, LLAMA) and not t.spec.has_draft
             and _builtin_drafter(t) is not None),
     Setting("reasoning", "Reasoning", _reasoning_values,
-            lambda t: t.backend == LLAMA),
+            lambda t: t.backend in (LLAMA, LITERT)),
     Setting("reasoning_effort", "Reasoning effort",
             lambda t: [(None, "model default")] + [
                 (lv, lv) for lv in ("none", "minimal", "low", "medium", "high", "xhigh", "max")],
@@ -217,7 +217,7 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend == LLAMA and not t.decision
             and bool(generation_config(t.spec.model_path))),
     Setting("ctx_size", "Context", _ctx_values,
-            lambda t: t.backend in (LLAMA, *HF_ENGINES)),
+            lambda t: t.backend in (LLAMA, LITERT, *HF_ENGINES)),
     Setting("kv_quant", "KV cache", _kv_values,
             lambda t: t.backend in (LLAMA, *HF_ENGINES)),
     Setting("ctx_checkpoints", "Checkpoints", _checkpoint_values,
@@ -228,7 +228,7 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend == LLAMA),
     Setting("n_parallel", "Parallel slots",
             lambda t: [(None, "auto"), (1, "1"), (2, "2"), (4, "4"), (8, "8")],
-            lambda t: t.backend not in (OMNI, *CV_BACKENDS)),
+            lambda t: t.backend not in (OMNI, LITERT, *CV_BACKENDS)),
     Setting("group_name", "Group", _group_values, lambda t: True,
             custom="Group name (letters, digits, . _ -):"),
     Setting("cpu_moe", "Experts in RAM", _cpu_moe_values,

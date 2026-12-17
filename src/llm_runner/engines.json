@@ -61,6 +61,15 @@
       "jetson_packages": ["onnxruntime-gpu", "numpy"],
       "dist": ["onnxruntime-gpu", "onnxruntime"],
       "version": "1.31.1"
+    },
+    "litert": {
+      "kind": "uv-tool",
+      "tool": "litert-lm-nightly",
+      "python": "3.12",
+      "packages": ["litert-lm-nightly==0.21.0.dev20261213"],
+      "with": ["ai-edge-litert-sdk-nvidia-nightly==2.5.0.dev20261215"],
+      "dist": "litert-lm-nightly",
+      "version": "0.21.0.dev20261213"
     }
   }
 }

@@ -1,6 +1,6 @@
 """Serving backends: how to find each server binary and build its argv.
 
-Seven backends are supported:
+Eight backends are supported:
 
 ``llama``
     llama.cpp's ``llama-server`` serving a single GGUF. The argv builder for
@@ -49,6 +49,15 @@ Seven backends are supported:
     NVIDIA Triton Inference Server on the same folders, always in a
     container: TensorRT on a GPU (the engine built on the host and cached),
     ONNX Runtime on a host without one.
+
+``litert``
+    Google's LiteRT-LM on a ``.litertlm`` file, behind its OpenAI API. On an
+    NVIDIA RTX GPU it runs through TensorRT-RTX (LiteRT-LM's ``npu``
+    backend). The server is llmctl's ``litert_server.py`` (``litert-lm
+    serve``'s handlers, the model loaded before the port opens, one request
+    at a time), run by the Python of a LiteRT-LM venv: ``uv tool install
+    litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly``, or
+    ``llmctl config litert-bin``. Host only, never picked for a GGUF.
 """
 from __future__ import annotations
 
@@ -72,6 +81,7 @@ DECIDER = "decider"
 OMNI = "omni"
 ONNX = "onnx"
 TRITON = "triton"
+LITERT = "litert"
 # Not model servers: the proxies (packages/model-proxy) that start with a
 # model of their kind and sit in front of it, with one API for every model of
 # that kind. See PROXIES.
@@ -80,7 +90,7 @@ OCR = "ocr"
 # Not a model server either: the `llmctl gateway` router that puts every
 # running model behind one port. Started with the first model.
 GATEWAY = "gateway"
-BACKENDS = (LLAMA, VLLM, SGLANG, DECIDER, OMNI, ONNX, TRITON)
+BACKENDS = (LLAMA, VLLM, SGLANG, DECIDER, OMNI, ONNX, TRITON, LITERT)
 # Engines that serve a Hugging Face checkpoint dir behind an OpenAI /v1 API.
 # They take the same llmctl options and are interchangeable for a model.
 HF_ENGINES = (VLLM, SGLANG)
@@ -89,7 +99,9 @@ PY_ENGINES = (*HF_ENGINES, OMNI)
 # Computer-vision backends: Triton's HTTP API on a CV model folder (cv.py).
 CV_BACKENDS = (ONNX, TRITON)
 # Engines whose binary `llmctl config <x>-bin` pins.
-BIN_ENGINES = (*PY_ENGINES, ONNX)
+BIN_ENGINES = (*PY_ENGINES, ONNX, LITERT)
+# LiteRT-LM's model files.
+LITERT_SUFFIX = ".litertlm"
 
 
 # Set for every process llmctl starts. vLLM sends usage stats home unless told
@@ -179,11 +191,14 @@ def find_llama_server() -> str | None:
 
 # $LLM_RUNNER_<X>_BIN overrides discovery of each Python-packaged engine.
 _BIN_ENV = {VLLM: "LLM_RUNNER_VLLM_BIN", SGLANG: "LLM_RUNNER_SGLANG_BIN",
-            OMNI: "LLM_RUNNER_OMNI_BIN", ONNX: "LLM_RUNNER_ONNX_BIN"}
+            OMNI: "LLM_RUNNER_OMNI_BIN", ONNX: "LLM_RUNNER_ONNX_BIN",
+            LITERT: "LLM_RUNNER_LITERT_BIN"}
 # (venv / uv tool name, executable) where they differ from the backend name.
 # vLLM-Omni's CLI is `vllm` from a venv that also holds vllm-omni; the onnx
-# backend runs llmctl's server with the Python of an onnxruntime venv.
-_ENGINE_DIST = {OMNI: ("vllm-omni", "vllm"), ONNX: ("onnxruntime", "python")}
+# backend runs llmctl's server with the Python of an onnxruntime venv, and the
+# litert backend its own with the Python of LiteRT-LM's (uv tool) venv.
+_ENGINE_DIST = {OMNI: ("vllm-omni", "vllm"), ONNX: ("onnxruntime", "python"),
+                LITERT: ("litert-lm-nightly", "python")}
 
 
 def bin_env_var(backend: str) -> str:
@@ -301,6 +316,12 @@ def find_proxy(backend: str) -> str | None:
     return None
 
 
+def litert_server_script() -> str:
+    """llmctl's wrapper around ``litert-lm serve`` for the litert backend, run
+    by the LiteRT-LM venv's Python (it imports nothing from llmctl)."""
+    return str(Path(__file__).resolve().with_name("litert_server.py"))
+
+
 def onnx_server_script() -> str:
     """llmctl's KServe v2 server for the onnx backend, run by the
     onnxruntime venv's Python (it imports nothing from llmctl)."""
@@ -346,6 +367,12 @@ def missing_hint(backend: str) -> str:
                 "$LLM_RUNNER_ONNX_BIN).")
     if backend == TRITON:
         return ("The triton backend runs in Docker; install the docker CLI.")
+    if backend == LITERT:
+        return ("LiteRT-LM not found. Install it as a uv tool with NVIDIA's TensorRT-RTX "
+                "plugin: `uv tool install --prerelease allow litert-lm-nightly --with "
+                "ai-edge-litert-sdk-nvidia-nightly` (llmctl finds its venv's python), or "
+                "point at another venv's python with `llmctl config litert-bin "
+                "/path/to/venv/bin/python` (or $LLM_RUNNER_LITERT_BIN).")
     if backend == OMNI:
         return ("vLLM-Omni not found. It needs a venv of its own with the matching vLLM "
                 "release: `uv venv --python 3.12 ~/.venvs/vllm-omni && uv pip install "
@@ -760,14 +787,36 @@ def is_decider_model_dir(path: Path) -> bool:
     return is_hf_model_dir(path) and (path / "decider_config.json").is_file()
 
 
+def litert_has_vision(path: Path) -> bool:
+    """A ``.litertlm`` file with an image encoder: its header (the first
+    64 KiB) lists the sections, ``tf_lite_vision_encoder`` among them."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return _litert_header_has(str(path), st.st_mtime_ns, b"tf_lite_vision_encoder")
+
+
+@functools.lru_cache(maxsize=64)
+def _litert_header_has(path: str, mtime_ns: int, marker: bytes) -> bool:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return False
+    return head.startswith(b"LITERTLM") and marker in head
+
+
 def infer_backend(path: Path) -> str:
     """``omni`` for a diffusers pipeline dir, ``onnx`` for a CV model folder
     (or an ``.onnx`` file), ``decider`` for a decider checkpoint dir,
     ``vllm`` for any other HF checkpoint dir, ``llama`` for anything else
-    (GGUF)."""
+    (GGUF), ``litert`` for a ``.litertlm`` file."""
     from llm_runner import cv
     if path.suffix == ".onnx":
         return ONNX
+    if path.suffix == LITERT_SUFFIX:
+        return LITERT
     if path.is_dir():
         if is_diffusers_dir(path):
             return OMNI
@@ -1145,6 +1194,23 @@ def default_omni_offload(model_path: Path) -> tuple[list[str], str]:
         cfg["pin_memory"] = False
         tiling = ["--vae-use-tiling"]
     return ["--diffusion-offload-config", json.dumps(cfg, separators=(",", ":")), *tiling], why
+
+
+def build_litert_cmd(python: str, model_path: Path, *, name: str, port: int,
+                     ctx_size: int, host: str = "0.0.0.0", reasoning: bool | None = None,
+                     extra: list[str] | None = None) -> list[str]:
+    """``litert_server.py`` on a ``.litertlm`` file: TensorRT-RTX (``npu``)
+    where an NVIDIA GPU is, else LiteRT-LM's GPU backend (WebGPU). ``extra``
+    comes last, so ``-X '--backend gpu'`` or ``-X '--vision-backend gpu'``
+    win (argparse keeps the last value)."""
+    cmd = [python, "-I", litert_server_script(), "--model", str(model_path),
+           "--name", name, "--host", host, "--port", str(port),
+           "--max-num-tokens", str(ctx_size),
+           "--backend", "npu" if shutil.which("nvidia-smi") and not is_jetson() else "gpu",
+           "--parallel", "1"]
+    if reasoning is not None:
+        cmd += ["--thinking", "on" if reasoning else "off"]
+    return cmd + list(extra or [])
 
 
 def build_omni_cmd(vllm_bin: str, model_path: Path, *, name: str, port: int,

@@ -58,7 +58,8 @@ class Plan:
 
 def _thinks(rec: proc.RunningProcess, labels: list[str]) -> bool:
     cmd = list(rec.cmd)
-    off = any(p in zip(cmd, cmd[1:]) for p in (("--reasoning", "off"), ("--reasoning-budget", "0")))
+    off = any(p in zip(cmd, cmd[1:]) for p in (("--reasoning", "off"), ("--reasoning-budget", "0"),
+                                               ("--thinking", "off")))
     return "reasoning" in labels and not off
 
 

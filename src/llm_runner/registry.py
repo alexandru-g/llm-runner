@@ -313,7 +313,7 @@ def _find_hf_dirs(base: Path) -> list[Path]:
 
 def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
     """Walk MODELS_DIR and return {key: ModelSpec} for every GGUF (minus
-    companions) and every HF checkpoint directory."""
+    companions), every HF checkpoint directory and every ``.litertlm`` file."""
     base = models_dir or MODELS_DIR
     if not base.exists():
         return {}
@@ -327,6 +327,9 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
         and (split_part(p.stem) or ("", 1, 1))[1] == 1 and not is_engram_file(p.name)
     ]
     hf_dirs = _find_hf_dirs(base)
+    # LiteRT-LM's single-file models (the litert backend).
+    candidates += [p for p in sorted(base.rglob("*" + backends.LITERT_SUFFIX))
+                   if not any(part.startswith(".") for part in p.relative_to(base).parts[:-1])]
 
     # Group by preferred key so collisions can be disambiguated by parent.
     by_key: dict[str, list[Path]] = {}
@@ -350,6 +353,15 @@ def discover_models(models_dir: Path | None = None) -> dict[str, ModelSpec]:
                     backend=backend,
                     hf_vision=not cv_model and backends.hf_has_vision(p),
                     decision=not cv_model and backends.is_decision_model(p),
+                )
+            elif p.suffix == backends.LITERT_SUFFIX:
+                specs[key] = ModelSpec(
+                    key=key,
+                    model_path=p,
+                    mmproj_path=None,
+                    size=p.stat().st_size,
+                    backend=backends.LITERT,
+                    hf_vision=backends.litert_has_vision(p),
                 )
             else:
                 specs[key] = ModelSpec(

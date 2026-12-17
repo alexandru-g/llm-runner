@@ -9,12 +9,15 @@ files) or [vLLM](https://docs.vllm.ai) / [SGLang](https://docs.sglang.io)
 Mistral, etc.) and arbitrary local files/dirs via `--ft`. Embedding models
 (e.g. bge-m3) are supported too via `--embeddings`, image generation with
 diffusers pipelines (FLUX.1) on [vLLM-Omni](https://github.com/vllm-project/vllm-omni),
-and computer-vision models (ONNX graphs, e.g. RF-DETR fine-tunes) on ONNX
-Runtime or [Triton](https://github.com/triton-inference-server/server).
+computer-vision models (ONNX graphs, e.g. RF-DETR fine-tunes) on ONNX
+Runtime or [Triton](https://github.com/triton-inference-server/server), and
+`.litertlm` models on Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM)
+(TensorRT-RTX on an RTX GPU).
 
 The backend is picked from the model format: a `.gguf` runs on
 `llama-server`, a checkpoint directory (`config.json` + `*.safetensors`) runs
-on `vllm serve` (or `sglang serve` with `--backend sglang`). All of them expose
+on `vllm serve` (or `sglang serve` with `--backend sglang`), a `.litertlm`
+on LiteRT-LM. All of them expose
 the same OpenAI-compatible `/v1` API, so clients don't care which one is behind
 a port.
 
@@ -96,6 +99,8 @@ sections below describe, at the versions pinned in `engines.json`:
   host with an NVIDIA GPU and `onnxruntime` otherwise (`--cpu` forces it).
   On a Jetson PyPI only has the CPU build; `--index-url URL` names the
   (third-party) index with the onnxruntime-gpu wheel for its JetPack;
+- `litert`: a uv tool, `litert-lm-nightly` with NVIDIA's TensorRT-RTX plugin
+  (`ai-edge-litert-sdk-nvidia-nightly`);
 - `triton`: the image pinned in `images.json` (NGC's iGPU build on a
   Jetson), pulled by digest, or `--archive FILE` from `llmctl images save`;
 - `vllm`, `sglang`, `llama` with `--runtime docker`: their image, and
@@ -365,6 +370,20 @@ The `triton` backend runs NVIDIA's Triton server in Docker, from the image in
 triton` pulls it by digest. Another image: `llmctl config runtime triton
 docker --image …`.
 
+### 7. LiteRT-LM (optional, for `.litertlm` models)
+
+The `litert` backend runs llmctl's `litert_server.py` with the Python of a
+LiteRT-LM venv. On an NVIDIA RTX GPU it needs NVIDIA's TensorRT-RTX plugin:
+
+```bash
+uv tool install litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly
+```
+
+(`llmctl setup litert` installs the tested versions.) llmctl finds the
+tool's `python`, or `llmctl config litert-bin /path/to/venv/bin/python`
+(`$LLM_RUNNER_LITERT_BIN`). TensorRT-RTX is for RTX cards; on a Jetson
+LiteRT-LM would run on its GPU (WebGPU) backend, untested.
+
 ## Models
 
 Models are discovered dynamically under `MODELS_DIR`:
@@ -377,7 +396,9 @@ Models are discovered dynamically under `MODELS_DIR`:
 - any directory holding a computer-vision model (an ONNX graph, in Triton's
   layout `1/model.onnx` or alone in the folder) is an **onnx** model, keyed by
   the directory name. `--backend triton` serves it on Triton (see
-  [Computer-vision models](#computer-vision-models-onnx-on-onnx-runtime-or-triton)).
+  [Computer-vision models](#computer-vision-models-onnx-on-onnx-runtime-or-triton));
+- any `*.litertlm` file (a symlink to one works) is a **litert** model, keyed
+  by its filename stem (see [LiteRT-LM models](#litert-lm-models)).
 
 `llmctl list` shows which backend each key resolves to.
 
@@ -910,6 +931,54 @@ helps on a card with room for the bf16 build.
 Through the gateway, `/v1/images/*` goes only to image models and chat,
 completions and embeddings never do, so a chat call without `"model"` still
 finds the one chat model when FLUX runs beside it.
+
+### LiteRT-LM models
+
+A `.litertlm` file is a whole model in one file: weights, tokenizer, chat
+template, and the image encoder when it reads images (`llmctl list` shows
+the `vision` label then). `llmctl run` serves it on llmctl's
+`litert_server.py`, which is `litert-lm serve` (its OpenAI handlers,
+unchanged) made fit for the gateway:
+
+- the model loads before the port opens, so a server that answers is ready
+  (about 30 s; the first start on a GPU also compiles it, a few minutes; the
+  compiled files are cached next to the model file, so its folder must be
+  writable);
+- every request goes to that model with the launch's settings, whatever
+  `model` the client sends;
+- `/health`, and `/metrics` with `litert_requests_running` and
+  `litert_requests_waiting`, answer while a request runs, and the gateway sends
+  other work to a free copy rather than queueing it here.
+
+```bash
+llmctl run qwen4-35b-a3b-litert-q4 --ctx-size 262144 --wait
+```
+
+`--ctx-size` is LiteRT-LM's `max_num_tokens`, `--reasoning/--no-reasoning`
+its thinking default (a request's `reasoning_effort` still wins). On an
+NVIDIA GPU it runs on TensorRT-RTX (LiteRT-LM's `npu` backend), elsewhere on
+its GPU backend; `-X '--backend gpu'` picks it, and `-X '--vision-backend
+gpu'` moves the image encoder off the CPU. Docker is not offered.
+
+What LiteRT-LM's server does, and llmctl doesn't change:
+
+- One request at a time, and the KV cache of one conversation: a follow-up
+  turn of the latest conversation reuses it, any other request (another
+  client, a title or sub-agent call) drops it, and the next turn reads its
+  whole context again. It suits one user, not many clients.
+- The model's thinking is not returned (no `reasoning_content`); `usage`
+  counts its tokens. A client shows nothing while the model thinks.
+- A reply cut by `max_tokens` still says `finish_reason: "stop"`.
+- The model's n-gram table stays in the file and is read as needed, so the
+  first long prompt after a start reads it from disk (about twice as long).
+
+Measured on an RTX 4090 with Qwen4-35B-A3B's 4-bit file (`litert-lm-nightly`
+0.21.0.dev20261213, 256k context): 210 tokens/s writing after a short prompt,
+about 160 after 140k tokens of real text; 140k tokens read in about 35 s
+(about 80 s the first time); 22.2 GB of GPU memory at most. `llmctl eval
+--full` gave it 92% overall, against 93% for llama.cpp's IQ4_XS of the same
+model; it lost a few points on knowledge, coding and tool calls, and wrote at
+about 330 tokens/s across the eval, against 220.
 
 ### Computer-vision models (ONNX on ONNX Runtime or Triton)
 

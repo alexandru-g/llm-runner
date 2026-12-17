@@ -2,7 +2,8 @@
 
 The Python engines get a venv of their own each, at the versions in
 ``engines.json`` (what this llmctl was tested with): vllm and sglang as uv
-tools, vLLM-Omni and ONNX Runtime as venvs under ``~/.venvs``, where
+tools (LiteRT-LM too, with NVIDIA's TensorRT-RTX plugin), vLLM-Omni and ONNX
+Runtime as venvs under ``~/.venvs``, where
 :func:`backends.find_engine` looks. Container backends (triton always,
 vllm/sglang/llama with ``--runtime docker``) get the image pinned in
 ``images.json``, pulled by digest or loaded from an archive, and the runtime
@@ -34,11 +35,11 @@ from pathlib import Path
 from typing import Callable
 
 from llm_runner import backends, containers
-from llm_runner.backends import DECIDER, LLAMA, OMNI, ONNX, SGLANG, TRITON, VLLM
+from llm_runner.backends import DECIDER, LITERT, LLAMA, OMNI, ONNX, SGLANG, TRITON, VLLM
 
 # The order `llmctl setup` lists them in.
-SETUP_BACKENDS = (LLAMA, VLLM, SGLANG, OMNI, DECIDER, ONNX, TRITON)
-INSTALLABLE = (VLLM, SGLANG, OMNI, ONNX)
+SETUP_BACKENDS = (LLAMA, VLLM, SGLANG, OMNI, DECIDER, ONNX, TRITON, LITERT)
+INSTALLABLE = (VLLM, SGLANG, OMNI, ONNX, LITERT)
 
 
 class SetupError(Exception):

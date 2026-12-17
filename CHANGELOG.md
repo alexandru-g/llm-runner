@@ -7,6 +7,25 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The `litert` backend: Google's LiteRT-LM on `.litertlm` models (TensorRT-RTX
+  on an NVIDIA RTX GPU), through llmctl's `litert_server.py`: the model loads
+  before the port opens, every request goes to it whatever `model` it names,
+  `/health` and `/metrics` (requests running and waiting) answer while a request
+  runs, and requests take turns. `.litertlm` files in the models directory are
+  discovered (with the `vision` label when they carry an image encoder);
+  `llmctl setup litert` installs the tested LiteRT-LM nightly. Tool-call
+  arguments come back typed as the request's tool schema says (LiteRT-LM's
+  parser returns some as text, `"True"` for a boolean). Its chat template,
+  read from the file, gives the `reasoning` and `tools` labels.
+
+### Fixed
+
+- `llmctl eval` reads a LiteRT-LM model's context and `--thinking off`, and the
+  label cache works a file's features out again after an llmctl that reads
+  more of them (it kept an older, emptier answer).
+
 ## [1.43.0] - 2026-12-14
 
 ### Added

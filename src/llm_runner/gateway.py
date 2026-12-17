@@ -63,8 +63,9 @@ from llm_runner import process as proc
 from llm_runner import supervisor as sup_mod
 from llm_runner import tool_schemas, tracing
 from llm_runner.evals.published import Published
-from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, OMNI, SGLANG, VLLM,
-                                 health_path, hf_has_vision, is_decision_model)
+from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LITERT, OMNI, SGLANG,
+                                 VLLM, health_path, hf_has_vision, is_decision_model,
+                                 litert_has_vision)
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
                                 MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
                                 SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
@@ -125,11 +126,14 @@ def _flag(cmd: tuple[str, ...], *names: str) -> str | None:
 
 
 # Prometheus gauge of requests waiting for a free slot, per engine.
-_QUEUE_METRIC = {VLLM: "vllm:num_requests_waiting", SGLANG: "sglang:num_queue_reqs"}
+# llmctl's LiteRT-LM server runs one request at a time: one running means busy.
+_QUEUE_METRIC = {VLLM: "vllm:num_requests_waiting", SGLANG: "sglang:num_queue_reqs",
+                 LITERT: "litert_requests_running"}
 # Requests waiting for a slot, per engine, for llmctl_requests_queued.
-_WAITING_METRIC = {**_QUEUE_METRIC, "llama": "llamacpp:requests_deferred"}
+_WAITING_METRIC = {**_QUEUE_METRIC, "llama": "llamacpp:requests_deferred",
+                   LITERT: "litert_requests_waiting"}
 # Engines with a Prometheus /metrics on their own port.
-_METRICS_BACKENDS = (VLLM, SGLANG, "llama")
+_METRICS_BACKENDS = (VLLM, SGLANG, "llama", LITERT)
 # Metrics endpoints: the scrape-only token, else the API-key policy.
 METRICS_PATHS = ("/metrics", "/metrics/sd")
 _STATE_OF = {"ready": "ready", "loading": "starting", "down": "down"}
@@ -144,7 +148,8 @@ CUT_EVENT_AFTER = 1.0
 # A client's X-Request-Id is kept when it is up to 128 visible ASCII characters.
 _REQUEST_ID = re.compile(r"[\x21-\x7e]{1,128}")
 # The flag carrying the context size in each engine's recorded command.
-_CTX_FLAGS = {VLLM: ("--max-model-len",), SGLANG: ("--context-length",)}
+_CTX_FLAGS = {VLLM: ("--max-model-len",), SGLANG: ("--context-length",),
+              LITERT: ("--max-num-tokens",)}
 
 
 _decision_cache: dict[str, bool] = {}
@@ -502,6 +507,8 @@ class LocalModels:
         if m.backend in (VLLM, SGLANG):
             # Paged KV: every sequence draws on one pool, each up to max-model-len.
             return {"request_context": ctx, "context_shared": True}
+        if m.backend == LITERT:
+            return {"parallel": 1, "request_context": ctx, "context_shared": False}
         if m.backend != "llama":
             return {}
         props = self._props.get(m.pid) or self.ask_props(m)
@@ -611,7 +618,9 @@ class LocalModels:
             info["context"] = int(ctx) if ctx and ctx.isdigit() else None
             # llama-server sees through its mmproj; vllm/sglang through the
             # checkpoint's own vision tower.
-            info["vision"] = _hf_vision(m) if m.backend in (VLLM, SGLANG) else "--mmproj" in m.cmd
+            info["vision"] = (_hf_vision(m) if m.backend in (VLLM, SGLANG) else
+                              litert_has_vision(Path(m.model_path)) if m.backend == LITERT
+                              else "--mmproj" in m.cmd)
             info["embeddings"] = any(a in m.cmd for a in ("--embeddings", "pooling",
                                                           "--is-embedding"))
             info["decision"] = _is_decision(m.model_path)

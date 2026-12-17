@@ -36,8 +36,8 @@ from llm_runner import pins as pins_mod
 from llm_runner import registry
 from llm_runner import cv
 from llm_runner import engines as engines_mod
-from llm_runner.backends import (BIN_ENGINES, CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LLAMA,
-                                 OMNI, ONNX, PY_ENGINES, SGLANG, TRITON, VLLM)
+from llm_runner.backends import (BIN_ENGINES, CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LITERT,
+                                 LLAMA, OMNI, ONNX, PY_ENGINES, SGLANG, TRITON, VLLM)
 from llm_runner.registry import MODELS_DIR, ModelSpec, discover_models
 
 
@@ -425,6 +425,13 @@ def _warn_foreign_flags(ctx: click.Context, backend: str) -> None:
         # the runtime flags; everything else travels per request.
         groups = {LLAMA: _LLAMA_ONLY_PARAMS, hf: _HF_ENGINE_PARAMS,
                   "text-model": _TEXT_MODEL_PARAMS}
+    elif backend == LITERT:
+        # LiteRT-LM takes the context and --reasoning/--no-reasoning; its KV
+        # cache, slots and the rest are its own (-X for its server's flags).
+        groups = {LLAMA: {k: v for k, v in _LLAMA_ONLY_PARAMS.items() if k != "reasoning"},
+                  hf: _HF_ENGINE_PARAMS,
+                  "llama/vllm/sglang": {k: v for k, v in _TEXT_MODEL_PARAMS.items()
+                                        if k != "ctx_size"}}
     else:
         groups = {hf: _HF_ENGINE_PARAMS} if backend == LLAMA else {LLAMA: _LLAMA_ONLY_PARAMS}
     if backend not in (LLAMA, VLLM):
@@ -2149,11 +2156,12 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 @cli.command()
 @click.argument("model", required=False)
 @click.option("--backend", type=click.Choice(["auto", LLAMA, VLLM, SGLANG, DECIDER, OMNI,
-                                              ONNX, TRITON]),
+                                              ONNX, TRITON, LITERT]),
               default="auto", show_default=True,
               help="Serving engine. auto = llama-server for a GGUF, vllm for a "
                    "Hugging Face checkpoint directory, omni (vLLM-Omni) for a "
-                   "diffusers pipeline, onnx (ONNX Runtime) for a CV model. sglang "
+                   "diffusers pipeline, onnx (ONNX Runtime) for a CV model, litert "
+                   "(LiteRT-LM) for a .litertlm file. sglang "
                    "serves the same checkpoints as vllm, and triton (in Docker; "
                    "TensorRT on a GPU) the same CV models as onnx; both only when "
                    "asked for.")
@@ -2522,6 +2530,13 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     elif backend != OMNI and detected == OMNI:
         raise click.UsageError(
             f"'{model_path.name}' is a diffusers pipeline; only --backend omni serves it.")
+    elif backend != LITERT and detected == LITERT:
+        raise click.UsageError(
+            f"'{model_path.name}' is a LiteRT-LM model; only --backend litert serves it.")
+    elif backend == LITERT and detected != LITERT:
+        raise click.UsageError(
+            f"'{model_path.name}' is not a LiteRT-LM model (.litertlm); the litert backend "
+            "serves those.")
     elif backend == LLAMA and model_path.is_dir():
         raise click.UsageError(
             f"'{model_path.name}' is a Hugging Face checkpoint directory; "
@@ -2568,7 +2583,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                                "--kv-quant q8_0 (→ fp8) or f16.")
     # decider.serve speaks the decision protocol itself; on the other engines a
     # decision model only serves raw completions.
-    decision = backend not in (DECIDER, OMNI, *CV_BACKENDS) and (
+    decision = backend not in (DECIDER, OMNI, LITERT, *CV_BACKENDS) and (
         spec.decision if spec else backends.is_decision_model(model_path))
     if decision:
         click.echo(f"note: '{model_path.name}' is a decision model — its answers are "
@@ -2577,7 +2592,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
 
     # Default embeddings mode by filename when the user didn't force it.
     stem = model_path.stem if model_path.is_file() else model_path.name
-    if backend == OMNI or backend in CV_BACKENDS:
+    if backend in (OMNI, LITERT) or backend in CV_BACKENDS:
         embeddings = False
     elif embeddings is None:
         embeddings = registry.looks_like_embedding_model(stem, model_path)
@@ -2603,7 +2618,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         if draft_spec:
             click.echo("Ignoring --draft: speculative decoding doesn't apply to "
                        "embedding servers.", err=True)
-    elif not no_draft and backend != OMNI and backend not in CV_BACKENDS:
+    elif not no_draft and backend not in (OMNI, LITERT) and backend not in CV_BACKENDS:
         if draft_spec == registry.BUILTIN_DRAFT:
             draft_path, spec_type = _builtin_draft(model_path, backend, spec_type)
         else:
@@ -2638,6 +2653,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     elif backend in CV_BACKENDS:
         cmd = _cv_cmd(backend, binary, model_path, name=name, port=chosen_port,
                       runtime=runtime, extra=extra_args)
+    elif backend == LITERT:
+        cmd = backends.build_litert_cmd(binary, model_path, name=name, port=chosen_port,
+                                        ctx_size=ctx_size, host=config_mod.get_bind_host(),
+                                        reasoning=reasoning, extra=extra_args)
     elif backend in HF_ENGINES:
         if gpu_mem is None:
             picked = backends.default_gpu_mem(backend)
@@ -2828,7 +2847,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     if wait:
         # vllm/sglang load weights, profile memory and capture CUDA graphs
         # before they listen; llama-server is usually up in seconds.
-        timeout = 600 if backend in (*PY_ENGINES, DECIDER, TRITON) else 120
+        timeout = 600 if backend in (*PY_ENGINES, DECIDER, TRITON, LITERT) else 120
         t0 = time.time()
         if _wait_healthy(rec, timeout=timeout):
             proc.record_event(rec.name, "ready", f"pid {rec.pid} port {rec.port} after "
@@ -2854,6 +2873,11 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                    "--wait to block on /health. Generate with POST /v1/images/generations "
                    f"(model \"{name}\"; num_inference_steps, guidance_scale and seed per "
                    "request).")
+    elif backend == LITERT:
+        click.echo("Note: LiteRT-LM loads the model before it listens (~30 s; the first "
+                   "start on a GPU also compiles it, minutes); use --wait to block on "
+                   "/health. It serves one request at a time and keeps the KV cache of "
+                   "the latest conversation only.")
     if backend in CV_BACKENDS:
         click.echo(f"Infer: POST /v2/models/{name}/infer (Triton's HTTP API; through the "
                    f"gateway too). Config: GET /v2/models/{name}/config.")
