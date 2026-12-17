@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.44.0] - 2026-12-17
+
 ### Added
 
 - The `litert` backend: Google's LiteRT-LM on `.litertlm` models (TensorRT-RTX
