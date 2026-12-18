@@ -1,6 +1,7 @@
 """Request → page images → the model, page by page → blocks and markdown."""
 from __future__ import annotations
 
+import re
 import sys
 import time
 import traceback
@@ -99,6 +100,11 @@ class OcrService:
         if not any(b.text.strip() or b.html for b in blocks) and not inputs.is_blank(page):
             warnings.append({"code": "no_text", "page": page.number, "message":
                              "the model found no text on this page, and the page isn't blank"})
+        bare = sum(1 for b in blocks if b.type == "list_item" and _MARKER.fullmatch(b.text.strip()))
+        if bare:
+            warnings.append({"code": "empty_list_items", "page": page.number, "message":
+                             f"{bare} list item(s) came out as only a number or bullet; their "
+                             "text may be lost (the raw answer has what the model wrote)"})
         out = _page_info(page)
         out["finish_reason"] = c.finish
         if "markdown" in include:
@@ -118,6 +124,10 @@ class OcrService:
                              f"the model's answer could not be read as blocks "
                              f"({type(e).__name__}); it is one text block"})
             return [Block("text", text.strip())]
+
+
+# a list item's marker alone: "1.", "ii.", "a)", "(3)", "-"
+_MARKER = re.compile(r"[-*+•]|\(?\w{1,4}[.)]")
 
 
 def _page_info(page: Page) -> dict:

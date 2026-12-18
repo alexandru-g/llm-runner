@@ -100,6 +100,7 @@ The request fails only when every page did.
 | `repetition_cut` | The model started repeating itself; the copies were cut, and whatever came after is missing. |
 | `page_failed` | See the page's `error`. |
 | `no_text` | The model found no text on a page that isn't blank: a photo, or a page it failed to read. A blank page has empty `markdown` and no warning. |
+| `empty_list_items` | Some list items came out as only their number or bullet, so their text may be missing; `raw` has what the model wrote. |
 | `unstructured_output`, `unparsed_output` | The model didn't write its own format, so the blocks are plain text. |
 
 | status | code | |

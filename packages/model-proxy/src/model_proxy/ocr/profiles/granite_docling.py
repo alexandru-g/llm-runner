@@ -103,15 +103,7 @@ def _take_box(s: str):
 def _element(name: str, attrs: dict, inner: str) -> list[Block]:
     btype = _TYPES.get(name, "other")
     if btype == "list":
-        # <list><ldiv/>item<ldiv/>item, or the items as elements
-        if "<ldiv/>" not in inner:
-            return _elements(inner) or [Block("list_item", _plain(inner), _take_box(inner)[0])]
-        items = []
-        for part in inner.split("<ldiv/>"):
-            box, rest = _take_box(part)
-            if _plain(rest):
-                items.append(Block("list_item", _plain(rest), box))
-        return items
+        return _list(inner)
     caption = []
     if btype in ("picture", "table"):           # its caption sits inside it
         m = re.search(r"<caption\b[^>]*>(.*?)(?:</caption>|\Z)", inner, re.S)
@@ -134,6 +126,45 @@ def _element(name: str, attrs: dict, inner: str) -> list[Block]:
         return [Block("heading", _plain(rest), box,
                       level=int(level) if level.isdigit() else 1)]
     return [Block(btype, _plain(rest), box)]
+
+
+_LIST_PARTS = re.compile(r"<ldiv\s*/>|<ldiv>(.*?)(?:</ldiv>|\Z)|<list\b((?:\s+\w+=\"[^\"]*\")*)\s*>", re.S)
+
+
+def _list(inner: str) -> list[Block]:
+    """A list's items. Each starts at an ldiv, ``<ldiv/>`` or one that holds
+    its marker (``<ldiv><marker>1.</marker></ldiv>``); its location tokens and
+    text follow, up to the next ldiv. A nested list comes after its item."""
+    if "<ldiv" not in inner:                    # the items as elements, or one
+        return _elements(inner) or [Block("list_item", _plain(inner), _take_box(inner)[0])]
+    items: list[tuple[str, list[str], list[Block]]] = []    # marker, text, nested
+    pos = 0
+    while True:
+        m = _LIST_PARTS.search(inner, pos)
+        if items or (m and m.start() > pos):
+            text = inner[pos:m.start() if m else len(inner)]
+            if items:
+                items[-1][1].append(text)
+            elif _plain(text):                  # text before the first ldiv
+                items.append(("", [text], []))
+        if not m:
+            break
+        if m.group(0).startswith("<list"):
+            nested, pos = _inner(inner, "list", m.end())
+            if not items:
+                items.append(("", [], []))
+            items[-1][2].extend(_list(nested))
+            continue
+        items.append((_plain(m.group(1) or ""), [], []))
+        pos = m.end()
+    out = []
+    for marker, parts, nested in items:
+        box, rest = _take_box("".join(parts))
+        text = " ".join(x for x in (marker, _plain(rest)) if x)
+        if text:
+            out.append(Block("list_item", text, box))
+        out += nested
+    return out
 
 
 def _plain(s: str) -> str:

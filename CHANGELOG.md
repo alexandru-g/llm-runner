@@ -7,6 +7,20 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.44.2] - 2026-12-18
+
+### Fixed
+
+- OCR with Granite Docling V2 lost the text of every list item and kept only
+  its number: the model writes each item's marker inside its `<ldiv>`
+  (`<ldiv><marker>1.</marker></ldiv>` and then the text), and the parser only
+  knew the bare `<ldiv/>` form. Items now keep their marker and their text
+  ("1. The price is ..."), in the blocks and in the Markdown, and a list
+  nested in an item follows it. Text already read with this model is missing
+  its list items and needs reading again.
+- `/v1/ocr` warns (`empty_list_items`) when a list item comes out as only a
+  number or bullet, for any model, so a miss like this can't pass silently.
+
 ## [1.44.1] - 2026-12-17
 
 ### Fixed

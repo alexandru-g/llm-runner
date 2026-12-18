@@ -119,6 +119,34 @@ def test_granite_docling():
     assert p.extra_body == {"skip_special_tokens": False}
 
 
+def _li(marker, y):
+    return (f'<ldiv><marker>{marker}</marker></ldiv><location value="{y}"/><location value="54"/>'
+            f'<location value="459"/><location value="{y + 10}"/>')
+
+
+# the form Granite Docling V2 writes: each item's marker in its ldiv, its text after
+MARKED = ('<doclang><heading level="2">' + LOC + 'Part 3 - Price</heading>'
+          '<list class="ordered">' + _li("1.", 68) + 'The price is 1 234.50, plus tax.'
+          + _li("2.", 90) + 'It <bold>includes</bold> travel.' + _li("3.", 110) + 'As follows:'
+          '<list class="ordered">' + _li("i.", 120) + 'the contract' + _li("ii.", 130)
+          + 'its annexes</list>' + _li("4.", 140) + 'Paid monthly.</list>'
+          '<list class="ordered">' + _li("a)", 150) + 'cut off he')
+
+
+def test_granite_docling_list_markers():
+    b = profiles.get("granite-docling-v2")().parse(MARKED)
+    assert [(x.type, x.text) for x in b] == [
+        ("heading", "Part 3 - Price"), ("list_item", "1. The price is 1 234.50, plus tax."),
+        ("list_item", "2. It includes travel."), ("list_item", "3. As follows:"),
+        ("list_item", "i. the contract"), ("list_item", "ii. its annexes"),
+        ("list_item", "4. Paid monthly."), ("list_item", "a) cut off he")]
+    assert b[1].bbox == (68 / 512, 54 / 512, 459 / 512, 78 / 512)
+    assert to_markdown(b).splitlines()[2:5] == [
+        "1. The price is 1 234.50, plus tax.", "2. It includes travel.", "3. As follows:"]
+    # an item with no text keeps its marker
+    assert [x.text for x in profiles.get("granite-docling-v2")().parse(
+        f'<doclang><list>{_li("1.", 0)}</list></doclang>')] == ["1."]
+
 def test_detect(tmp_path):
     def gguf(name):
         f = tmp_path / name
@@ -348,6 +376,13 @@ def test_no_text_on_a_page_that_is_not_blank_warns(ocr):
     _, d = _post(ocr("glm-ocr", ("", "stop")), {"documents": [_b64(_img())]})
     assert d["warnings"] == []                      # blank paper, and nothing else to say
 
+
+def test_list_items_without_text_warn(ocr):
+    url = ocr("granite-docling-v2", (MARKED, "stop"), ('<doclang><list>' + _li("1.", 0) + _li("2.", 9)
+                                                       + 'two</list></doclang>', "stop"))
+    _, d = _post(url, {"documents": [_b64(_pdf(2))]})
+    assert [(w["code"], w["page"]) for w in d["warnings"]] == [("empty_list_items", 2)]
+    assert "1 list item(s)" in d["warnings"][0]["message"]
 
 def test_blank_pages():
     def blank(raw):
