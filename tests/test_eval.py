@@ -122,7 +122,10 @@ def test_shipped_suites_light_is_a_subset_of_full():
             assert {i["id"] for i in light} <= set(ids), s.name
         assert 0 < len(light) < len(full) or s.name == "long_context", s.name
         for i in full:
-            assert i["messages"] and i["check"], (s.name, i["id"])
+            if s.needs == "decide":
+                assert i["state"] and i["truth"], (s.name, i["id"])
+            else:
+                assert i["messages"] and i["check"], (s.name, i["id"])
 
 
 def test_long_context_fits_the_model():
@@ -402,3 +405,190 @@ def test_the_gateway_routes_around_a_model_being_evaluated(env, tmp_path, monkey
     proc.release("glm-ocr")
     status, out = _call(env["port"], "POST", "/v1/chat/completions", {"model": "glm-ocr"})
     assert status == 200 and out["who"] == "glm"
+
+
+# -------------------------------------------------------------- decisions --
+
+DECISION_SUITE = """version: '1'
+needs: decide
+about: made-up labelled records
+questions: questions.json
+examples: labelled.jsonl
+items:
+  - {id: inline, state: 'a third one', answers: {kind: c},
+     questions: {kind: {type: choice, instructions: 'Which?', criteria: [a, b, c]}}}
+"""
+
+
+def _decider(fake: Fake):
+    """A decision endpoint: choice 0.7 on the first label, noul P(true) 0.9,
+    score mostly the middle level."""
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fake.requests.append(body)
+            answers = {}
+            for qid, q in body["questions"].items():
+                crit = q.get("criteria")
+                if q["type"] == "noul":
+                    answers[qid] = {"type": "noul", "noul": 0.9, "confidence": 0.9}
+                elif q["type"] == "score":
+                    answers[qid] = {"type": "score", "score": 1.0,
+                                    "probabilities": {"0": 0.2, "1": 0.6, "2": 0.2}}
+                else:
+                    keys = list(crit)
+                    rest = 0.3 / (len(keys) - 1)
+                    answers[qid] = {"type": "choice", "choice": keys[0], "probabilities":
+                                    {k: (0.7 if i == 0 else rest) for i, k in enumerate(keys)}}
+                if "calibration" in body:
+                    answers[qid]["calibrated"] = True
+            data = json.dumps({"model": "tiny", "answers": answers, "warnings": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    return H
+
+
+@pytest.fixture
+def deciding(tmp_path, monkeypatch):
+    for attr, sub in (("STATE_DIR", ""), ("STATE_FILE", "running.json"),
+                      ("AUTOSTART_FILE", "autostart.json"), ("LOG_DIR", "logs")):
+        monkeypatch.setattr(proc, attr, tmp_path / "state" / sub if sub else tmp_path / "state")
+    d = tmp_path / "suites"
+    d.mkdir()
+    (d / "doc.yaml").write_text(DECISION_SUITE)
+    (d / "mine.yaml").write_text(SUITE)                         # a chat suite beside it
+    (d / "questions.json").write_text(json.dumps({
+        "kind": {"type": "choice", "instructions": "Which kind?", "criteria": {"a": "A", "b": None}},
+        "urgent": {"type": "noul", "instructions": "It is urgent."},
+        "level": {"type": "score", "instructions": "How bad?", "criteria": ["low", "mid", "high"]}}))
+    (d / "labelled.jsonl").write_text(
+        json.dumps({"state": {"text": "one"}, "answers": {"kind": "a", "urgent": True, "level": 1}})
+        + "\n" + json.dumps({"state": {"text": "two"}, "answers": {"kind": "b", "urgent": False}})
+        + "\n")
+    monkeypatch.setattr(suites, "user_suites_dir", lambda: d)
+    fake = Fake()
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _decider(fake))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    rec = proc.RunningProcess(name="tiny.decide", pid=999998, port=port, started_at=0.0,
+                              model_path="/m/tiny.gguf", log_file="", backend="decide",
+                              cmd=["systemone-proxy", "serve", "--backend",
+                                   "http://127.0.0.1:1", "--port", str(port),
+                                   "--profile", "native"])
+    proc.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    proc.STATE_FILE.write_text(json.dumps([vars(rec)]))
+    monkeypatch.setattr(proc, "list_running", lambda: [rec])
+    monkeypatch.setattr(proc, "find", lambda n: rec if n == "tiny.decide" else None)
+    yield fake, rec
+    httpd.shutdown()
+
+
+def test_a_decision_suite_reads_the_calibration_files(deciding):
+    s = suites.find("doc")
+    assert s.needs == "decide"
+    items = s.items(FULL, None)
+    assert [i["id"] for i in items] == ["inline", "doc-02", "doc-03"]
+    assert all(i["light"] for i in items)                     # none marked: the first 20
+    assert items[1]["truth"] == {"kind": 0, "urgent": 0, "level": 1}
+    assert items[2]["truth"] == {"kind": 1, "urgent": 1}
+    assert items[0]["truth"] == {"kind": 2} and set(items[0]["questions"]) == {
+        "kind", "urgent", "level"}                            # its own beside the shared ones
+
+
+@pytest.mark.parametrize("bad, msg", [
+    ({"state": "x", "answers": {"kind": "z"}}, "kind: 'z' is not one of its labels"),
+    ({"state": "x", "answers": {"nope": 1}}, "an answer for 'nope'"),
+    ({"state": "x", "answers": {"urgent": "yes"}}, "a noul answer is true or false"),
+    ({"answers": {"kind": "a"}}, "needs state and answers")])
+def test_a_bad_decision_item_is_refused(deciding, bad, msg):
+    (suites.user_suites_dir() / "labelled.jsonl").write_text(json.dumps(bad) + "\n")
+    with pytest.raises(ValueError, match=msg):
+        suites.find("doc")
+
+
+def test_the_state_hash_matches_calibrate():
+    from llm_runner.evals.decisions import state_hash
+    assert state_hash({"b": 1, "a": "é"}) == "aa58fba8483623be"   # as systemone-proxy's
+
+
+def test_a_decision_endpoint_gets_the_decision_suites_unheld(deciding):
+    fake, rec = deciding
+    plan = runner.make_plan(rec, LIGHT)
+    assert [s.name for s, _ in plan.suites] == ["decisions", "doc"]
+    assert plan.kind == runner.DECIDE and plan.hold is False
+    holds = []
+    result = runner.run(runner.make_plan(rec, LIGHT, ["doc"]), deadline_s=600,
+                        on_item=lambda *a: holds.append(proc.holds().get("tiny.decide")))
+    assert holds and not any(holds)                           # never held
+    s = result["suites"]["doc"]
+    # one row per labelled question: kind a ok, urgent ok, level ok, kind b no, urgent false no,
+    # kind c no
+    assert (s["ran"], s["passed"]) == (6, 3) and s["score"] == 0.5
+    assert s["log_loss"] > 0 and 0 <= s["ece"] <= 1 and s["brier"] > 0
+    assert result["kind"] == "decide" and result["held"] is False
+    rows = {r["id"]: r for r in store.run_items(result["id"])}
+    assert rows["doc-02/urgent"]["passed"] is True and rows["doc-02/urgent"]["p_right"] == 0.9
+    assert "right is False" in rows["doc-03/urgent"]["reason"]
+    assert rows["doc-02/kind"]["seconds"] == pytest.approx(rows["doc-02/level"]["seconds"])
+    assert "calibration" not in fake.requests[0]
+    assert result["speed"]["seconds_per_item"] is not None
+
+
+def test_a_held_decision_eval(deciding):
+    fake, rec = deciding
+    holds = []
+    runner.run(runner.make_plan(rec, LIGHT, ["doc"], hold=True), deadline_s=600,
+               on_item=lambda *a: holds.append(proc.holds().get("tiny.decide")))
+    assert all(h and h["by"] == "eval" for h in holds) and proc.holds() == {}
+
+
+def test_an_eval_with_a_calibration_leaves_out_what_it_was_fitted_on(deciding):
+    from llm_runner.evals.decisions import state_hash
+    fake, rec = deciding
+    cal = {"format": "systemone-calibration/1", "name": "kinds", "models": {},
+           "examples": [state_hash({"text": "one"})]}
+    plan = runner.make_plan(rec, FULL, ["doc"], calibration=cal)
+    assert plan.left_out == 1 and [i["id"] for i in plan.suites[0][1]] == ["inline", "doc-03"]
+    result = runner.run(plan, deadline_s=None)
+    assert all(r["calibration"] == cal for r in fake.requests)
+    assert result["calibration"] == {"name": "kinds", "left_out": 1}
+    assert all(r.get("calibrated") for r in store.run_items(result["id"]))
+    with pytest.raises(runner.EvalError, match="--calibration is for decision endpoints"):
+        runner.make_plan(_rec(), LIGHT, calibration=cal)
+
+
+def test_chat_evals_skip_decision_suites(served):
+    fake, rec = served
+    plan = runner.make_plan(rec, LIGHT)
+    assert plan.skipped["decisions"] == "for decision endpoints"
+
+
+def test_a_decision_result_is_tied_to_the_proxy_and_the_engine_behind(monkeypatch):
+    llama = _rec(port=8083, name="m", pid=4242)
+    monkeypatch.setattr(proc, "list_running", lambda: [llama])
+    monkeypatch.setattr(store, "_proxy_version", lambda b: "0.5.0")
+    import llm_runner.llama_builds as lb
+    monkeypatch.setattr(lb, "running", lambda pid: "b12977")
+    monkeypatch.setattr(lb, "label", lambda b: b)
+    cmd = ["systemone-proxy", "serve", "--backend", "http://127.0.0.1:8083", "--profile", "native"]
+    assert store.engine_of("decide", None, 1, cmd) == "decide 0.5.0 on llama b12977"
+    a = store.fingerprint_of(cmd, "/m/x.gguf", "decide", "decide 0.5.0 on llama b12977", "", [])
+    b = store.fingerprint_of(cmd[:-1] + ["quyet"], "/m/x.gguf", "decide",
+                             "decide 0.5.0 on llama b12977", "", [])
+    assert a["quality"] != b["quality"]                       # another profile reads it
+
+
+def test_cli_eval_of_a_decision_endpoint(deciding):
+    fake, rec = deciding
+    r = CliRunner().invoke(cli.cli, ["eval", "tiny.decide", "--suite", "doc"])
+    assert r.exit_code == 0, r.output
+    assert "keeps serving its traffic" in r.output
+    assert "LOG LOSS" in r.output and "per question" in r.output
+    r = CliRunner().invoke(cli.cli, ["evals"])
+    assert "tiny.decide" in r.output and "doc" in r.output

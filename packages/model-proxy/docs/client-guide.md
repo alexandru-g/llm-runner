@@ -299,6 +299,25 @@ question's type, instructions and options:
 A calibration holds for data like its examples. When what you send changes
 (new kinds of record, new options), label a fresh set and run it again.
 
+**Measuring it.** The same labelled files make an eval suite, so you can
+score every decision model on your task and route by it (`llmctl eval`,
+llmctl 1.46+). On the machine that runs the endpoint, put beside your files
+a `<config dir>/evals/<name>.yaml`:
+
+```yaml
+version: "1"
+needs: decide
+questions: questions.json
+examples: held-out.jsonl
+```
+
+and run `llmctl eval <model>.decide --suite <name>` (add `--calibration
+kinds.calib.json` to score calibrated answers; the records it was fitted on
+are left out). It reports accuracy with its 95% interval, log loss, Brier
+score and calibration error, and the gateway then routes `"model":
+"decide"` with `X-Llmctl-Route: best` and `X-Llmctl-Suites: <name>` by it.
+Keep some labelled records out of the calibration to evaluate on.
+
 ## Errors
 
 Every error is JSON: `{"error": {"code": "...", "message": "..."}}`.

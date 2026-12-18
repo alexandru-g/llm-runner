@@ -1477,6 +1477,31 @@ patterns), `no_call`, `not_call`, `answer` (regexes and strings) and `any_of`.
 An item can carry a `weight` and be `critical` (its failures are listed apart,
 in the results and in `/v1/models`).
 
+**Decision endpoints** (`<model>.decide`) get the decision suites instead:
+labelled records sent to `/v1/systemone`. The shipped `decisions` suite
+(made-up, clear-cut records: 8 light / 14 full) checks that a model answers
+sanely at all; a project suite holds your own task. Each labelled question
+is one scored row: right when the top answer is the right one. Beside the
+score (accuracy) each suite reports log loss, Brier score and calibration
+error (ECE): how far its probabilities can be trusted. A project decision
+suite reads the same files as `llmctl decide calibrate`:
+
+```yaml
+# <config dir>/evals/doc-types.yaml
+version: "1"
+needs: decide
+questions: questions.json       # beside this file: {id: question}
+examples: labelled.jsonl        # one {state, answers} per line
+```
+
+When no item is marked `light`, the first 20 are. `--calibration FILE`
+sends a calibration with every item, to score what its clients get, and
+leaves out the records it was fitted on. A decision endpoint is often the
+only copy, so it isn't held unless you pass `--hold`: the eval runs beside
+its traffic, and its speed is measured that way. A result is tied to the
+proxy's version and the llama.cpp build behind it too, so upgrading either
+makes it stale.
+
 While it runs, the model is **held**: the gateway sends requests for a group
 or label to other models, and answers a request for it by name with 503 and a
 Retry-After. Requests already running finish first. Items go one at a time,

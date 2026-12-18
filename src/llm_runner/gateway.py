@@ -638,10 +638,12 @@ class LocalModels:
             info["vision"] = bool(behind and "--mmproj" in behind.cmd)
             info["decision"] = True
             info.update(self.decision_spec(m))
+            info["eval"] = self.eval_of(m)
         elif m.backend == DECIDER:
             info["vision"] = False
             info["decision"] = True
             info.update(self.decision_spec(m))
+            info["eval"] = self.eval_of(m)
         elif m.backend == backends.OCR:
             info["vision"] = True           # it reads pages, if nothing else
             info["decision"] = False

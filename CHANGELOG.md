@@ -7,6 +7,23 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.46.0] - 2026-12-18
+
+### Added
+
+- `llmctl eval` measures decision endpoints (`<model>.decide`). They get the
+  decision suites: the shipped `decisions` smoke suite (made-up, clear-cut
+  records) and project suites with `needs: decide`, which can read the same
+  `questions.json` and labelled JSON Lines as `llmctl decide calibrate`.
+  Each labelled question is a scored row (right when the top answer is);
+  suites also report log loss, Brier score and calibration error.
+  `--calibration FILE` scores calibrated answers and leaves out the records
+  the calibration was fitted on (calibration files now list them). Decision
+  endpoints aren't held during an eval unless `--hold` is given. Results
+  are published in `/v1/models` like chat models', so `"model": "decide"`
+  routes by score, and are tied to the proxy's version and the llama.cpp
+  build behind it.
+
 ## [1.45.0] - 2026-12-18
 
 ### Added

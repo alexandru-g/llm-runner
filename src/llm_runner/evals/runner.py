@@ -8,6 +8,7 @@ entirely.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import statistics
 import threading
@@ -21,7 +22,7 @@ from llm_runner import labels as labels_mod
 from llm_runner import process as proc
 from llm_runner import speedtest as st
 from llm_runner import tool_schemas
-from llm_runner.evals import checks, store
+from llm_runner.evals import checks, decisions, store
 from llm_runner.evals.suites import FULL, LIGHT, Suite, all_suites
 
 DEADLINE_S = {LIGHT: 600.0, FULL: None}
@@ -40,16 +41,26 @@ class EvalError(Exception):
     pass
 
 
+CHAT, DECIDE = "chat", "decide"
+
+
 @dataclass
 class Plan:
     rec: proc.RunningProcess
-    target: st.Target
+    target: st.Target | None          # None for a decision endpoint
     tier: str
     labels: list[str]
     context: int | None
     suites: list[tuple[Suite, list[dict]]]
     skipped: dict[str, str] = field(default_factory=dict)      # suite: why
     thinking: bool = False
+    kind: str = CHAT
+    # held: the gateway routes around it while the eval runs (chat models,
+    # and decision endpoints with --hold: one is often the only copy, so it
+    # runs alongside its live traffic by default)
+    hold: bool = True
+    calibration: dict | None = None
+    left_out: int = 0                  # items the calibration was fitted on
 
     @property
     def items(self) -> int:
@@ -63,7 +74,17 @@ def _thinks(rec: proc.RunningProcess, labels: list[str]) -> bool:
     return "reasoning" in labels and not off
 
 
-def make_plan(rec: proc.RunningProcess, tier: str, only: list[str] | None = None) -> Plan:
+def is_decision_endpoint(rec: proc.RunningProcess) -> bool:
+    from llm_runner.backends import DECIDE as DECIDE_BACKEND, DECIDER
+    return rec.backend in (DECIDE_BACKEND, DECIDER)
+
+
+def make_plan(rec: proc.RunningProcess, tier: str, only: list[str] | None = None, *,
+              hold: bool | None = None, calibration: dict | None = None) -> Plan:
+    if is_decision_endpoint(rec):
+        return _decision_plan(rec, tier, only, hold=bool(hold), calibration=calibration)
+    if calibration is not None:
+        raise EvalError("--calibration is for decision endpoints.")
     t = st.target_of(rec)
     if t.kind != st.TEXT or t.completion:
         raise EvalError(f"{rec.name} isn't a chat model (eval scores chat models).")
@@ -80,6 +101,9 @@ def make_plan(rec: proc.RunningProcess, tier: str, only: list[str] | None = None
     for name, s in known.items():
         if only and name not in only:
             continue
+        if s.needs == DECIDE:
+            plan.skipped[name] = "for decision endpoints"
+            continue
         if s.needs not in labels:
             plan.skipped[name] = f"not a {s.needs} model"
             continue
@@ -95,6 +119,40 @@ def make_plan(rec: proc.RunningProcess, tier: str, only: list[str] | None = None
     if not plan.suites:
         raise EvalError(f"No suite applies to {rec.name}: "
                         + "; ".join(f"{k}: {v}" for k, v in plan.skipped.items()))
+    return plan
+
+
+def _decision_plan(rec: proc.RunningProcess, tier: str, only: list[str] | None, *,
+                   hold: bool, calibration: dict | None) -> Plan:
+    """A decision endpoint (``<model>.decide``): the decision suites only.
+    With a calibration, the items it was fitted on are left out, so the
+    scores aren't flattered."""
+    known = {s.name: s for s in all_suites() if s.needs == DECIDE}
+    if only:
+        unknown = [n for n in only if n not in known]
+        if unknown:
+            raise EvalError(f"No decision suite {', '.join(unknown)}. Decision suites: "
+                            f"{', '.join(known) or 'none'}.")
+    fitted = set((calibration or {}).get("examples") or ())
+    plan = Plan(rec, None, tier, [DECIDE], None, [], kind=DECIDE, hold=hold,
+                calibration=calibration)
+    for name, s in known.items():
+        if only and name not in only:
+            continue
+        items = s.items(tier, None)
+        if fitted:
+            kept = [i for i in items if decisions.state_hash(i["state"]) not in fitted]
+            plan.left_out += len(items) - len(kept)
+            items = kept
+        if not items:
+            plan.skipped[name] = "no items" + (" the calibration wasn't fitted on" if fitted
+                                               else "")
+            continue
+        plan.suites.append((s, items))
+    if not plan.suites:
+        raise EvalError(f"No decision suite applies to {rec.name}: "
+                        + ("; ".join(f"{k}: {v}" for k, v in plan.skipped.items())
+                           or "there are none"))
     return plan
 
 
@@ -268,63 +326,102 @@ def run(plan: Plan, *, deadline_s: float | None,
         say: Callable[[str], None] = lambda s: None) -> dict:
     """Run the plan with the model held (no new item after ``deadline_s``
     seconds; None: none); save and return the result."""
-    rec, t = plan.rec, plan.target
+    rec = plan.rec
     node = config_mod.get_cluster().node_name
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + rec.name
     started = time.time()
     order = _interleave(plan)
-    box = checks.sandbox()
-    model = st.served_model(t)
-    cap = ITEM_CAP_S[plan.tier]
-    extra_tokens = THINKING_TOKENS[plan.tier] if plan.thinking else 0
-    rows: list[dict] = []
     until = started + deadline_s if deadline_s else None
-    reshape = tool_schemas.reshapes(rec.backend, rec.cmd, rec.model_path,
-                                    rec.tool_schemas) is not None
     proc.record_event(rec.name, "eval_start", f"{plan.tier}, {len(order)} items",
                       pid=rec.pid, by="eval")
-    with Hold(rec, until):
-        if not drain(t, say=say):
+    with Hold(rec, until) if plan.hold else contextlib.nullcontext():
+        if plan.hold and plan.target is not None and not drain(plan.target, say=say):
             say("Requests are still running on it; starting anyway.")
-        for n, (suite, item) in enumerate(order, 1):
-            row = {"suite": suite.name, "id": item["id"], "source": item.get("source"),
-                   "weight": item.get("weight", 1), "critical": bool(item.get("critical"))}
-            left = (until - time.time()) if until else None
-            if left is not None and left <= 0:
-                row.update(passed=None, reason="not run (deadline)")
-            else:
-                try:
-                    cut = left is not None and left < cap       # the deadline comes first
-                    r = ask(t, model, item, item.get("max_tokens", 1024) + extra_tokens,
-                            left if cut else cap, reshape=reshape)
-                    ok, why = checks.check(item, r["reply"], box)
-                    if not ok and r["timed_out"] and cut:
-                        row.update(passed=None, reason="not finished (deadline)")
-                        store.save_item(run_id, row)
-                        rows.append(row)
-                        on_item(n, len(order), suite.name, row)
-                        continue
-                    if not ok and r["timed_out"]:
-                        why = "too slow (stopped at the item's time limit)"
-                    elif not ok and r["finish"] == "length":
-                        why = f"ran out of tokens ({why})"
-                    answer = r["reply"]["content"][:1500]
-                    if r["reply"]["tool_calls"]:
-                        answer += "\n[tool calls] " + json.dumps(r["reply"]["tool_calls"])[:800]
-                    row.update(passed=ok, reason=why, answer=answer,
-                               **{k: r[k] for k in ("seconds", "ttft", "prompt_tokens",
-                                                    "completion_tokens", "decode_tps", "finish")})
-                except (st.HTTPFail, OSError) as e:
-                    row.update(passed=False, reason=f"request failed: {e}"[:300])
-            store.save_item(run_id, row)
-            rows.append(row)
-            on_item(n, len(order), suite.name, row)
+        if plan.kind == DECIDE:
+            rows = _decision_rows(plan, order, until, run_id, on_item)
+        else:
+            rows = _chat_rows(plan, order, until, run_id, on_item)
     result = summarise(plan, rows, run_id, node, started, deadline_s)
     store.save_result(result)
     proc.record_event(rec.name, "eval_end",
                       f"{plan.tier}: score {result['score']:.2f}" if result["score"] is not None
                       else plan.tier, pid=rec.pid, by="eval")
     return result
+
+
+
+def _chat_rows(plan: Plan, order: list[tuple[Suite, dict]], until: float | None, run_id: str,
+               on_item: Callable[[int, int, str, dict], None]) -> list[dict]:
+    rec, t = plan.rec, plan.target
+    box = checks.sandbox()
+    model = st.served_model(t)
+    cap = ITEM_CAP_S[plan.tier]
+    extra_tokens = THINKING_TOKENS[plan.tier] if plan.thinking else 0
+    rows: list[dict] = []
+    reshape = tool_schemas.reshapes(rec.backend, rec.cmd, rec.model_path,
+                                    rec.tool_schemas) is not None
+    for n, (suite, item) in enumerate(order, 1):
+        row = {"suite": suite.name, "id": item["id"], "source": item.get("source"),
+               "weight": item.get("weight", 1), "critical": bool(item.get("critical"))}
+        left = (until - time.time()) if until else None
+        if left is not None and left <= 0:
+            row.update(passed=None, reason="not run (deadline)")
+        else:
+            try:
+                cut = left is not None and left < cap       # the deadline comes first
+                r = ask(t, model, item, item.get("max_tokens", 1024) + extra_tokens,
+                        left if cut else cap, reshape=reshape)
+                ok, why = checks.check(item, r["reply"], box)
+                if not ok and r["timed_out"] and cut:
+                    row.update(passed=None, reason="not finished (deadline)")
+                    store.save_item(run_id, row)
+                    rows.append(row)
+                    on_item(n, len(order), suite.name, row)
+                    continue
+                if not ok and r["timed_out"]:
+                    why = "too slow (stopped at the item's time limit)"
+                elif not ok and r["finish"] == "length":
+                    why = f"ran out of tokens ({why})"
+                answer = r["reply"]["content"][:1500]
+                if r["reply"]["tool_calls"]:
+                    answer += "\n[tool calls] " + json.dumps(r["reply"]["tool_calls"])[:800]
+                row.update(passed=ok, reason=why, answer=answer,
+                           **{k: r[k] for k in ("seconds", "ttft", "prompt_tokens",
+                                                "completion_tokens", "decode_tps", "finish")})
+            except (st.HTTPFail, OSError) as e:
+                row.update(passed=False, reason=f"request failed: {e}"[:300])
+        store.save_item(run_id, row)
+        rows.append(row)
+        on_item(n, len(order), suite.name, row)
+    return rows
+
+
+def _decision_rows(plan: Plan, order: list[tuple[Suite, dict]], until: float | None,
+                   run_id: str, on_item: Callable[[int, int, str, dict], None]) -> list[dict]:
+    """Each item is one request to the endpoint's own port; each of its
+    labelled questions one row."""
+    url = config_mod.local_url(plan.rec.port, "/v1/systemone")
+    cap = ITEM_CAP_S[plan.tier]
+    rows: list[dict] = []
+    for n, (suite, item) in enumerate(order, 1):
+        base = {"suite": suite.name, "source": item.get("source"),
+                "weight": item.get("weight", 1), "critical": bool(item.get("critical"))}
+        left = (until - time.time()) if until else None
+        if left is not None and left <= 0:
+            mine = [{**base, "id": f"{item['id']}/{q}", "question": q, "passed": None,
+                     "reason": "not run (deadline)"} for q in item["truth"]]
+        else:
+            try:
+                r = decisions.ask(url, item, min(cap, left) if left else cap, plan.calibration)
+                mine = [{**base, **row} for row in decisions.score(item, r["reply"], r["seconds"])]
+            except decisions.DecisionFail as e:
+                mine = [{**base, "id": f"{item['id']}/{q}", "question": q, "passed": False,
+                         "reason": f"request failed: {e}"[:300]} for q in item["truth"]]
+        for row in mine:
+            store.save_item(run_id, row)
+            rows.append(row)
+            on_item(n, len(order), suite.name, row)
+    return rows
 
 
 def summarise(plan: Plan, rows: list[dict], run_id: str, node: str, started: float,
@@ -344,6 +441,9 @@ def summarise(plan: Plan, rows: list[dict], run_id: str, node: str, started: flo
                           "ci": [round(lo, 3), round(hi, 3)],
                           "critical_failed": [r["id"] for r in ran
                                               if r.get("critical") and not r["passed"]]}
+        if plan.kind == DECIDE:
+            # how far the probabilities can be trusted, beside how often it's right
+            suites[s.name].update(decisions.metrics(ran))
     scored = [v["score"] for v in suites.values() if v["score"] is not None]
     timed = [r for r in rows if r.get("seconds") is not None]
     decode = [r["decode_tps"] for r in timed if r.get("decode_tps") and
@@ -359,7 +459,9 @@ def summarise(plan: Plan, rows: list[dict], run_id: str, node: str, started: flo
         "not_run": sum(1 for r in rows if r.get("passed") is None),
         "fingerprint": store.fingerprint(rec, _engine(rec), node, _gpus()),
         "labels": plan.labels, "context": plan.context, "thinking": plan.thinking,
-        "skipped": plan.skipped, "suites": suites,
+        "skipped": plan.skipped, "suites": suites, "kind": plan.kind, "held": plan.hold,
+        **({"calibration": {"name": plan.calibration.get("name"),
+                            "left_out": plan.left_out}} if plan.calibration else {}),
         "score": round(statistics.mean(scored), 4) if scored else None,
         "speed": {
             "decode_tps": round(statistics.median(decode), 1) if decode else None,

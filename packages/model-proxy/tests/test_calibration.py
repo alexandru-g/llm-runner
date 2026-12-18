@@ -338,6 +338,10 @@ def test_calibrate_end_to_end(tmp_path, capsys):
     assert entry["t"] == pytest.approx(2.5, rel=0.2)
     assert entry["after"]["ece"] < entry["before"]["ece"]
     assert "tiny/profile/Q8_0/1" in capsys.readouterr().out
+    assert len(result["examples"]) == 400
+    assert calibrate_cmd.state_hash(examples[0].state) in result["examples"]
+    # llmctl's eval names records the same way (tests/test_eval.py has the same value)
+    assert calibrate_cmd.state_hash({"b": 1, "a": "é"}) == "aa58fba8483623be"
 
 
 def test_endpoints_through_a_gateway():

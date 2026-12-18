@@ -12,10 +12,12 @@ A result belongs to what was measured, as two fingerprints:
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 
 from llm_runner import process as proc
@@ -43,6 +45,8 @@ QUALITY_FLAGS = {
     "--chat-template-file", "--chat-template-kwargs", "--default-chat-template-kwargs",
     "--jinja", "--override-kv", "--quantization", "--dtype", "--reasoning-parser",
     "--tool-call-parser", "--generation-config", "--override-generation-config",
+    # decision and OCR endpoints: which profile reads the model, and prompt reuse
+    "--profile", "--cache",
 }
 # Flags that are about where it listens or what it's called, not how it runs.
 IGNORED_FLAGS = {"--port", "--host", "--served-model-name", "--alias", "--log-file",
@@ -94,7 +98,44 @@ def engine_of(backend: str, runtime: dict | None, pid: int | None, cmd: list[str
     if backend == "llama":
         from llm_runner import llama_builds
         return f"llama {llama_builds.label(llama_builds.running(pid)) or (cmd[0] if cmd else '?')}"
+    if backend == "decide":
+        return f"decide {_proxy_version(cmd[0] if cmd else '')} on {_behind(cmd)}"
     return f"{backend} {cmd[0] if cmd else '?'}"
+
+
+def _proxy_version(binary: str) -> str:
+    """systemone-proxy's version: its arithmetic and prompts are part of what
+    answers. Cached by the binary's path and mtime."""
+    try:
+        mtime = Path(binary).stat().st_mtime_ns
+    except OSError:
+        return binary or "?"
+    return _version_of(binary, mtime)
+
+
+@functools.cache
+def _version_of(binary: str, mtime: int) -> str:
+    try:
+        out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10)
+        return out.stdout.strip().split()[-1] if out.returncode == 0 and out.stdout.strip() \
+            else binary
+    except (OSError, subprocess.SubprocessError):
+        return binary
+
+
+def _behind(cmd: list[str]) -> str:
+    """The engine of the model a decision endpoint reads (its --backend), so
+    a new llama.cpp build behind it makes a result stale."""
+    from urllib.parse import urlsplit
+    url = next((cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "--backend"), "")
+    try:
+        port = urlsplit(url).port
+    except ValueError:
+        port = None
+    model = next((p for p in proc.list_running() if port and p.port == port), None)
+    if model is None:
+        return url or "?"
+    return engine_of(model.backend, model.runtime, model.pid, list(model.cmd))
 
 
 def fingerprint(rec: proc.RunningProcess, engine: str, node: str, gpus: list[str]) -> dict:

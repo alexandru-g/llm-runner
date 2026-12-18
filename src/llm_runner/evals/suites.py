@@ -231,6 +231,8 @@ def _yaml_suite(name: str, text: str, origin: str) -> Suite:
     ``tool_choice``, ``max_tokens``, ``light`` (or ``tier: light``),
     ``weight`` (default 1) and ``critical`` (a failure that disqualifies)."""
     data = yaml.safe_load(text) or {}
+    if str(data.get("needs", "")) == "decide":
+        return _decision_suite(name, data, origin)
     variables = data.get("vars") or {}
     items = []
     for n, it in enumerate(data.get("items") or ()):
@@ -249,6 +251,44 @@ def _yaml_suite(name: str, text: str, origin: str) -> Suite:
     items_t = tuple(items)
     return Suite(name, str(data.get("version", "1")), str(data.get("about", "")),
                  str(data.get("needs", "chat")), lambda tier, ctx: _tiered(items_t, tier))
+
+
+def _decision_suite(name: str, data: dict, origin: str) -> Suite:
+    """A decision suite (``needs: decide``): ``questions`` shared by its
+    items, and items of ``state``, ``answers`` and optionally their own
+    ``questions``, ``id``, ``light``, ``weight`` and ``critical`` (see
+    evals.decisions; when none is marked light, the first ``light_items``,
+    default 20, are). ``examples: FILE.jsonl`` and ``questions: FILE.json``
+    (beside the suite) read the files `llmctl decide calibrate` takes, so one
+    labelled set serves both."""
+    from llm_runner.evals import decisions
+    here = Path(origin).parent if Path(origin).is_file() else Path.cwd()
+    shared = data.get("questions") or {}
+    try:
+        if isinstance(shared, str):
+            shared = json.loads((here / shared).read_text())
+        if not isinstance(shared, dict):
+            raise ValueError("questions must be an object {id: question} or a JSON file of one")
+        raw = list(data.get("items") or ())
+        if isinstance(data.get("examples"), str):
+            path = here / data["examples"]
+            raw += [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        items = [decisions.item(it, shared, name, n + 1) for n, it in enumerate(raw)]
+    except (OSError, ValueError, decisions.ItemError) as e:
+        raise ValueError(f"{origin}: {e}") from None
+    if not any(i["light"] for i in items):
+        # labelled records seldom say which are light: the first ones are
+        for i in items[:int(data.get("light_items", 20))]:
+            i["light"] = True
+    frozen = tuple(items)
+    return Suite(name, str(data.get("version", "1")), str(data.get("about", "")), "decide",
+                 lambda tier, ctx: _tiered(frozen, tier))
+
+
+@cache
+def _decision_jsonl(name: str) -> tuple[dict, ...]:
+    from llm_runner.evals import decisions
+    return tuple(decisions.item(it, {}, name, n + 1) for n, it in enumerate(_jsonl(name)))
 
 
 def user_suites_dir() -> Path:
@@ -283,6 +323,8 @@ GENERAL = [
     Suite("json", "1", "extraction into a JSON schema", "chat", _shipped("json")),
     Suite("long_context", "1", "access codes hidden in up to 64k tokens", "chat", long_context),
     Suite("vision", "1", "reading generated tables and labels", "vision", vision),
+    Suite("decisions", "1", "decision endpoints: plain choice, score and yes/no records",
+          "decide", lambda tier, ctx: _tiered(_decision_jsonl("decisions"), tier)),
 ]
 
 

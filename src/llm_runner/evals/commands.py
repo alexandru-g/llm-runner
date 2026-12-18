@@ -11,7 +11,8 @@ from llm_runner.evals import runner, store
 from llm_runner.evals.suites import FULL, LIGHT, all_suites
 
 _SHORT = {"knowledge": "know", "math": "math", "coding": "code", "instructions": "instr",
-          "tools": "tools", "json": "json", "long_context": "long", "vision": "vision"}
+          "tools": "tools", "json": "json", "long_context": "long", "vision": "vision",
+          "decisions": "decide"}
 
 
 def _pct(x: float | None) -> str:
@@ -51,17 +52,34 @@ def _pick(name: str | None) -> proc.RunningProcess:
                                   "answering), none for --full.")
 @click.option("--list", "list_suites", is_flag=True, default=False,
               help="List the suites and exit.")
+@click.option("--calibration", "calibration_file", type=click.Path(exists=True, dir_okay=False),
+              default=None, metavar="FILE",
+              help="Decision endpoints: send this calibration (from `llmctl decide "
+                   "calibrate`) with every item, to score what its clients get. Items it "
+                   "was fitted on are left out.")
+@click.option("--hold/--no-hold", "hold", default=None,
+              help="Decision endpoints: hold it (the gateway routes around it) while the "
+                   "eval runs. Off by default: one is often the only copy, so the eval "
+                   "runs alongside its traffic. Chat models are always held.")
 @click.option("--json", "as_json", is_flag=True, default=False,
               help="Print the result as JSON.")
 def eval_cmd(name: str | None, full: bool, suite_names: str | None, deadline: float | None,
-             list_suites: bool, as_json: bool) -> None:
-    """Score a running chat model: how well it answers, and how fast.
+             list_suites: bool, calibration_file: str | None, hold: bool | None,
+             as_json: bool) -> None:
+    """Score a running chat model or decision endpoint: how well it answers,
+    and how fast.
 
     Runs the eval suites against the model's own port: knowledge (MMLU-Pro),
     math (GSM8K), coding (HumanEval, run with no network), instruction
     following (IFEval), tool calls (BFCL), JSON extraction, long-context
     recall, vision for models that read images, and project suites (shipped,
     or yours in <config dir>/evals/*.yaml). Answers are checked by code.
+
+    A decision endpoint (`<model>.decide`) gets the decision suites: labelled
+    records, scored on how often the top answer is right, with log loss,
+    Brier score and calibration error beside it. A project decision suite
+    (`needs: decide`) can read the same labelled file `llmctl decide
+    calibrate` takes; see the client guide.
 
     While it runs the model is held: the gateway sends its requests to other
     models, and answers 503 to a request for it by name, so the eval has it to
@@ -82,8 +100,16 @@ def eval_cmd(name: str | None, full: bool, suite_names: str | None, deadline: fl
     tier = FULL if full else LIGHT
     rec = _pick(name)
     only = [s.strip() for s in suite_names.split(",") if s.strip()] if suite_names else None
+    calibration = None
+    if calibration_file:
+        try:
+            calibration = json.loads(open(calibration_file).read())
+        except (OSError, ValueError) as e:
+            raise click.ClickException(f"{calibration_file}: {e}") from None
+        if not isinstance(calibration, dict) or not isinstance(calibration.get("models"), dict):
+            raise click.ClickException(f"{calibration_file} isn't a calibration file.")
     try:
-        plan = runner.make_plan(rec, tier, only)
+        plan = runner.make_plan(rec, tier, only, hold=hold, calibration=calibration)
     except runner.EvalError as e:
         raise click.ClickException(str(e)) from None
     deadline_s = deadline * 60 if deadline else runner.deadline_for(plan)
@@ -94,7 +120,10 @@ def eval_cmd(name: str | None, full: bool, suite_names: str | None, deadline: fl
         say("It reasons before answering, so the light tier gets 30 minutes instead of 10.")
     for s, why in plan.skipped.items():
         say(f"  skipped {s}: {why}")
-    say("The gateway sends its requests to other models until it's done.")
+    if plan.left_out:
+        say(f"  left out {plan.left_out} items the calibration was fitted on")
+    say("The gateway sends its requests to other models until it's done." if plan.hold else
+        "It keeps serving its traffic meanwhile (--hold to route around it).")
 
     def on_item(n: int, total: int, suite: str, row: dict) -> None:
         mark = {True: "ok  ", False: "FAIL", None: "skip"}[row.get("passed")]
@@ -116,12 +145,24 @@ def _print_result(r: dict) -> None:
     click.echo(f"\n{r['name']} on {r['node']}, {r['tier']}: "
                f"score {_pct(r['score'])} in {r['seconds'] / 60:.1f} min"
                + (f" ({r['not_run']} items not run: deadline)" if r.get("not_run") else ""))
-    click.echo(f"  {'SUITE':<14} {'SCORE':>5}  {'PASSED':>7}  95% INTERVAL")
+    decide = r.get("kind") == "decide"
+    if r.get("calibration"):
+        click.echo(f"  with the calibration {r['calibration'].get('name')!r}"
+                   + (f" ({r['calibration']['left_out']} items it was fitted on left out)"
+                      if r["calibration"].get("left_out") else ""))
+    click.echo(f"  {'SUITE':<14} {'SCORE':>5}  {'PASSED':>7}  95% INTERVAL"
+               + ("   LOG LOSS  BRIER   ECE" if decide else ""))
     for name, s in r["suites"].items():
         lo, hi = s["ci"]
+        extra = (f"  {_num(s.get('log_loss')):>9}  {_num(s.get('brier')):>5}  "
+                 f"{_num(s.get('ece')):>5}") if decide else ""
         click.echo(f"  {name:<14} {_pct(s['score']):>5}  {s['passed']:>3}/{s['ran']:<3}  "
-                   f"{_pct(lo)}–{_pct(hi)}")
+                   f"{_pct(lo)}–{_pct(hi):<4}" + extra)
     sp = r["speed"]
+    if decide:
+        click.echo(f"  speed: {_num(sp['seconds_per_item'], ' s')} per question")
+        click.echo(f"  saved as {r['id']} (`llmctl evals --run {r['id']}` lists the items)")
+        return
     click.echo(f"  speed: decode {_num(sp['decode_tps'], ' t/s')}, first token "
                f"{_num(sp['ttft_s'], ' s')}, {_num(sp['seconds_per_item'], ' s')} per item, "
                f"{_num(sp['seconds_per_pass'], ' s')} per correct answer")

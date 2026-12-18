@@ -260,7 +260,10 @@ gateway then sends the request:
 
 `llmctl eval` (1.32+) measures a running chat model on general benchmarks
 (knowledge, math, coding, instructions, tool calls, JSON, long context, vision)
-and on project suites (`helpdesk`, `reports`), and how fast it answers. Each machine
+and on project suites (`helpdesk`, `reports`), and how fast it answers.
+Decision endpoints (1.46+) are measured on decision suites: the share of
+labelled questions whose top answer is right, with `seconds_per_item` per
+question, so `"model": "decide"` routes by score like a chat label. Each machine
 keeps its own results. A copy's `llmctl.eval` holds them while it still runs
 as it was measured:
 

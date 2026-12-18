@@ -158,6 +158,7 @@ def test_decision_requests_go_only_where_they_fit(env):
     assert lim == {"max_questions": 64, "max_choice_options": 10, "max_score_levels": 10}
     entry = next(m for m in out["data"] if m["id"] == "quyet.decide")["llmctl"]
     assert entry["model_key"] == "quyet-1.0-large/profile/Q8_0/1"
+    assert "eval" in entry and entry["eval"] is None             # published, none measured
     small = {"type": "choice", "instructions": "x", "criteria": [f"o{i}" for i in range(10)]}
     status, out = _call(env["port"], "POST", "/v1/systemone", {"questions": {"q": small}})
     assert status == 200 and out["who"] == "decide"

@@ -50,6 +50,14 @@ class Example:
     parsed: dict[str, Question] = field(default_factory=dict)
 
 
+def state_hash(state: Any) -> str:
+    """A record's name in a calibration's ``examples`` (llmctl's eval uses
+    the same)."""
+    import hashlib
+    blob = json.dumps(state, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
 def truth_index(q: Question, value: Any) -> int:
     """An example's answer as the index of the right option."""
     if q.type == "noul":
@@ -306,6 +314,10 @@ def calibrate(url: str, target: str | None, examples: list[Example], out: Path,
     if not fresh:
         raise SystemExit("no model could be calibrated")
     result["models"].update(fresh)
+    # the records it was fitted on (hashes of their states): `llmctl eval
+    # --calibration` leaves them out, so the scores aren't flattered
+    result["examples"] = sorted(set(result.get("examples") or ())
+                                | {state_hash(ex.state) for ex in examples})
     result["updated"] = now.isoformat(timespec="seconds")
     out.write_text(json.dumps(result, indent=1, ensure_ascii=False) + "\n")
     print(report(fresh))
