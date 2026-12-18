@@ -70,9 +70,9 @@ from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES
                                 MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
                                 SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
                                 Instance, RegistryTable, Route, parse_route, rank, reachable,
-                                Unroutable, has_images, is_context_error, limits, order, pick,
-                                request_context, rewrite_context_body, rewrite_context_events,
-                                routing_maps, too_slow_to_spill,
+                                Unroutable, calibration_wanted, decision_needs, has_images, is_context_error, limits,
+                                order, pick, request_context, rewrite_context_body,
+                                rewrite_context_events, routing_maps, too_slow_to_spill,
                                 split_pin, token_ok)
 
 DEFAULT_PORT = 9000
@@ -271,6 +271,8 @@ class LocalModels:
         # slot's context, asked once in the background (None until known).
         self._props: dict[int, dict] = {}
         self._props_asked: dict[int, float] = {}
+        self._spec: dict[int, dict] = {}         # decision endpoints: limits, model_key
+        self._spec_asked: dict[int, float] = {}
         # When each model last served a request (`llmctl list --sort used`).
         self.usage = usage_mod.Tracker(state_file.parent)
         # The eval results that hold for each running model (`llmctl eval`).
@@ -547,6 +549,37 @@ class LocalModels:
         threading.Thread(target=ask, name=f"props-{m.pid}", daemon=True).start()
         return None
 
+    def decision_spec(self, m: Model) -> dict:
+        """``decision_limits`` (max_questions, max_choice_options,
+        max_score_levels) and ``model_key`` (which weights answer, what a
+        calibration is filed under) from a decision endpoint's /v1/spec,
+        asked in the background (at most every 15 s until it answers); None
+        until then."""
+        if m.pid in self._spec:
+            return self._spec[m.pid]
+        now = time.monotonic()
+        if now - self._spec_asked.get(m.pid, -1e9) >= 15:
+            self._spec_asked[m.pid] = now
+
+            def ask() -> None:
+                try:
+                    with urllib.request.urlopen(config_mod.local_url(m.port, "/v1/spec"),
+                                                timeout=3) as r:
+                        model = json.loads(r.read()).get("model") or {}
+                    lim = model.get("limits") or {}
+                except (OSError, ValueError, AttributeError):
+                    return
+                if isinstance(lim, dict):
+                    key = model.get("model_key")
+                    self._spec[m.pid] = {
+                        "decision_limits": {k: lim[k] for k in ("max_questions",
+                                                                "max_choice_options",
+                                                                "max_score_levels")
+                                            if isinstance(lim.get(k), int)},
+                        "model_key": key if isinstance(key, str) and key else None}
+            threading.Thread(target=ask, name=f"spec-{m.pid}", daemon=True).start()
+        return {"decision_limits": None, "model_key": None}
+
     def readiness(self) -> tuple[bool, dict[str, str]]:
         """Whether every model this machine should serve is ready, and each
         one's status. "Should serve" is the autostart manifest: `llmctl stop`
@@ -604,9 +637,11 @@ class LocalModels:
             behind = next((x for x in models or [] if x.port == upstream), None)
             info["vision"] = bool(behind and "--mmproj" in behind.cmd)
             info["decision"] = True
+            info.update(self.decision_spec(m))
         elif m.backend == DECIDER:
             info["vision"] = False
             info["decision"] = True
+            info.update(self.decision_spec(m))
         elif m.backend == backends.OCR:
             info["vision"] = True           # it reads pages, if nothing else
             info["decision"] = False
@@ -1458,7 +1493,10 @@ def make_handler(gw: Gateway):
                 cands = pick(gw.instances(local_only=hop), requested, api,
                              needs_vision=api not in (IMAGES, OCR) and has_images(payload),
                              prefer=labels_mod.preferences(),
-                             route=None if hop else self._route_wanted())
+                             route=None if hop else self._route_wanted(),
+                             needs=decision_needs(payload) if api == SYSTEMONE else None,
+                             calibration=calibration_wanted(payload) if api == SYSTEMONE
+                             else None)
             except Unroutable as e:
                 name, pin = split_pin(requested) if isinstance(requested, str) else (None, None)
                 if e.code == "model_not_found" and pin is None and \

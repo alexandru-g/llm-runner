@@ -105,7 +105,8 @@ chat models first, `label prefer`, ready copies first).
 
 - Each entry's `llmctl.routing` is what a request for that id (or, on a group
   entry, that group) can rely on:
-  `{"context", "vision", "ready", "slots", "context_shared"}`.
+  `{"context", "vision", "ready", "slots", "context_shared"}`, plus
+  `decision_limits` on decision endpoints (see Decision endpoints).
   - `context`: the longest prompt plus answer that fits whichever copy may answer.
   - `vision`: an image request will reach a copy that reads images.
   - `ready`: a request now would be routed.
@@ -355,7 +356,24 @@ SystemOne endpoints. They are listed with
 `quyet-1.0-large.q8_0.decide`.
 
 - **Call:** `POST /v1/systemone` with the usual SystemOne body plus `"model"`.
-  `"quyet"` works as a prefix.
+  `"quyet"` works as a prefix, and `"decide"` (the label) reaches any
+  decision endpoint, so a client needn't name one.
+- **Limits** (llmctl 1.45+): a request only goes to endpoints whose model
+  takes its size (questions per request, options in a choice question,
+  levels in a score question). With `"model": "decide"`, a 93-option choice
+  skips Quyet (10 at most) for a model that takes 255. When none fits you
+  get `422 invalid_request` naming each endpoint's limits. Each endpoint
+  lists its own as `llmctl.decision_limits` (`max_questions`,
+  `max_choice_options`, `max_score_levels`; `null` until the gateway has
+  read its spec), and a name's `routing` has the largest request one of its
+  endpoints takes. The answer's `model` says which model answered: keep
+  your thresholds per model, since each is calibrated differently, or
+  calibrate them on your data (next point).
+- **Calibration** (llmctl 1.45+): a request with a `calibration`
+  ([how](../packages/model-proxy/docs/client-guide.md#calibrating-on-your-own-data))
+  goes first to endpoints whose `llmctl.model_key` it has an entry for;
+  with `"calibration_required": true` only to those, else
+  `422 invalid_request`.
 - **Spec:** read it from `GET /m/<name>/v1/spec` before writing the client.
 - **Request format:** see
   [the SystemOne client guide](../packages/model-proxy/docs/client-guide.md).

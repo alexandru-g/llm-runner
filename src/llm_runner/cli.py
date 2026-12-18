@@ -4492,6 +4492,45 @@ def ocr_spec(target: str | None, as_json: bool) -> None:
     _endpoint_spec(backends.OCR, "--model", target, as_json)
 
 
+@decide.command("calibrate")
+@click.argument("target", required=False)
+@click.option("--examples", required=True, type=click.Path(exists=True, dir_okay=False,
+                                                           path_type=Path),
+              help="Labelled examples, JSON Lines: {state, questions?, answers}.")
+@click.option("--questions", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="A JSON object {id: question} for lines without their own.")
+@click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path),
+              help="The calibration file to write (an existing one is updated).")
+@click.option("--name", help="The calibration's name (default: the file's).")
+@click.option("--gateway", "gateway_url", metavar="URL",
+              help="The gateway to run through (default: this machine's).")
+@click.option("--concurrency", type=int, default=1, show_default=True,
+              help="Requests in flight per model.")
+def decide_calibrate(target: str | None, examples: Path, questions: Path | None, output: Path,
+                     name: str | None, gateway_url: str | None, concurrency: int) -> None:
+    """Fit a calibration for decision models from labelled examples.
+
+    TARGET is a decision endpoint, group or label as the gateway knows it
+    (e.g. `decide`): every copy in the cluster is run, once per distinct
+    model. Send the file as `calibration` with your /v1/systemone requests:
+    every calibrated model then answers with probabilities fitted to your
+    data, so the same threshold works on each. See the client guide.
+    """
+    binary = _require_backend(backends.DECIDE)
+    if gateway_url is None:
+        port = config_mod.get_gateway_port()
+        if port is None:
+            raise click.UsageError("the gateway is off here; pass --gateway URL")
+        gateway_url = config_mod.local_url(port)
+    args = [binary, "calibrate", gateway_url, *([target] if target else []),
+            "--examples", str(examples), "-o", str(output), "--concurrency", str(concurrency)]
+    if questions:
+        args += ["--questions", str(questions)]
+    if name:
+        args += ["--name", name]
+    raise SystemExit(subprocess.run(args).returncode)
+
+
 @decide.command("profiles")
 def decide_profiles() -> None:
     """List the decision models systemone-proxy supports."""

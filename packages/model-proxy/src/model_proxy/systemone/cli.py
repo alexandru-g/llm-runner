@@ -42,7 +42,6 @@ def _model_id(model_path: str) -> str:
 def cmd_serve(args) -> None:
     from model_proxy.systemone import tokenizer
     from model_proxy.systemone.backend import LlamaServer
-    from model_proxy.core.server import serve
     from model_proxy.systemone.service import DecisionService
 
     backend = LlamaServer(args.backend, timeout=args.timeout)
@@ -57,8 +56,8 @@ def cmd_serve(args) -> None:
                              "decision metadata the proxy can read; pass --gguf PATH")
         _log(f"{model.id}: served natively by llama-server (decision type "
              f"{model.decision_type}); the proxy adapts the responses")
-        serve(native.NativeService(model, backend, timeout=args.timeout),
-              build_spec(model, model), args.host, args.port)
+        service = native.NativeService(model, backend, timeout=args.timeout)
+        _serve_keyed(service, build_spec(model, model), backend, model.id, NATIVE, args)
         return
     if args.profile == NATIVE:
         raise SystemExit("llama-server doesn't answer /v1/systemone itself: this GGUF needs "
@@ -94,7 +93,17 @@ def cmd_serve(args) -> None:
              "requests with images get 503")
     service = DecisionService(profile, backend, n_ctx=n_ctx, n_probs=args.n_probs,
                               cache=args.cache, concurrency=args.concurrency, vision=vision)
-    serve(service, build_spec(cls, profile), args.host, args.port)
+    _serve_keyed(service, build_spec(cls, profile), backend, cls.id, "profile", args)
+
+
+def _serve_keyed(service, spec: dict, backend, model_id: str, mode: str, args) -> None:
+    """Serve, with the model key calibrations are filed under (in the spec too)."""
+    from model_proxy.core.server import serve
+    from model_proxy.systemone.calibration import model_key
+    service.model_key = model_key(model_id, mode, backend.meta())
+    spec["model"]["model_key"] = service.model_key
+    _log(f"model key {service.model_key}")
+    serve(service, spec, args.host, args.port)
 
 
 def cmd_spec(args) -> None:
@@ -106,6 +115,24 @@ def cmd_spec(args) -> None:
 def cmd_profiles(args) -> None:
     for pid, cls in profiles.all_profiles().items():
         print(f"{pid:<24} {cls.name:<24} {', '.join(cls.gguf_repos)}")
+
+
+def calibrate_doc() -> str:
+    from model_proxy.systemone import calibrate
+    doc = (calibrate.__doc__ or "").split("\n", 2)[-1]       # without the title line
+    return doc.replace("(:mod:`calibration`) ", "").replace("::\n", ":\n")
+
+
+def cmd_calibrate(args) -> None:
+    from model_proxy.systemone import calibrate
+    questions = None
+    if args.questions:
+        questions = json.loads(args.questions.read_text())
+        if not isinstance(questions, dict):
+            raise SystemExit(f"{args.questions}: must be a JSON object {{id: question}}")
+    examples = calibrate.load_examples(args.examples, questions)
+    calibrate.calibrate(args.url, args.target, examples, args.output, name=args.name,
+                        concurrency=args.concurrency)
 
 
 def cmd_detect(args) -> None:
@@ -154,6 +181,23 @@ def main(argv: list[str] | None = None) -> None:
 
     s = sub.add_parser("profiles", help="list supported models")
     s.set_defaults(func=cmd_profiles)
+
+    s = sub.add_parser("calibrate", help="fit a calibration from labelled examples",
+                       description=calibrate_doc(),
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    s.add_argument("url", help="an llmctl gateway (http://host:9000) or one decision endpoint")
+    s.add_argument("target", nargs="?",
+                   help="through a gateway: a decision endpoint, group or label (e.g. decide); "
+                        "every copy is run, once per distinct model")
+    s.add_argument("--examples", required=True, type=Path, help="labelled examples, JSON Lines")
+    s.add_argument("--questions", type=Path,
+                   help="a JSON object {id: question} for lines without their own")
+    s.add_argument("-o", "--output", required=True, type=Path,
+                   help="the calibration file (an existing one is updated)")
+    s.add_argument("--name", help="the calibration's name (default: the file's)")
+    s.add_argument("--concurrency", type=int, default=1,
+                   help="requests in flight per model (default 1)")
+    s.set_defaults(func=cmd_calibrate)
 
     s = sub.add_parser("detect", help="print the profile id for a GGUF (exit 1 if none)")
     s.add_argument("gguf")

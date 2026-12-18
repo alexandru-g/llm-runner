@@ -85,6 +85,7 @@ class BobcatFlash12(Profile):
     # The served per-type values (README / release manifest); see notes for the
     # single product temperature.
     temperatures = {"choice": 0.594604, "noul": 0.353553, "score": 0.529732}
+    noul_true = 1                      # labels: A = false, B = true
     limits = Limits(max_questions=128, max_choice=255, max_score=10)
 
     @classmethod

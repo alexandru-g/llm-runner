@@ -128,6 +128,7 @@ class Rune(Profile):
     gguf_repos = ("Livesport/rune-26b-a4b-v3-GGUF",)
     tokenizer_source = GEMMA4
     temperatures = {"choice": TEMPERATURE, "score": TEMPERATURE, "noul": TEMPERATURE}
+    noul_true = 1                      # labels: A = false, B = true
     limits = Limits(max_choice=MAX_OPTIONS, max_score=MAX_OPTIONS)
 
     @classmethod

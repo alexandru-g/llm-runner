@@ -24,6 +24,7 @@ import math
 import string
 
 from model_proxy.core.errors import too_long
+from model_proxy.systemone.calibration import log_softmax
 from model_proxy.systemone.profiles.base import Built, Profile, Row
 from model_proxy.systemone.questions import Limits, Question, Request
 from model_proxy.systemone.readout import argmax, binary_confidence, expected_index
@@ -96,6 +97,7 @@ class Xor(Profile):
     gguf_repos = ("mradermacher/Xor-26B-A4B-GGUF", "mradermacher/Xor-26B-A4B-i1-GGUF")
     tokenizer_source = GEMMA4
     temperatures = {"choice": 2.0, "noul": 1.7, "score": 1.0}
+    noul_true = 1                      # labels: A = false, B = true
     limits = Limits(max_choice=MAX_OPTIONS, max_score=10)
 
     @classmethod
@@ -180,6 +182,18 @@ class Xor(Profile):
             built.rows.append(Row(q.qid, rev, labels, "reverse"))
         built.input_tokens = forward_tokens
         return built
+
+    def raw(self, q: Question, logprobs: dict[str, list[float]]) -> list[float]:
+        """A choice's two orders averaged at temperature 1, as answer() does."""
+        rev = logprobs.get("reverse")
+        lp = logprobs.get("forward")
+        if q.type != "choice" or lp is None:
+            return super().raw(q, logprobs)
+        if rev is None or len(lp) < 2 or len(rev) != len(lp):
+            return log_softmax(list(lp))
+        K = len(lp)
+        p_f, p_r = softmax_T(list(lp), 1.0), softmax_T(list(rev), 1.0)
+        return [math.log(max((p_f[j] + p_r[K - 1 - j]) / 2, 1e-300)) for j in range(K)]
 
     def answer(self, q: Question, logprobs: dict[str, list[float]]) -> dict:
         keys = q.keys

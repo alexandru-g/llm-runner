@@ -15,7 +15,8 @@ import pytest
 
 from llm_runner import cluster as cl
 from llm_runner import gateway as gw
-from llm_runner.cluster import OPENAI, Instance, RegistryTable, Unroutable, pick
+from llm_runner.cluster import (OPENAI, SYSTEMONE, Instance, RegistryTable, Unroutable,
+                                calibration_wanted, decision_needs, pick, routing_maps)
 from llm_runner.config import Cluster
 
 TOKEN = "s3cret"
@@ -83,6 +84,65 @@ def test_default_group(tmp_path):
     assert default_group(q4, tmp_path) == "gemma-4-26b-a4b-it"
     assert default_group(loose, tmp_path) == ""
     assert default_group(tmp_path / "gemma-4-26b-a4b-it", tmp_path) == ""   # a checkpoint dir
+
+
+def test_decision_needs():
+    q = {"a": {"type": "choice", "criteria": {"x": None, "y": "z", "w": None}},
+         "b": {"type": "choice", "criteria": ["x", "y"]},
+         "c": {"type": "score", "criteria": ["lo", "mid", "hi", "top"]},
+         "d": {"type": "noul"}, "e": "junk"}
+    assert decision_needs({"questions": q}) == {"questions": 5, "choice": 3, "score": 4}
+    assert decision_needs({"questions": []}) is None and decision_needs(None) is None
+
+
+def test_decision_requests_go_where_they_fit():
+    def dec(id, node, lim):
+        i = inst(id, node, api=SYSTEMONE)
+        i.info.update(labels=["decide"], decision_limits=lim)
+        return i
+    quyet = dec("quyet.decide", "rtx", {"max_questions": 64, "max_choice_options": 10,
+                                        "max_score_levels": 10})
+    h2o = dec("h2o.decide", "orin", {"max_questions": 64, "max_choice_options": 255,
+                                     "max_score_levels": 255})
+    unknown = dec("old.decide", "lab", None)            # an older node: no limits published
+    big = {"questions": 2, "choice": 93}
+    assert {c.id for c in pick([quyet, h2o], "decide", SYSTEMONE, needs=big)} == {"h2o.decide"}
+    assert {c.id for c in pick([quyet, h2o], "decide", SYSTEMONE, needs={"choice": 5})} == \
+        {"quyet.decide", "h2o.decide"}
+    assert {c.id for c in pick([quyet, unknown], "decide", SYSTEMONE, needs=big)} == \
+        {"old.decide"}
+    with pytest.raises(Unroutable) as e:
+        pick([quyet], "quyet.decide", SYSTEMONE, needs={"questions": 70, "score": 12})
+    assert e.value.status == 422 and e.value.code == "invalid_request"
+    assert "70 questions, 12 levels in a score question" in e.value.message
+    assert "at most 64 questions, at most 10 options" in e.value.message
+    maps = routing_maps([quyet, h2o])["labels"]["decide"]
+    assert maps["decision_limits"] == {"max_questions": 64, "max_choice_options": 255,
+                                       "max_score_levels": 255}
+    assert routing_maps([quyet, unknown])["labels"]["decide"]["decision_limits"] is None
+    assert "decision_limits" not in routing_maps([inst("g", "rtx")])["groups"].get("g", {})
+
+
+def test_calibrated_endpoints_first_or_only():
+    def dec(id, node, key):
+        i = inst(id, node, api=SYSTEMONE)
+        i.info.update(labels=["decide"], model_key=key)
+        return i
+    a = dec("quyet.decide", "rtx", "quyet/profile/Q8_0/1")
+    b = dec("h2o.decide", "orin", "h2o/native/Q8_0/2")
+    c = dec("rune.decide", "lab", None)
+    body = {"calibration": {"models": {"h2o/native/Q8_0/2": {}}}}
+    want = calibration_wanted(body)
+    assert want == (frozenset({"h2o/native/Q8_0/2"}), False)
+    assert calibration_wanted({}) is None and calibration_wanted({"calibration": "x"}) is None
+    assert [i.id for i in pick([a, b, c], "decide", SYSTEMONE, calibration=want)][0] == "h2o.decide"
+    assert len(pick([a, b, c], "decide", SYSTEMONE, calibration=want)) == 3      # the rest follow
+    strict = calibration_wanted({**body, "calibration_required": True})
+    assert [i.id for i in pick([a, b, c], "decide", SYSTEMONE, calibration=strict)] == ["h2o.decide"]
+    with pytest.raises(Unroutable) as e:
+        pick([a, c], "decide", SYSTEMONE, calibration=strict)
+    assert e.value.status == 422 and "quyet.decide@rtx: quyet/profile/Q8_0/1" in e.value.message
+    assert "rune.decide@lab: model key unknown" in e.value.message
 
 
 def test_vision_filter():

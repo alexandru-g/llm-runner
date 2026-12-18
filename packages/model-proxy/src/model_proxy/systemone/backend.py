@@ -45,6 +45,15 @@ class LlamaServer:
     def props(self) -> dict:
         return self._call("GET", "/props", timeout=10)
 
+    def meta(self) -> dict:
+        """The served model's /v1/models ``meta`` (n_params, size, ftype, ...),
+        or {} when llama-server doesn't give it."""
+        try:
+            data = self._call("GET", "/v1/models", timeout=10).get("data") or []
+        except Exception:  # noqa: BLE001 - only an identity hint
+            return {}
+        return (data[0].get("meta") or {}) if data and isinstance(data[0], dict) else {}
+
     def wait_ready(self, timeout: float, log=print) -> dict:
         """Poll /health until the model is loaded; returns /props."""
         deadline = time.monotonic() + timeout

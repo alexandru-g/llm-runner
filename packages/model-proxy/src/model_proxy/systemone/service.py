@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from model_proxy.core import images as imagelib
 from model_proxy.systemone.backend import LlamaServer
 from model_proxy.core.errors import ApiError, too_long
+from model_proxy.systemone import calibration
 from model_proxy.systemone.profiles.base import Profile, Row
 from model_proxy.systemone.questions import parse_request
 
@@ -28,8 +29,23 @@ class SystemoneService:
     def backend_url(self) -> str:
         return self.backend.url
 
+    # which weights answer (calibration.model_key); set when serving
+    model_key: str = ""
+
     def handle(self, body) -> dict:
         return self.decide(body)
+
+    def _calibrate(self, body, questions, raws: dict[str, list[float]], answers: dict,
+                   warnings: list[dict]) -> dict | None:
+        """Apply the request's ``calibration``, if it has one: the response's
+        ``calibration`` summary, or None."""
+        cal = body.get("calibration") if isinstance(body, dict) else None
+        if cal is None:
+            return None
+        summary, more = calibration.apply(calibration.check(cal), self.model_key, questions,
+                                          raws, answers)
+        warnings.extend(more)
+        return summary
 
 
 class DecisionService(SystemoneService):
@@ -64,6 +80,7 @@ class DecisionService(SystemoneService):
     def decide(self, body) -> dict:
         t0 = time.monotonic()
         req = parse_request(body, self.profile.limits, self.profile.image_support)
+        calibration.require(body, self.model_key, req.questions)     # a 422 before any work
         if req.images and not self.vision:
             raise ApiError(503, "vision_unavailable",
                            "this request has images, but llama-server runs without a vision "
@@ -95,20 +112,24 @@ class DecisionService(SystemoneService):
                 warnings.append({"code": "label_outside_top_n", "question": row.qid,
                                  "row": row.tag, "token_ids": missing})
 
-        answers = {}
+        answers, raws = {}, {}
         for q in req.questions:
             a = self.profile.answer(q, by_q[q.qid], **built.answer_kwargs)
+            raws[q.qid] = self.profile.raw(q, by_q[q.qid])
             if q.qid in built.truncated:
                 a["truncated"] = True
             if req.debug:
-                a["debug"] = {"label_logprobs": by_q[q.qid],
+                a["debug"] = {"label_logprobs": by_q[q.qid], "raw": raws[q.qid],
                               "prompt_tokens": {r.tag: len(r.ids) for r in rows if r.qid == q.qid}}
             answers[q.qid] = a
+        cal = self._calibrate(body, req.questions, raws, answers, warnings)
 
         input_tokens = (built.input_tokens if built.input_tokens is not None
                         else sum(len(r.ids) + r.extra_tokens for r in rows))
         return {
             "model": self.profile.id,
+            **({"model_key": self.model_key} if req.debug or cal else {}),
+            **({"calibration": cal} if cal else {}),
             "answers": answers,
             "usage": {"input_tokens": input_tokens, "output_tokens": 0,
                       "backend_calls": len(rows),

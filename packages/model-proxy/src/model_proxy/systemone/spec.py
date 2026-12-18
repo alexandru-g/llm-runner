@@ -60,7 +60,14 @@ COMMON = {
                   "data URI}}). Images may also sit inline in state. URLs are not fetched. "
                   "Multipart/form-data works too: the JSON in a \"request\" field, each image a "
                   "file part. A text-only model rejects the images field (422).",
-        "debug": "optional bool: adds answers[id].debug with the raw label logprobs and prompt sizes",
+        "debug": "optional bool: adds answers[id].debug with the raw label logprobs, the raw "
+                 "scores a calibration uses (raw) and prompt sizes, and model_key",
+        "calibration": "optional: a calibration file from `systemone-proxy calibrate` (llmctl "
+                       "decide calibrate), sent as is. Its correction for this model replaces "
+                       "the vendor's temperature and floor; see semantics",
+        "calibration_required": "optional bool: refuse (422) unless every question is "
+                                "calibrated for this model; through a gateway, only "
+                                "endpoints the calibration covers are used",
         "model": "optional, ignored",
     },
     "response": {
@@ -70,10 +77,18 @@ COMMON = {
                                 "legend: {\"0\": description, ...}, probabilities: {\"0\": p, ...}}",
         "answers.<id> (noul)": "{type, noul: P(true), confidence}",
         "answers.<id>.truncated": "present (true) only when the model's protocol truncated the state",
+        "answers.<id>.calibrated": "present only when the request sent a calibration: whether "
+                                   "this answer's numbers are calibrated",
+        "calibration": "present only when the request sent one: {name, model_key, applied: "
+                       "number of calibrated answers}",
+        "model_key": "present with debug or a calibration: the weights that answered "
+                     "(profile/mode/quant/size), the key calibrations are filed under",
         "usage": "{input_tokens, output_tokens: 0, backend_calls, images (only when present)}; "
                  "input_tokens includes image tokens",
         "warnings": "list of {code, ...}; codes: state_truncated, label_outside_top_n, "
-                    "image_read_as_text (a text-only model got image data in state)",
+                    "image_read_as_text (a text-only model got image data in state), "
+                    "uncalibrated (the calibration has no entry for this model or question), "
+                    "calibration_stale (the question changed since it was calibrated)",
         "latency_ms": "wall time spent in the proxy",
     },
     "semantics": [
@@ -82,6 +97,12 @@ COMMON = {
         "confidence is computed with the vendor's formula (see model.confidence); compare it "
         "within one model, not across models.",
         "noul is always P(true), whatever label order the model uses internally.",
+        "A calibrated answer's probabilities are fitted on the client's labelled examples "
+        "(choice and score: one temperature; noul: Platt scaling) instead of the vendor's "
+        "temperature and floor, so 0.8 means right about 80% of the time on data like the "
+        "examples, on every calibrated model. Its confidence is the top probability "
+        "(max(p, 1 - p) for noul) for every model, and decision (h2o) follows the "
+        "calibrated noul.",
         "label_outside_top_n means an option's probability was too small to represent "
         "(about 100 nats below the best option); it was bounded from above by the smallest "
         "returned one. Effectively zero.",

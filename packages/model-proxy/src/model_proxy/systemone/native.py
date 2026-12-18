@@ -13,6 +13,7 @@ The numbers are llama-server's own.
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from model_proxy.core.errors import ApiError, backend_error, invalid, too_long
 from model_proxy.core.gguf import decision_metadata
 from model_proxy.systemone.questions import Limits, parse_request
+from model_proxy.systemone import calibration
 from model_proxy.systemone.readout import binary_confidence
 from model_proxy.systemone.service import SystemoneService
 
@@ -110,6 +112,7 @@ class NativeService(SystemoneService):
     def decide(self, body) -> dict:
         t0 = time.monotonic()
         req = parse_request(body, self.profile.limits)
+        calibration.require(body, self.model_key, req.questions)     # a 422 before any work
         if req.images:
             raise ApiError(422, "invalid_request",
                            "images aren't supported for natively served models")
@@ -122,21 +125,41 @@ class NativeService(SystemoneService):
                                 **({"criteria": raw} if raw is not None else {})}
         out = self._post({"state": req.state, "questions": questions})
         got = out.get("answers") or {}
-        answers = {}
+        answers, raws, warnings = {}, {}, []
         for q in req.questions:
             a = dict(got.get(q.qid) or {})
             if not a:
                 raise backend_error(f"llama-server returned no answer for {q.qid!r}")
             if q.type == "noul" and "confidence" not in a:
                 a["confidence"] = binary_confidence(float(a["noul"]))
+            raws[q.qid] = self.raw(q, a)
             if req.debug:
-                a["debug"] = {"native": True}
+                a["debug"] = {"native": True, "raw": raws[q.qid]}
             answers[q.qid] = a
+        cal = self._calibrate(body, req.questions, raws, answers, warnings)
         usage = out.get("usage") or {}
-        return {"model": self.profile.id, "answers": answers,
+        return {"model": self.profile.id,
+                **({"model_key": self.model_key} if req.debug or cal else {}),
+                **({"calibration": cal} if cal else {}),
+                "answers": answers,
                 "usage": {"input_tokens": usage.get("input_tokens", 0), "output_tokens": 0,
                           "backend_calls": 1},
-                "warnings": [], "latency_ms": round((time.monotonic() - t0) * 1000)}
+                "warnings": warnings, "latency_ms": round((time.monotonic() - t0) * 1000)}
+
+    def raw(self, q, answer: dict) -> list[float]:
+        """llama-server gives only its probabilities, ``softmax(z / T)`` at the
+        GGUF's temperature; ``T · log p`` recovers the label log-probabilities
+        at temperature 1 (renormalised). Probabilities that underflowed to 0
+        are bounded at 1e-300."""
+        t = self.profile.temperatures.get(q.type)
+        t = float(t) if isinstance(t, (int, float)) and t > 0 else 1.0
+        if q.type == "noul":
+            p = min(max(float(answer["noul"]), 1e-300), 1.0 - 1e-16)
+            ps = [p, 1.0 - p]
+        else:
+            probs = answer.get("probabilities") or {}
+            ps = [max(float(probs.get(k, 0.0)), 1e-300) for k in q.keys]
+        return calibration.log_softmax([t * math.log(v) for v in ps])
 
 
 def _map_error(status: int, text: str) -> ApiError:

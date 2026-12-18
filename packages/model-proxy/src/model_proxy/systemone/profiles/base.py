@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from model_proxy.core.images import ImageSupport
+from model_proxy.systemone.calibration import log_softmax
 from model_proxy.systemone.questions import Limits, Question, Request
 from model_proxy.systemone.tokenizer import Tok, TokenizerSource
 
@@ -64,6 +65,8 @@ class Profile:
     limits: ClassVar[Limits] = Limits()
     # None: text only (an "images" field is a 422, inline images stay text)
     image_support: ClassVar[ImageSupport | None] = None
+    # where P(true) sits in a noul row's labels (0: true first)
+    noul_true: ClassVar[int] = 0
 
     def __init__(self, tok: Tok):
         self.tok = tok
@@ -87,6 +90,14 @@ class Profile:
     def answer(self, q: Question, logprobs: dict[str, list[float]]) -> dict:
         """``logprobs[tag]`` is aligned with that row's ``label_ids``."""
         raise NotImplementedError
+
+    def raw(self, q: Question, logprobs: dict[str, list[float]]) -> list[float]:
+        """The label log-probabilities at temperature 1, before any vendor
+        arithmetic (temperature, floor): one per option in ``q.keys`` order,
+        ``[log P(true), log P(false)]`` for noul. What a calibration is
+        fitted to and applied on."""
+        lp = log_softmax(logprobs["main"])
+        return lp[::-1] if q.type == "noul" and self.noul_true == 1 else lp
 
     # -- startup ---------------------------------------------------------
     def selftest_texts(self) -> list[str]:

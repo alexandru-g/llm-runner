@@ -1638,6 +1638,13 @@ curl -s localhost:8090/v1/systemone -H 'Content-Type: application/json' -d '{
   explains how to read it and write a client;
   [adding a profile](packages/model-proxy/docs/adding-a-profile.md) covers
   supporting a new model.
+- **Calibration:** `llmctl decide calibrate decide --examples labelled.jsonl
+  -o mine.calib.json` runs labelled examples on every decision model behind
+  a name, fits each model's probabilities to them and writes a small file.
+  A client sends it as `calibration` with its requests, and every calibrated
+  model then answers on one scale (0.8 is right about 80% of the time on
+  that data), so one threshold works on each. See
+  [Calibrating on your own data](packages/model-proxy/docs/client-guide.md#calibrating-on-your-own-data).
 - **Self-test:** at startup the proxy checks that the GGUF tokenizes exactly
   like the vendor's tokenizer; it refuses to serve a mismatched model.
 - **Lifecycle:** the endpoint is a tracked instance named `<model>.decide`
@@ -1977,6 +1984,10 @@ any$  llmctl ps --all                           # every model, and where calls g
 - **Images** go only to instances that read them (a llama-server with its
   mmproj, or a decision endpoint in front of one); otherwise
   `400 vision_unavailable`.
+- **Decision requests** go only to endpoints whose model takes their size
+  (questions, choice options, score levels; read from each endpoint's
+  `/v1/spec`), so `"model": "decide"` works across models with different
+  limits; when none fits, `422 invalid_request`.
 - **Health.** The heartbeat is the health check: a node silent for 15 s is
   dropped, a gateway that stops says goodbye and is dropped at once. If the
   registry itself is down, nodes keep the last list for 2 minutes and

@@ -34,6 +34,10 @@ class _Upstream(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._reply(200, {"status": "ok"})
+        if self.path == "/v1/spec" and self.server.label == "decide":
+            return self._reply(200, {"who": "decide", "model": {
+                "id": "quyet-1.0-large", "model_key": "quyet-1.0-large/profile/Q8_0/1", "limits": {
+                    "max_questions": 64, "max_choice_options": 10, "max_score_levels": 10}}})
         self._reply(200, {"who": self.server.label, "path": self.path, "method": "GET"})
 
     def do_POST(self):
@@ -140,6 +144,38 @@ def test_systemone_goes_to_decision_endpoints(env):
     assert status == 200 and out["who"] == "decide"
     status, out = _call(env["port"], "GET", "/v1/spec")
     assert out["who"] == "decide"
+
+
+def test_decision_requests_go_only_where_they_fit(env):
+    # the limits come from the endpoint's spec, asked in the background
+    deadline = time.monotonic() + 5
+    while True:
+        _, out = _call(env["port"], "GET", "/v1/models")
+        lim = next(m for m in out["data"] if m["id"] == "quyet.decide")["llmctl"]["decision_limits"]
+        if lim or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    assert lim == {"max_questions": 64, "max_choice_options": 10, "max_score_levels": 10}
+    entry = next(m for m in out["data"] if m["id"] == "quyet.decide")["llmctl"]
+    assert entry["model_key"] == "quyet-1.0-large/profile/Q8_0/1"
+    small = {"type": "choice", "instructions": "x", "criteria": [f"o{i}" for i in range(10)]}
+    status, out = _call(env["port"], "POST", "/v1/systemone", {"questions": {"q": small}})
+    assert status == 200 and out["who"] == "decide"
+    big = {**small, "criteria": {f"o{i}": None for i in range(93)}}
+    status, out = _call(env["port"], "POST", "/v1/systemone",
+                        {"model": "decide", "questions": {"q": small, "r": big}})
+    assert status == 422 and out["error"]["code"] == "invalid_request"
+    assert "93 options in a choice question" in out["error"]["message"]
+    assert "quyet.decide@" in out["error"]["message"]
+    # a calibration that doesn't cover it: fine, unless required
+    cal = {"format": "systemone-calibration/1", "models": {"other/profile/x/1": {}}}
+    status, out = _call(env["port"], "POST", "/v1/systemone",
+                        {"questions": {"q": small}, "calibration": cal})
+    assert status == 200 and out["body"]["calibration"] == cal         # passed on as is
+    status, out = _call(env["port"], "POST", "/v1/systemone",
+                        {"questions": {"q": small}, "calibration": cal,
+                         "calibration_required": True})
+    assert status == 422 and "covers no instance" in out["error"]["message"]
 
 
 def test_path_prefix_reaches_any_endpoint(env):

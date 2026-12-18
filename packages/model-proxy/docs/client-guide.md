@@ -207,8 +207,9 @@ Treat unknown warning codes as informational.
 
 - **Probabilities are calibrated** (that's what the vendor's temperatures
   are for): over many decisions, answers given 0.8 should be right about 80%
-  of the time. They sum to 1 over the options you offered. Nothing is
-  rounded.
+  of the time, on data like the vendor's. They sum to 1 over the options you
+  offered. Nothing is rounded. For your own data, see
+  [Calibrating on your own data](#calibrating-on-your-own-data).
 - **Decide with probabilities, not just the top label.** For choice, act on
   `probabilities[label] >= your threshold` and route the rest to a human or a
   fallback. For noul, compare `noul` with your threshold; pick the threshold
@@ -224,7 +225,79 @@ Treat unknown warning codes as informational.
   threshold inside that band acts like 0.5. Use its `decision` field with
   your own `threshold` instead.
 - **Log `model`, the answer and `usage`** with every decision. Switching
-  models changes the calibration, so re-tune thresholds when you switch.
+  models changes the calibration, so re-tune thresholds when you switch, or
+  calibrate them on your own data (next section) and keep one threshold.
+
+## Calibrating on your own data
+
+The vendors fitted their temperatures on their own data. On yours (your
+documents, your 93 options) a model may be overconfident or timid, and each
+model in its own way. A calibration fixes that with your labelled examples:
+every calibrated model then answers so that 0.8 means right about 80% of the
+time on data like the examples. One threshold then works on every model, and
+`"model": "decide"` can go to any of them.
+
+It can't make two models agree on a given record: where one is right and
+the other wrong, calibration doesn't change that. A better model is
+confident more often, so more of its answers clear your threshold.
+
+**1. Label some examples**, JSON Lines, one record per line:
+
+```json
+{"state": {"text": "..."}, "answers": {"kind": "lease", "urgent": false, "risk": 2}}
+```
+
+The answer is the right label for a choice, `true`/`false` for a noul, and
+the level's index (or its text) for a score. The questions come from
+`--questions questions.json` (`{id: question}`, exactly as you send them),
+or from a `questions` field on each line. A question needs at least 20
+labelled examples to be calibrated; 100–300 give a good fit. Use records
+like the ones you'll decide on.
+
+**2. Fit it** against every model you may reach:
+
+```bash
+llmctl decide calibrate decide --examples labelled.jsonl --questions questions.json -o kinds.calib.json
+```
+
+Every copy of every model behind the name runs every example (minutes to
+hours: plan it as a batch job), and the report shows, per model and
+question, the accuracy and the calibration error before and after (the
+"after" numbers are cross-validated, so they aren't flattered). Running it
+again with another target adds or replaces those models' entries and keeps
+the rest. Without llmctl: `systemone-proxy calibrate <gateway or endpoint
+URL> [target] ...` does the same.
+
+**3. Send the file** as `calibration` with each request, as is:
+
+```json
+{"model": "decide", "state": {...}, "questions": {...}, "calibration": <kinds.calib.json>}
+```
+
+Each answer then has `"calibrated": true`, and the response has
+`calibration: {name, model_key, applied}`. A calibrated answer:
+
+- has its probabilities fitted to your examples (choice and score: one
+  temperature per question; noul: Platt scaling), from the model's raw
+  label scores, instead of the vendor's temperature and floor (h2o's noul
+  is no longer kept out of 0.2–0.8, and its `decision` follows);
+- has `confidence` = the top probability (`max(p, 1 - p)` for noul) on
+  every model, so confidences compare across calibrated models too.
+
+A calibration is tied to the exact model (`model_key`: profile, how it's
+served, quant and size; another quant needs its own run) and to each
+question's type, instructions and options:
+
+- a model it has no entry for answers with the vendor's numbers and an
+  `uncalibrated` warning; through a gateway, endpoints the calibration
+  covers are tried first;
+- a question that changed since gets `calibration_stale`, a new one
+  `uncalibrated`;
+- with `"calibration_required": true` the request is refused (422) instead,
+  and a gateway sends it only to endpoints the calibration covers.
+
+A calibration holds for data like its examples. When what you send changes
+(new kinds of record, new options), label a fresh set and run it again.
 
 ## Errors
 

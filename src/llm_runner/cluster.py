@@ -336,7 +336,9 @@ def _preferred(i: Instance, names: list[str]) -> int:
 def pick(instances: list[Instance], requested: object, api: str,
          needs_vision: bool = False,
          prefer: dict[str, list[str]] | None = None,
-         route: Route | None = None) -> list[Instance]:
+         route: Route | None = None,
+         needs: dict[str, int] | None = None,
+         calibration: tuple[frozenset[str], bool] | None = None) -> list[Instance]:
     """The instances a request may go to, best first. Raises :class:`Unroutable`.
 
     ``requested`` is a model id, a group (any of its members will do), a
@@ -347,7 +349,12 @@ def pick(instances: list[Instance], requested: object, api: str,
     the ones named first in that order, then the rest as a group's are.
     A dedicated instance (``run --dedicated``) is reached by its exact id
     only: no group, label, prefix or empty ``model`` leads to it.
-    ``route`` orders and filters by eval scores (see :func:`rank`)."""
+    ``route`` orders and filters by eval scores (see :func:`rank`).
+    ``needs`` (a decision request's size, :func:`decision_needs`) keeps to
+    the decision endpoints whose limits it fits. ``calibration`` (the model
+    keys a request's calibration covers, and whether it requires one,
+    :func:`calibration_wanted`) puts the covered endpoints first, or keeps to
+    them."""
     pool = [i for i in instances if i.api == api]
     shared = [i for i in pool if not i.dedicated]
     kind = {SYSTEMONE: "decision endpoint", IMAGES: "image model",
@@ -418,8 +425,90 @@ def pick(instances: list[Instance], requested: object, api: str,
                              f"(running on: {', '.join(sorted({i.node for i in cands}))}; "
                              "start one with its mmproj).")
         cands = seeing
+    if needs:
+        fitting = [i for i in cands if fits(i, needs)]
+        if not fitting:
+            raise Unroutable(422, "invalid_request",
+                             f"The request has {_describe_needs(needs)}, more than any "
+                             f"instance of {chosen} takes ("
+                             + "; ".join(f"{i.id}@{i.node}: {_describe_limits(i)}"
+                                         for i in cands) + ").")
+        cands = fitting
+    covered: list[Instance] = []
+    if calibration is not None:
+        keys, required = calibration
+        covered = [i for i in cands if i.info.get("model_key") in keys]
+        if required:
+            if not covered:
+                raise Unroutable(422, "invalid_request",
+                                 f"calibration_required, but the calibration covers no "
+                                 f"instance of {chosen} ("
+                                 + "; ".join(f"{i.id}@{i.node}: "
+                                             f"{i.info.get('model_key') or 'model key unknown'}"
+                                             for i in cands) + ").")
+            cands = covered
     names = (prefer or {}).get(chosen) if by_label else None
-    return rank(cands, route, by_label, names)
+    ranked = rank(cands, route, by_label, names)
+    if covered and len(covered) < len(cands):
+        ranked = [i for i in ranked if i in covered] + [i for i in ranked if i not in covered]
+    return ranked
+
+
+# ------------------------------------------------- decision request size --
+# A decision endpoint publishes its model's limits (1.45, ``decision_limits``:
+# max_questions, max_choice_options, max_score_levels, from its /v1/spec), so
+# a label or group spanning several decision models sends a request only to
+# those that take it. One with no limits known is assumed to take anything.
+
+_NEEDS = (("questions", "max_questions", "questions"),
+          ("choice", "max_choice_options", "options in a choice question"),
+          ("score", "max_score_levels", "levels in a score question"))
+
+
+def decision_needs(payload: object) -> dict[str, int] | None:
+    """A SystemOne request's size: how many questions, the most options of a
+    choice question and the most levels of a score question. None when it
+    has no questions to measure (the endpoint reports what's wrong)."""
+    qs = payload.get("questions") if isinstance(payload, dict) else None
+    if not isinstance(qs, dict) or not qs:
+        return None
+    out = {"questions": len(qs)}
+    for q in qs.values():
+        if not isinstance(q, dict) or not isinstance(q.get("criteria"), (dict, list)):
+            continue
+        key = {"choice": "choice", "score": "score"}.get(q.get("type"))
+        if key:
+            out[key] = max(out.get(key, 0), len(q["criteria"]))
+    return out
+
+
+def calibration_wanted(payload: object) -> tuple[frozenset[str], bool] | None:
+    """A SystemOne request's calibration: the model keys it has entries for,
+    and whether it asks for ``calibration_required``. None without one."""
+    cal = payload.get("calibration") if isinstance(payload, dict) else None
+    if not isinstance(cal, dict):
+        return None
+    models = cal.get("models")
+    return (frozenset(models) if isinstance(models, dict) else frozenset(),
+            payload.get("calibration_required") is True)
+
+
+def fits(i: Instance, needs: dict[str, int]) -> bool:
+    lim = i.info.get("decision_limits")
+    if not isinstance(lim, dict):
+        return True
+    return all(not isinstance(lim.get(field), int) or needs.get(key, 0) <= lim[field]
+               for key, field, _ in _NEEDS)
+
+
+def _describe_needs(needs: dict[str, int]) -> str:
+    return ", ".join(f"{needs[k]} {what}" for k, _, what in _NEEDS if k in needs)
+
+
+def _describe_limits(i: Instance) -> str:
+    lim = i.info.get("decision_limits") or {}
+    return ", ".join(f"at most {lim[f]} {what}" for _, f, what in _NEEDS
+                     if isinstance(lim.get(f), int)) or "limits unknown"
 
 
 # ------------------------------------------------------- routing limits --
@@ -437,16 +526,25 @@ def request_context(i: Instance) -> int | None:
 
 def limits(copies: list[Instance]) -> dict:
     """``{context, vision, ready, slots, context_shared}`` over the copies a
-    name may be routed to: the ready ones, or all of them when none is."""
+    name may be routed to: the ready ones, or all of them when none is; for
+    decision endpoints also ``decision_limits``, the largest request one of
+    them takes (None while one's aren't known)."""
     ready = [i for i in copies if i.status == "ready"]
     pool = ready or copies
     ctxs = [c for c in (request_context(i) for i in pool) if c]
     slots = [i.info.get("parallel") for i in ready]
-    return {"context": min(ctxs) if ctxs else None,
-            "vision": any(bool(i.info.get("vision")) for i in pool),
-            "ready": bool(ready),
-            "slots": sum(n for n in slots if n) or None,
-            "context_shared": any(bool(i.info.get("context_shared")) for i in pool)}
+    out = {"context": min(ctxs) if ctxs else None,
+           "vision": any(bool(i.info.get("vision")) for i in pool),
+           "ready": bool(ready),
+           "slots": sum(n for n in slots if n) or None,
+           "context_shared": any(bool(i.info.get("context_shared")) for i in pool)}
+    if any(i.api == SYSTEMONE for i in pool):
+        # the largest request some copy takes; unknown if one copy's are
+        lims = [i.info.get("decision_limits") for i in pool]
+        out["decision_limits"] = None if not all(isinstance(x, dict) for x in lims) else {
+            f: max(x[f] for x in lims) for _, f, _ in _NEEDS
+            if all(isinstance(x.get(f), int) for x in lims)}
+    return out
 
 
 def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None = None) -> dict:

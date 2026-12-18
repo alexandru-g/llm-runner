@@ -7,6 +7,36 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.45.0] - 2026-12-18
+
+### Added
+
+- The gateway sends a decision request only to endpoints whose model takes
+  its size: questions per request, options in a choice question, levels in a
+  score question. Each endpoint's limits come from its `/v1/spec` and are
+  listed as `llmctl.decision_limits`; a name's `routing` has the largest
+  request it takes. So `"model": "decide"` (the label) works across decision
+  models with different limits: a 93-option choice skips Quyet (10 at most).
+  When no endpoint fits, the gateway answers `422 invalid_request` naming
+  each one's limits. An endpoint on an older node, with no limits listed,
+  is assumed to take anything.
+- Calibration of decision models on your own data. `llmctl decide calibrate
+  <target> --examples labelled.jsonl -o mine.calib.json` (or
+  `systemone-proxy calibrate`) runs labelled examples on every model behind
+  a name, fits a correction per model and question (a temperature for
+  choice and score, Platt scaling for noul) and reports each model's
+  accuracy and calibration error before and after. Sent back as
+  `calibration` with a `/v1/systemone` request, it replaces the vendor's
+  temperature and floor, so 0.8 means the same on every calibrated model
+  and one threshold works on all of them; calibrated answers say
+  `"calibrated": true` and use the top probability as `confidence`.
+  Uncovered models and changed questions answer as before with an
+  `uncalibrated` or `calibration_stale` warning; `"calibration_required":
+  true` refuses them instead. The gateway tries covered endpoints first
+  (only those when required) and lists each endpoint's `model_key`.
+- Decision answers carry their raw label scores in `debug.raw`, and debug
+  responses the `model_key` of the weights that answered.
+
 ## [1.44.2] - 2026-12-18
 
 ### Fixed

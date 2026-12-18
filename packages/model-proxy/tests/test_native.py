@@ -1,5 +1,6 @@
 """Native mode: llama-server's own /v1/systemone behind the unified contract."""
 import json
+import math
 import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -108,7 +109,10 @@ def test_answers_are_adapted_to_the_contract(svc):
     assert out["model"] == "vllm-d3-mini" and out["warnings"] == []
     assert out["usage"] == {"input_tokens": 211, "output_tokens": 0, "backend_calls": 1}
     assert out["answers"]["twice"]["confidence"] == 0.7 and out["answers"]["team"]["confidence"] == 0.53
-    assert out["answers"]["team"]["debug"] == {"native": True}
+    debug = out["answers"]["team"]["debug"]
+    assert debug["native"] is True
+    assert debug["raw"] == pytest.approx([math.log(0.9), math.log(0.1)])   # no GGUF temperature
+    assert out["answers"]["twice"]["debug"]["raw"] == pytest.approx([math.log(0.3), math.log(0.7)])
     assert native.detect(svc.backend)
 
 
