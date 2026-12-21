@@ -7,6 +7,13 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.47.1] - 2026-12-21
+
+### Fixed
+
+- `llmctl pin MODEL NAME --like PIN` with a Strata pin: it refused the GGUFs
+  Strata serves (they're found as llama models).
+
 ## [1.47.0] - 2026-12-21
 
 ### Added

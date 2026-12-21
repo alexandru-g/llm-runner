@@ -1594,9 +1594,14 @@ def _pin_launch(name: str, model: str) -> None:
 
 def _clonable(pin: dict, specs: dict[str, ModelSpec]) -> dict[str, ModelSpec]:
     """The models ``pin``'s options can be given to: those on its engine (or on
-    one that serves the same kind of model)."""
+    one that serves the same kind of model; for a Strata pin, the GGUFs Strata
+    serves)."""
     kin = next((set(x) for x in (HF_ENGINES, CV_BACKENDS) if pin["backend"] in x),
                {pin["backend"]})
+    if pin["backend"] == STRATA:
+        # Strata serves GGUFs found as llama models: the two families it knows.
+        return {k: x for k, x in specs.items()
+                if x.backend == LLAMA and backends.strata_family(x.model_path)}
     return {k: x for k, x in specs.items() if x.backend in kin}
 
 

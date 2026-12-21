@@ -304,3 +304,13 @@ def test_ps_shows_the_strata_build(tmp_path):
     f = cli._build_fields({"backend": backends.STRATA, "pid": 1}, launch)
     assert f["build"] == "0385cd90c" and f["build_on_restart"] is None
     assert cli._build_text({"backend": backends.STRATA, **f}) == "0385cd90c"
+
+
+def test_a_strata_pin_clones_to_the_ggufs_strata_serves(tmp_path, qwen4):
+    abl = write_gguf(tmp_path / "models" / "abl" / "Qwen4-Abl-IQ4_XS-00001-of-00002.gguf",
+                     [("a", 1)], arch="qwen4")
+    write_gguf(tmp_path / "models" / "gemma" / "gemma-4-12b.gguf", [("a", 1)], arch="gemma4")
+    specs = registry.discover_models(tmp_path / "models")
+    ok = cli._clonable({"backend": backends.STRATA}, specs)
+    assert {x.model_path for x in ok.values()} == {qwen4, abl}
+    assert "gemma-4-12b" in cli._clonable({"backend": backends.LLAMA}, specs)
