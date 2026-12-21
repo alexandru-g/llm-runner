@@ -13,8 +13,9 @@ OpenAI-compatible API.
 next to this file. It is the reference for `/v1/models`, naming, capabilities,
 endpoints, errors and retries, and it is installed together with llmctl, so it
 matches the version that's deployed. This skill adds only the cluster and its rules.
-For decision models, the SystemOne request format is in `systemone-client-guide.md`;
-for documents to text (`POST /v1/ocr`), `ocr-client-guide.md`. Both are next to this
+For decision models, the SystemOne request format is in `systemone-client-guide.md`,
+with calibrating on your own labelled data (`llmctl decide calibrate`) and scoring
+the models on it (`llmctl eval`); for documents to text (`POST /v1/ocr`), `ocr-client-guide.md`. Both are next to this
 file (the guide's links to them point into the llm-runner repo).
 
 ## The cluster
@@ -83,8 +84,12 @@ handle 404 `model_not_found` and 503s as the guide's retry table says.
   gateway-to-gateway calls. The routing headers `X-Llmctl-Route`, `X-Llmctl-Suites`
   and `X-Llmctl-Min-Score` are for clients: they pick a copy by eval scores (the
   guide's "Choosing by eval scores"). A plain label like `chat` is already balanced.
-- Don't run `llmctl eval` on models you didn't start: it takes the model out of
-  routing for up to 30 minutes. Ask the user.
+- Don't run `llmctl eval` on models you didn't start: it takes a chat model out of
+  routing for up to 30 minutes, and it adds load to a decision endpoint, which keeps
+  serving. Ask the user. To score decision models on your own labelled data, give
+  the user the suite file and its labelled records: an eval reads suites on the
+  machine that runs the endpoint (`<config dir>/evals/` there), not on yours.
+  `llmctl decide calibrate` runs from anywhere (it goes through the gateway).
 - If llmctl can't do what you need (a bug, a missing option, a model that won't
   load or a capability that doesn't work), stop and tell the user what you tried and
   what you need. Don't work around llmctl by starting engines directly.
