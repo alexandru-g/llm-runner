@@ -1,0 +1,306 @@
+"""The strata backend: Strata's server (a release's server/strata_server.py
+and its own Python) on Qwen4-35B-A3B and Inkling-2-Mini GGUFs; `llmctl setup
+strata` from a release pinned in engines.json; `run`, the gateway's view and
+the eval fingerprint."""
+import hashlib
+import io
+import json
+import os
+import tarfile
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from llm_runner import backends, cli, engines, gateway as gw, process as proc, registry
+from llm_runner.evals import store
+
+from test_split_engram import write_gguf
+
+
+def _arg(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def _release(root: Path, build: str = "0385cd90c") -> Path:
+    """An unpacked Strata release: its server script, Python and build info."""
+    (root / "server").mkdir(parents=True, exist_ok=True)
+    (root / "server" / "strata_server.py").write_text("# server\n")
+    (root / "python" / "bin").mkdir(parents=True, exist_ok=True)
+    (root / "python" / "bin" / "python3").write_text("")
+    (root / "build-info.json").write_text(json.dumps(
+        {"build_id": build, "engine_version": "0.1.77", "backend": "cuda"}))
+    return root / "server" / "strata_server.py"
+
+
+@pytest.fixture
+def qwen4(tmp_path):
+    """Unsloth's Qwen4 layout: a quant in two files, a projector, a DFlash2 drafter."""
+    d = tmp_path / "models" / "qwen4-35b-a3b" / "gguf"
+    first = write_gguf(d / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                       [("blk.0.ffn_up_exps.weight", 4)], arch="qwen4")
+    write_gguf(d / "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+               [("per_layer_token_embd.weight", 4)], arch=None)
+    write_gguf(d / "mmproj-F16.gguf", [("v.patch_embd.weight", 1)])
+    (d / ".dflash2").mkdir()
+    (d / ".dflash2" / "model.safetensors").write_bytes(b"x")
+    (d / ".dflash2" / "config.json").write_text("{}")
+    return first
+
+
+# ------------------------------------------------------------- the model --
+
+def test_strata_serves_qwen4_and_inkling_ggufs(tmp_path, qwen4):
+    assert backends.strata_family(qwen4) == "qwen4"
+    ink = write_gguf(tmp_path / "Inkling-2-Mini-UD-Q4_K_XL.gguf", [("a", 1)], arch="inkling2")
+    assert backends.strata_family(ink) == "inkling"
+    gemma = write_gguf(tmp_path / "gemma.gguf", [("a", 1)], arch="gemma4")
+    assert backends.strata_family(gemma) is None
+    assert backends.strata_family(tmp_path / "missing.gguf") is None
+    # a GGUF stays llama-server's unless strata is asked for
+    assert backends.infer_backend(qwen4) == backends.LLAMA
+
+
+def test_the_drafter_and_projector_beside_the_gguf(tmp_path, qwen4):
+    assert backends.strata_drafter(qwen4) == qwen4.parent / ".dflash2"
+    assert backends.strata_has_vision(qwen4, ["--model", str(qwen4)])
+    assert not backends.strata_has_vision(qwen4, ["--no-vision"])
+    # the hidden drafter folder isn't a model of its own
+    assert set(registry.discover_models(tmp_path / "models")) == {"qwen4-35b-a3b-ud-iq4_xs"}
+    lone = write_gguf(tmp_path / "lone" / "Qwen4-x.gguf", [("a", 1)], arch="qwen4")
+    assert backends.strata_drafter(lone) is None and not backends.strata_has_vision(lone, [])
+
+
+def test_the_command(tmp_path, qwen4):
+    server = _release(tmp_path / "rel")
+    cmd = backends.build_strata_cmd(str(server), qwen4, name="q", port=8090, ctx_size=262144,
+                                    prepare_dir=tmp_path / "prep", kv_quant="q8_0",
+                                    n_parallel=1, reasoning=False, vision=False,
+                                    draft=qwen4.parent / ".dflash2", extra=["--spec", "6"])
+    assert cmd[:4] == [str(tmp_path / "rel" / "python" / "bin" / "python3"), "-I", "-B",
+                       str(server)]
+    assert _arg(cmd, "--model") == str(qwen4) and "--auto-prepare" in cmd
+    assert _arg(cmd, "--prepare-dir") == str(tmp_path / "prep")
+    assert _arg(cmd, "--preset") == "auto" and "--no-api-key" in cmd
+    assert _arg(cmd, "--ctx-size") == "262144" and _arg(cmd, "--kv-cache") == "q8_0"
+    assert _arg(cmd, "--parallel") == "1" and _arg(cmd, "--reasoning") == "off"
+    assert "--no-vision" in cmd and _arg(cmd, "--draft-model").endswith(".dflash2")
+    assert cmd[-2:] == ["--spec", "6"]                      # -X comes last and wins
+    off = backends.build_strata_cmd(str(server), qwen4, name="q", port=1, ctx_size=1,
+                                    prepare_dir=tmp_path, no_draft=True)
+    assert _arg(off, "--drafting") == "off" and "--kv-cache" not in off
+
+
+def test_the_version_comes_from_the_release(tmp_path):
+    server = _release(tmp_path / "rel", build="abc1234")
+    assert backends.strata_version(server) == "0.1.77 (abc1234)"
+    assert backends.strata_version(tmp_path / "nowhere" / "server" / "strata_server.py") is None
+
+
+# ------------------------------------------------------------------- run --
+
+@pytest.fixture
+def run_env(tmp_path, monkeypatch):
+    server = _release(tmp_path / "rel")
+    monkeypatch.setattr(backends, "find", lambda b: str(server))
+    monkeypatch.setattr(registry, "strata_cache", lambda: tmp_path / "prepared")
+    monkeypatch.setattr(cli, "_port_in_use", lambda p: False)
+    monkeypatch.setattr(cli, "_ensure_gateway", lambda: None)
+    started = {}
+    monkeypatch.setattr(proc, "start", lambda **kw: started.update(kw) or proc.RunningProcess(
+        name=kw["name"], pid=1, port=kw["port"], started_at=0, model_path=kw["model_path"],
+        log_file="/dev/null", cmd=kw["cmd"], backend=kw["backend"]))
+    return started
+
+
+def test_run_qwen4_on_strata(tmp_path, qwen4, run_env):
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata",
+                                       "--name", "q", "--port", "8090", "--ctx-size", "393216",
+                                       "--no-reasoning"])
+    assert out.exit_code == 0, out.output
+    assert "warning" not in out.output and "Drafter: DFlash2" in out.output
+    cmd = run_env["cmd"]
+    assert run_env["backend"] == backends.STRATA
+    assert _arg(cmd, "--ctx-size") == "393216" and _arg(cmd, "--reasoning") == "off"
+    assert _arg(cmd, "--draft-model") == str(qwen4.parent / ".dflash2")
+    assert _arg(cmd, "--prepare-dir") == str(tmp_path / "prepared")
+    assert "--kv-cache" not in cmd                 # its GPU preset picks the KV cache
+    assert (tmp_path / "prepared").is_dir()
+
+
+def test_run_passes_what_was_asked(tmp_path, qwen4, run_env):
+    draft = tmp_path / "other.pack"
+    draft.write_bytes(b"DF2P")
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata",
+                                       "--kv-quant", "f16", "--draft", str(draft),
+                                       "--no-vision", "--n-parallel", "2", "--cpu-moe", "8"])
+    assert out.exit_code == 0, out.output
+    cmd = run_env["cmd"]
+    assert _arg(cmd, "--kv-cache") == "f16" and _arg(cmd, "--draft-model") == str(draft)
+    assert "--no-vision" in cmd and _arg(cmd, "--parallel") == "2"
+    assert "--cpu-moe" in out.output and "ignored for strata" in out.output
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata",
+                                       "--no-draft"])
+    assert _arg(run_env["cmd"], "--drafting") == "off"
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata",
+                                       "--draft", str(tmp_path / "nope")])
+    assert out.exit_code != 0 and "DFlash2 folder" in out.output
+
+
+def test_strata_refuses_other_models(tmp_path, run_env):
+    gemma = write_gguf(tmp_path / "gemma.gguf", [("a", 1)], arch="gemma4")
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(gemma), "--backend", "strata"])
+    assert out.exit_code != 0 and "not a GGUF Strata serves" in out.output
+
+
+# --------------------------------------------------------------- gateway --
+
+def test_gateway_describes_a_strata_model(tmp_path, qwen4, monkeypatch):
+    cmd = backends.build_strata_cmd("/r/server/strata_server.py", qwen4, name="q", port=8090,
+                                    ctx_size=393216, prepare_dir=tmp_path)
+    m = gw.Model(name="q", pid=os.getpid(), port=8090, backend=backends.STRATA, started_at=0,
+                 model_path=str(qwen4), cmd=tuple(cmd))
+    local = gw.LocalModels(tmp_path / "running.json")
+    monkeypatch.setattr(local, "status", lambda m: "ready")
+    monkeypatch.setattr(local, "ask_props", lambda m: {"slots": 1, "slot_ctx": 393216})
+    info = local.describe(m)["llmctl"]
+    assert info["context"] == 393216 and info["vision"] is True
+    assert info["request_context"] == 393216 and not info["embeddings"]
+    assert gw._METRICS_PATH[backends.STRATA] == "/metrics/prometheus"
+
+
+def test_an_eval_is_tied_to_the_strata_build(tmp_path):
+    server = _release(tmp_path / "rel", build="0385cd90c")
+    cmd = [str(tmp_path / "rel" / "python" / "bin" / "python3"), "-I", "-B", str(server),
+           "--model", "/m.gguf", "--kv-cache", "q8_0", "--prepare-dir", "/a", "--port", "1"]
+    assert store.engine_of("strata", None, 1, cmd) == "strata 0.1.77 (0385cd90c)"
+    a = store.fingerprint_of(cmd, "/m.gguf", "strata", "strata x", "", [])
+    b = store.fingerprint_of(cmd[:-6] + ["--kv-cache", "f16", "--prepare-dir", "/b",
+                                         "--port", "2"], "/m.gguf", "strata", "strata x", "", [])
+    assert a["quality"] != b["quality"]                       # the KV cache counts
+    c = store.fingerprint_of(cmd[:-4] + ["--prepare-dir", "/b", "--port", "2"], "/m.gguf",
+                             "strata", "strata x", "", [])
+    assert a["quality"] == c["quality"]                       # where it's cached doesn't
+
+
+# ----------------------------------------------------------------- setup --
+
+def _asset(tmp_path: Path, name: str, files: dict[str, bytes]) -> dict:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        for n, data in files.items():
+            info = tarfile.TarInfo(n)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    (tmp_path / name).write_bytes(buf.getvalue())
+    return {"name": name, "sha256": hashlib.sha256(buf.getvalue()).hexdigest()}
+
+
+@pytest.fixture
+def release_pin(tmp_path, monkeypatch):
+    links = tmp_path / "links"
+    assets = [_asset(links, "strata-bin.tar.gz", {
+                  "server/strata_server.py": b"#", "python/bin/python3": b"",
+                  "build-info.json": json.dumps({"build_id": "b1", "engine_version": "0.2"}).encode()}),
+              _asset(links, "cudart.tar.gz", {"libcudart.so.13": b"x"})]
+    pin = {"kind": "release", "repo": "o/Strata", "tag": "t-b1", "build": "b1",
+           "version": "0.2", "assets": {"linux-x64": assets}}
+    monkeypatch.setattr(engines, "pin_for", lambda b: pin)
+    monkeypatch.setattr(engines, "release_platform", lambda: "linux-x64")
+    found = {}
+    monkeypatch.setattr(backends, "find_engine", lambda b: found.get("server"))
+    monkeypatch.setattr(engines, "config_set_engine",
+                        lambda b, p: found.update(server=str(p)))
+    return links, pin, found
+
+
+def test_setup_unpacks_the_pinned_release(tmp_path, release_pin):
+    links, pin, found = release_pin
+    steps = engines.plan_release("strata", find_links=links, into=tmp_path / "home")
+    assert len(steps) == 2 and "t-b1" in steps[0].what
+    for s in steps:
+        s.call()
+    root = tmp_path / "home" / "t-b1"
+    assert (root / "libcudart.so.13").is_file() and (root / "server" / "strata_server.py").is_file()
+    assert found["server"] == str(root / "server" / "strata_server.py")
+    st = engines._release_status("strata")
+    assert st.state == "ok" and st.version == "0.2 (b1)" and st.where == str(root)
+    assert engines.plan_release("strata", find_links=links, into=tmp_path / "home") == []
+
+
+def test_setup_refuses_a_bad_checksum(tmp_path, release_pin):
+    links, pin, found = release_pin
+    (links / "cudart.tar.gz").write_bytes(b"tampered")
+    steps = engines.plan_release("strata", find_links=links, into=tmp_path / "home")
+    with pytest.raises(engines.SetupError, match="SHA-256"):
+        steps[0].call()
+    assert not (tmp_path / "home" / "t-b1").exists()        # nothing half unpacked
+
+
+def test_setup_needs_a_build_for_this_host(tmp_path, release_pin, monkeypatch):
+    monkeypatch.setattr(engines, "release_platform", lambda: None)
+    with pytest.raises(engines.SetupError, match="no strata build for this host"):
+        engines.plan_release("strata")
+
+
+def test_the_shipped_pin_is_jetbrains_fork():
+    pin = engines.pins()["strata"]
+    assert pin["repo"] == "JetBrains-Hardware/Strata" and pin["kind"] == "release"
+    assert all(len(a["sha256"]) == 64 for assets in pin["assets"].values() for a in assets)
+
+
+# --------------------------------------------------- the prepared bundle --
+
+def _bundle(cache: Path, qwen4: Path, vision: bool = True) -> Path:
+    """What Strata's --auto-prepare leaves: a bundle whose ple.gguf links the
+    second GGUF, and its stamp of the sources."""
+    b = cache / "Qwen4-35B-A3B-UD-IQ4_XS"
+    b.mkdir(parents=True)
+    ple = qwen4.with_name("Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
+    (b / "ple.gguf").symlink_to(ple)
+    mm = qwen4.parent / "mmproj-F16.gguf"
+    (b / ".strata-source.json").write_text(json.dumps({
+        "schema": 1, "shard1": backends._strata_stamp(qwen4),
+        "ple": backends._strata_stamp(ple),
+        "mmproj": backends._strata_stamp(mm) if vision else None}))
+    return b
+
+
+def test_a_current_bundle_is_left_alone(tmp_path, qwen4):
+    b = _bundle(tmp_path / "cache", qwen4)
+    assert not backends.strata_unblock_prepare(qwen4, tmp_path / "cache", vision=True)
+    assert (b / "ple.gguf").is_symlink()
+
+
+@pytest.mark.parametrize("change", ["vision", "gguf", "no-stamp"])
+def test_an_out_of_date_bundle_can_be_prepared_again(tmp_path, qwen4, change):
+    b = _bundle(tmp_path / "cache", qwen4)
+    vision = True
+    if change == "vision":
+        vision = False
+    elif change == "gguf":
+        os.utime(qwen4, ns=(1, 1))
+    else:
+        (b / ".strata-source.json").unlink()
+    assert backends.strata_unblock_prepare(qwen4, tmp_path / "cache", vision=vision)
+    assert not (b / "ple.gguf").exists() and not (b / "ple.gguf").is_symlink()
+    assert qwen4.with_name("Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf").is_file()
+
+
+def test_run_says_it_will_prepare_again(tmp_path, qwen4, run_env):
+    _bundle(tmp_path / "prepared", qwen4)
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata",
+                                       "--no-vision"])
+    assert out.exit_code == 0, out.output
+    assert "prepare Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf again" in out.output
+
+
+def test_ps_shows_the_strata_build(tmp_path):
+    server = _release(tmp_path / "rel", build="0385cd90c")
+    launch = proc.RunningProcess(name="q", pid=1, port=1, started_at=0, model_path="/m.gguf",
+                                 log_file="/dev/null", cmd=["py", str(server)],
+                                 backend=backends.STRATA)
+    f = cli._build_fields({"backend": backends.STRATA, "pid": 1}, launch)
+    assert f["build"] == "0385cd90c" and f["build_on_restart"] is None
+    assert cli._build_text({"backend": backends.STRATA, **f}) == "0385cd90c"

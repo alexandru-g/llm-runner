@@ -222,8 +222,11 @@ def test_engines_json_pins_every_installable_engine():
     pins = engines.pins()
     assert set(pins) == set(engines.INSTALLABLE)
     for name, p in pins.items():
-        assert p["kind"] in ("uv-tool", "venv") and p["version"], name
-        assert any(p["version"] in pkg for pkg in p["packages"]), name
+        assert p["kind"] in ("uv-tool", "venv", "release") and p["version"], name
+        if p["kind"] == "release":
+            assert p["tag"] and p["assets"], name
+        else:
+            assert any(p["version"] in pkg for pkg in p["packages"]), name
     assert json.loads(Path(engines.__file__).with_name("engines.json").read_text())[
         "schema"] == "llmctl-engines/1"
 

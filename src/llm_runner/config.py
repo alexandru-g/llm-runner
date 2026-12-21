@@ -98,6 +98,25 @@ def set_engine_bin(backend: str, path: Path | None) -> Path | None:
     return absolute
 
 
+def get_path_setting(key: str) -> Path | None:
+    """A folder or file stored under ``key`` (e.g. ``strata_cache``), or None."""
+    val = load().get(key)
+    return Path(val).expanduser() if val else None
+
+
+def set_path_setting(key: str, path: Path | None) -> Path | None:
+    """Store ``path`` (resolved) under ``key``; None removes it."""
+    cfg = load()
+    if path is None:
+        cfg.pop(key, None)
+        save(cfg)
+        return None
+    resolved = Path(path).expanduser().resolve()
+    cfg[key] = str(resolved)
+    save(cfg)
+    return resolved
+
+
 def get_decider_dir() -> Path | None:
     """Return the persisted decider clone dir, or None if unset."""
     val = load().get("decider_dir")

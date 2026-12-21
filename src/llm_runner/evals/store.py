@@ -20,6 +20,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from llm_runner import backends
 from llm_runner import process as proc
 
 
@@ -47,10 +48,13 @@ QUALITY_FLAGS = {
     "--tool-call-parser", "--generation-config", "--override-generation-config",
     # decision and OCR endpoints: which profile reads the model, and prompt reuse
     "--profile", "--cache",
+    # Strata: its KV cache format (int8 by its GPU preset)
+    "--kv-cache",
 }
 # Flags that are about where it listens or what it's called, not how it runs.
 IGNORED_FLAGS = {"--port", "--host", "--served-model-name", "--alias", "--log-file",
-                 "--metrics", "--slots", "--no-webui", "--api-key"}
+                 "--metrics", "--slots", "--no-webui", "--api-key", "--no-api-key",
+                 "--prepare-dir"}
 # The context size: a standby often runs with more than it was evaluated at
 # (Qwen4 on ws: 64k served, 32k evaluated), and decode speed on the eval's
 # prompts doesn't follow it. A bigger context that pushes layers off the GPU
@@ -98,6 +102,10 @@ def engine_of(backend: str, runtime: dict | None, pid: int | None, cmd: list[str
     if backend == "llama":
         from llm_runner import llama_builds
         return f"llama {llama_builds.label(llama_builds.running(pid)) or (cmd[0] if cmd else '?')}"
+    if backend == "strata":
+        # the release's script, Python and binaries all come with its build id
+        script = next((a for a in cmd if a.endswith("strata_server.py")), "")
+        return f"strata {backends.strata_version(script) or script or '?'}"
     if backend == "decide":
         return f"decide {_proxy_version(cmd[0] if cmd else '')} on {_behind(cmd)}"
     return f"{backend} {cmd[0] if cmd else '?'}"

@@ -7,8 +7,10 @@ Runtime as venvs under ``~/.venvs``, where
 :func:`backends.find_engine` looks. Container backends (triton always,
 vllm/sglang/llama with ``--runtime docker``) get the image pinned in
 ``images.json``, pulled by digest or loaded from an archive, and the runtime
-setting. llama.cpp (built from source, with host-specific flags) and decider
-(a clone of another repo) are only checked.
+setting. Strata comes as a release (a GitHub release's archives, checked
+against their SHA-256, unpacked under ``backends.strata_home()``). llama.cpp
+(built from source, with host-specific flags) and decider (a clone of another
+repo) are only checked.
 
 A Jetson Orin on JetPack 6 takes its own versions (the ``orin`` block of a pin)
 and NVIDIA's ``cuda-compat-orin``, which lets PyPI's CUDA 13 wheels run on its
@@ -35,11 +37,12 @@ from pathlib import Path
 from typing import Callable
 
 from llm_runner import backends, containers
-from llm_runner.backends import DECIDER, LITERT, LLAMA, OMNI, ONNX, SGLANG, TRITON, VLLM
+from llm_runner.backends import (DECIDER, LITERT, LLAMA, OMNI, ONNX, SGLANG, STRATA, TRITON,
+                                 VLLM)
 
 # The order `llmctl setup` lists them in.
-SETUP_BACKENDS = (LLAMA, VLLM, SGLANG, OMNI, DECIDER, ONNX, TRITON, LITERT)
-INSTALLABLE = (VLLM, SGLANG, OMNI, ONNX, LITERT)
+SETUP_BACKENDS = (LLAMA, VLLM, SGLANG, OMNI, DECIDER, ONNX, TRITON, LITERT, STRATA)
+INSTALLABLE = (VLLM, SGLANG, OMNI, ONNX, LITERT, STRATA)
 
 
 class SetupError(Exception):
@@ -195,6 +198,101 @@ def image_status(backend: str, state_dir: Path, configured: dict) -> Status:
                   "" if ref == containers.default_image(backend) else "configured image")
 
 
+def release_platform() -> str | None:
+    """This host's platform in a release's asset list, or None."""
+    import platform
+    if platform.system() != "Linux":
+        return None
+    return {"x86_64": "linux-x64", "aarch64": "linux-arm64"}.get(platform.machine())
+
+
+def _release_status(backend: str) -> Status:
+    pin = pin_for(backend) or {}
+    server = backends.find_engine(backend)
+    tested = pin.get("version")
+    if server is None:
+        return Status(backend, "missing", tested=tested, note=f"llmctl setup {backend}")
+    version = backends.strata_version(server)
+    build = pin.get("build")
+    state = "ok" if version and build and f"({build})" in version else "differs"
+    where = str(backends.strata_root(server))
+    note = "" if state == "ok" else (f"tested: {pin.get('tag')}; llmctl setup {backend} --upgrade"
+                                     if version else "version unknown")
+    return Status(backend, state, version, tested, where, note)
+
+
+def plan_release(backend: str, *, upgrade: bool = False, find_links: Path | None = None,
+                 into: Path | None = None) -> list[Step]:
+    """Steps that unpack ``backend``'s pinned release under ``into`` (default
+    :func:`backends.strata_home`) and point llmctl at it. [] when it's there."""
+    pin = pin_for(backend)
+    if not pin or pin.get("kind") != "release":
+        raise SetupError(f"{backend} has no release in engines.json")
+    plat = release_platform()
+    assets = (pin.get("assets") or {}).get(plat or "")
+    if not assets:
+        raise SetupError(f"{pin['repo']} has no {backend} build for this host "
+                         f"({plat or 'not Linux'}); engines.json lists "
+                         f"{', '.join(pin.get('assets') or {}) or 'none'}.")
+    current = _release_status(backend)
+    if current.state == "ok" and not upgrade:
+        return []
+    if current.state == "differs" and not upgrade:
+        raise SetupError(f"{backend} {current.version or '(unknown version)'} is at "
+                         f"{current.where}; llmctl was tested with {pin['tag']}. "
+                         f"`llmctl setup {backend} --upgrade` installs that.")
+    home = into or backends.strata_home()
+    dest = home / pin["tag"]
+    names = ", ".join(a["name"] for a in assets)
+    src = f"from {find_links}" if find_links else f"from github.com/{pin['repo']} release {pin['tag']}"
+    return [Step(f"download {names}\n     {src}, check their SHA-256 and unpack them into {dest}",
+                 call=lambda: install_release(pin, assets, dest, find_links)),
+            Step(f"use it: llmctl config {backend}-bin {dest / backends.STRATA_SERVER}",
+                 call=lambda: config_set_engine(backend, dest / backends.STRATA_SERVER))]
+
+
+def config_set_engine(backend: str, path: Path) -> None:
+    from llm_runner import config
+    config.set_engine_bin(backend, path)
+
+
+def install_release(pin: dict, assets: list[dict], dest: Path,
+                    find_links: Path | None = None) -> None:
+    """Fetch each asset (or take it from ``find_links``), check its SHA-256,
+    and unpack them all into ``dest`` (replaced only once all are good)."""
+    import tarfile
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        out = Path(tmp) / "unpacked"
+        out.mkdir()
+        for a in assets:
+            f = Path(tmp) / a["name"]
+            url = f"https://github.com/{pin['repo']}/releases/download/{pin['tag']}/{a['name']}"
+            try:
+                if find_links:
+                    shutil.copyfile(find_links / a["name"], f)
+                else:
+                    with urllib.request.urlopen(url, timeout=60) as r, f.open("wb") as w:
+                        shutil.copyfileobj(r, w, 1 << 20)
+            except (OSError, urllib.error.URLError) as e:
+                raise SetupError(f"can't get {a['name']}: {e}") from None
+            h = hashlib.sha256()
+            with f.open("rb") as r:
+                for chunk in iter(lambda: r.read(1 << 22), b""):
+                    h.update(chunk)
+            if h.hexdigest() != a["sha256"]:
+                raise SetupError(f"{a['name']} has SHA-256 {h.hexdigest()}; engines.json "
+                                 f"expects {a['sha256']}.")
+            try:
+                with tarfile.open(f) as t:
+                    t.extractall(out, filter="tar")
+            except (OSError, tarfile.TarError) as e:
+                raise SetupError(f"can't unpack {a['name']}: {e}") from None
+            f.unlink()
+        shutil.rmtree(dest, ignore_errors=True)
+        os.replace(out, dest)
+
+
 def status(state_dir: Path, cfg: dict) -> list[Status]:
     """One row per backend: what this host has for it."""
     rows = []
@@ -206,6 +304,8 @@ def status(state_dir: Path, cfg: dict) -> list[Status]:
             rows.append(_llama_status())
         elif b == DECIDER:
             rows.append(_decider_status())
+        elif (pins().get(b) or {}).get("kind") == "release":
+            rows.append(_release_status(b))
         else:
             rows.append(_engine_status(b))
     return rows

@@ -34,7 +34,8 @@ import click
 from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import process as proc
-from llm_runner.backends import CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LITERT, LLAMA, OMNI, VLLM
+from llm_runner.backends import (CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LITERT, LLAMA, OMNI,
+                                 STRATA, VLLM)
 from llm_runner.registry import (ModelSpec, builtin_drafter, default_group, generation_config,
                                  looks_like_embedding_model, sampling_summary)
 
@@ -66,6 +67,10 @@ def _installed(engine: str) -> bool:
 def _backend_values(t: Target) -> list[tuple[Any, str]]:
     """``auto`` (the engine the format implies) first, then every other
     installed engine that serves the same checkpoint."""
+    if t.spec.backend == LLAMA:
+        # Strata serves two GGUF families, when it's installed.
+        return ([("auto", LLAMA), (STRATA, STRATA)]
+                if backends.strata_family(t.spec.model_path) and _installed(STRATA) else [])
     if t.spec.backend not in HF_ENGINES:
         return []
     return [("auto", t.spec.backend)] + [
@@ -195,7 +200,7 @@ SETTINGS: list[Setting] = [
             lambda t: len(_backend_values(t)) > 1),
     Setting("no_vision", "Vision",
             lambda t: [(False, "on"), (True, "off (saves ~1 GB)")],
-            lambda t: t.backend == LLAMA and t.spec.mmproj_path is not None),
+            lambda t: t.backend in (LLAMA, STRATA) and t.spec.mmproj_path is not None),
     Setting("no_mmproj_offload", "Image encoder",
             lambda t: [(False, "GPU"), (True, "CPU (saves VRAM, slower images)")],
             lambda t: t.backend == LLAMA and t.spec.mmproj_path is not None),
@@ -208,7 +213,7 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend in (VLLM, LLAMA) and not t.spec.has_draft
             and _builtin_drafter(t) is not None),
     Setting("reasoning", "Reasoning", _reasoning_values,
-            lambda t: t.backend in (LLAMA, LITERT)),
+            lambda t: t.backend in (LLAMA, LITERT, STRATA)),
     Setting("reasoning_effort", "Reasoning effort",
             lambda t: [(None, "model default")] + [
                 (lv, lv) for lv in ("none", "minimal", "low", "medium", "high", "xhigh", "max")],
@@ -217,9 +222,9 @@ SETTINGS: list[Setting] = [
             lambda t: t.backend == LLAMA and not t.decision
             and bool(generation_config(t.spec.model_path))),
     Setting("ctx_size", "Context", _ctx_values,
-            lambda t: t.backend in (LLAMA, LITERT, *HF_ENGINES)),
+            lambda t: t.backend in (LLAMA, LITERT, STRATA, *HF_ENGINES)),
     Setting("kv_quant", "KV cache", _kv_values,
-            lambda t: t.backend in (LLAMA, *HF_ENGINES)),
+            lambda t: t.backend in (LLAMA, STRATA, *HF_ENGINES)),
     Setting("ctx_checkpoints", "Checkpoints", _checkpoint_values,
             lambda t: t.backend == LLAMA),
     Setting("cache_ram", "Prompt cache",

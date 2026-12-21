@@ -62,6 +62,13 @@ def _resolve_models_dir() -> Path:
 MODELS_DIR = _resolve_models_dir()
 
 
+def strata_cache() -> Path:
+    """Where Strata's prepared models go (``llmctl config strata-cache``):
+    by default a hidden folder in the models dir, which discovery skips."""
+    from llm_runner import config
+    return config.get_path_setting("strata_cache") or (MODELS_DIR / ".strata-prepared")
+
+
 # Substrings (matched against the lowercased filename stem) that mark a GGUF as
 # a speculative-decoding drafter — an MTP / "assistant" / draft head that pairs
 # with a base model rather than serving on its own. Such files are attached to

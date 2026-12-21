@@ -14,18 +14,28 @@
       "tool": "vllm",
       "python": "3.12",
       "torch_backend": "auto",
-      "packages": ["vllm==0.35.0"],
-      "with": ["transformers==5.25.1"],
+      "packages": [
+        "vllm==0.35.0"
+      ],
+      "with": [
+        "transformers==5.25.1"
+      ],
       "dist": "vllm",
       "version": "0.35.0",
       "orin": {
         "torch_backend": null,
-        "packages": ["vllm==0.33.0"],
+        "packages": [
+          "vllm==0.33.0"
+        ],
         "with": [],
         "version": "0.33.0",
-        "image": {"tag": "llmctl/vllm-orin:0.34.1rc1.dev389-g09cfb1a60", "dockerfile": "vllm-orin",
-                  "uv": "0.12.17", "vllm": "0.34.1rc1.dev389+g09cfb1a60",
-                  "index": "https://wheels.vllm.ai/09cfb1a6033f453bbb666fe01eb94127b5965b32/"}
+        "image": {
+          "tag": "llmctl/vllm-orin:0.34.1rc1.dev389-g09cfb1a60",
+          "dockerfile": "vllm-orin",
+          "uv": "0.12.17",
+          "vllm": "0.34.1rc1.dev389+g09cfb1a60",
+          "index": "https://wheels.vllm.ai/09cfb1a6033f453bbb666fe01eb94127b5965b32/"
+        }
       }
     },
     "sglang": {
@@ -33,8 +43,13 @@
       "tool": "sglang",
       "python": "3.12",
       "torch_backend": "auto",
-      "packages": ["sglang==0.5.22"],
-      "with": ["cuda-tile==1.6.0rc5", "flash-attn-4>=4.0.0b18"],
+      "packages": [
+        "sglang==0.5.22"
+      ],
+      "with": [
+        "cuda-tile==1.6.0rc5",
+        "flash-attn-4>=4.0.0b18"
+      ],
       "dist": "sglang",
       "version": "0.5.22"
     },
@@ -43,12 +58,18 @@
       "venv": "~/.venvs/vllm-omni",
       "python": "3.12",
       "torch_backend": "auto",
-      "packages": ["vllm==0.30.0", "vllm-omni==0.30.0"],
+      "packages": [
+        "vllm==0.30.0",
+        "vllm-omni==0.30.0"
+      ],
       "dist": "vllm-omni",
       "version": "0.30.0",
       "orin": {
         "torch_backend": null,
-        "packages": ["vllm==0.32.0", "vllm-omni==0.32.0"],
+        "packages": [
+          "vllm==0.32.0",
+          "vllm-omni==0.32.0"
+        ],
         "version": "0.32.0"
       }
     },
@@ -56,20 +77,67 @@
       "kind": "venv",
       "venv": "~/.venvs/onnxruntime",
       "python": "3.12",
-      "packages": ["onnxruntime-gpu==1.31.1", "numpy"],
-      "cpu_packages": ["onnxruntime==1.31.1", "numpy"],
-      "jetson_packages": ["onnxruntime-gpu", "numpy"],
-      "dist": ["onnxruntime-gpu", "onnxruntime"],
+      "packages": [
+        "onnxruntime-gpu==1.31.1",
+        "numpy"
+      ],
+      "cpu_packages": [
+        "onnxruntime==1.31.1",
+        "numpy"
+      ],
+      "jetson_packages": [
+        "onnxruntime-gpu",
+        "numpy"
+      ],
+      "dist": [
+        "onnxruntime-gpu",
+        "onnxruntime"
+      ],
       "version": "1.31.1"
     },
     "litert": {
       "kind": "uv-tool",
       "tool": "litert-lm-nightly",
       "python": "3.12",
-      "packages": ["litert-lm-nightly==0.21.0.dev20261213"],
-      "with": ["ai-edge-litert-sdk-nvidia-nightly==2.5.0.dev20261215", "ai-edge-litert-nightly==2.5.0.dev20261216"],
+      "packages": [
+        "litert-lm-nightly==0.21.0.dev20261213"
+      ],
+      "with": [
+        "ai-edge-litert-sdk-nvidia-nightly==2.5.0.dev20261215",
+        "ai-edge-litert-nightly==2.5.0.dev20261216"
+      ],
       "dist": "litert-lm-nightly",
       "version": "0.21.0.dev20261213"
+    },
+    "strata": {
+      "kind": "release",
+      "repo": "JetBrains-Hardware/Strata",
+      "upstream": "Niko1221/Strata",
+      "tag": "junie-0385cd90c",
+      "build": "0385cd90c",
+      "version": "0.1.77",
+      "assets": {
+        "linux-x64": [
+          {
+            "name": "strata-0385cd90c-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "sha256": "80f376630745e5be49116b9af55a277c6d1f333b1009b8129a018098c8956ad6"
+          },
+          {
+            "name": "cudart-strata-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            "sha256": "7fc7853ec487a7d67e48dc39c4c48e8fbc9c098fb9defdc6bbbfa61331a09fac"
+          }
+        ],
+        "linux-arm64": [
+          {
+            "name": "strata-0385cd90c-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+            "sha256": "25578ee637bd719747141a46917e441fb53200110ef54d0c526e2cf1e22d3057"
+          },
+          {
+            "name": "cudart-strata-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+            "sha256": "2080fdd82fee0da6684edbdf830e40425138736ff7636d964d65eb317a272cd8"
+          }
+        ]
+      }
     }
   }
 }

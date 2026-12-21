@@ -63,9 +63,10 @@ from llm_runner import process as proc
 from llm_runner import supervisor as sup_mod
 from llm_runner import tool_schemas, tracing
 from llm_runner.evals.published import Published
+from llm_runner import backends as backends_mod
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LITERT, OMNI, SGLANG,
-                                 VLLM, health_path, hf_has_vision, is_decision_model,
-                                 litert_has_vision)
+                                 STRATA, VLLM, health_path, hf_has_vision, is_decision_model,
+                                 litert_has_vision, strata_has_vision)
 from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
                                 MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
                                 SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
@@ -128,12 +129,15 @@ def _flag(cmd: tuple[str, ...], *names: str) -> str | None:
 # Prometheus gauge of requests waiting for a free slot, per engine.
 # llmctl's LiteRT-LM server runs one request at a time: one running means busy.
 _QUEUE_METRIC = {VLLM: "vllm:num_requests_waiting", SGLANG: "sglang:num_queue_reqs",
-                 LITERT: "litert_requests_running"}
+                 LITERT: "litert_requests_running", STRATA: "llamacpp:requests_deferred"}
 # Requests waiting for a slot, per engine, for llmctl_requests_queued.
 _WAITING_METRIC = {**_QUEUE_METRIC, "llama": "llamacpp:requests_deferred",
                    LITERT: "litert_requests_waiting"}
 # Engines with a Prometheus /metrics on their own port.
-_METRICS_BACKENDS = (VLLM, SGLANG, "llama", LITERT)
+_METRICS_BACKENDS = (VLLM, SGLANG, "llama", LITERT, STRATA)
+# Where an engine serves Prometheus text when /metrics isn't it: Strata's
+# /metrics is JSON; its llama.cpp-named metrics are here.
+_METRICS_PATH = {STRATA: "/metrics/prometheus"}
 # Metrics endpoints: the scrape-only token, else the API-key policy.
 METRICS_PATHS = ("/metrics", "/metrics/sd")
 _STATE_OF = {"ready": "ready", "loading": "starting", "down": "down"}
@@ -430,8 +434,9 @@ class LocalModels:
                 return False
         try:
             if m.backend in _QUEUE_METRIC:
-                with urllib.request.urlopen(config_mod.local_url(m.port, "/metrics"),
-                                            timeout=0.5) as r:
+                with urllib.request.urlopen(
+                        config_mod.local_url(m.port, _METRICS_PATH.get(m.backend, "/metrics")),
+                        timeout=0.5) as r:
                     for line in r.read().decode().splitlines():
                         if line.startswith(_QUEUE_METRIC[m.backend]):
                             return float(line.rsplit(" ", 1)[1]) > 0
@@ -451,8 +456,9 @@ class LocalModels:
         if m.backend not in _METRICS_BACKENDS:
             return None
         try:
-            with urllib.request.urlopen(config_mod.local_url(m.port, "/metrics"),
-                                        timeout=timeout) as r:
+            with urllib.request.urlopen(
+                    config_mod.local_url(m.port, _METRICS_PATH.get(m.backend, "/metrics")),
+                    timeout=timeout) as r:
                 return r.read().decode(errors="replace")
         except (OSError, ValueError):
             return None
@@ -511,7 +517,7 @@ class LocalModels:
             return {"request_context": ctx, "context_shared": True}
         if m.backend == LITERT:
             return {"parallel": 1, "request_context": ctx, "context_shared": False}
-        if m.backend != "llama":
+        if m.backend not in ("llama", STRATA):     # Strata answers /props as llama-server
             return {}
         props = self._props.get(m.pid) or self.ask_props(m)
         if props:
@@ -657,6 +663,7 @@ class LocalModels:
             # checkpoint's own vision tower.
             info["vision"] = (_hf_vision(m) if m.backend in (VLLM, SGLANG) else
                               litert_has_vision(Path(m.model_path)) if m.backend == LITERT
+                              else strata_has_vision(m.model_path, m.cmd) if m.backend == STRATA
                               else "--mmproj" in m.cmd)
             info["embeddings"] = any(a in m.cmd for a in ("--embeddings", "pooling",
                                                           "--is-embedding"))
@@ -669,6 +676,8 @@ class LocalModels:
             info["tool_schemas"] = self.tool_schemas_of(m)
         if m.backend == "llama" and m.runtime[0] != "docker" and m.pid:
             info["build"] = _build_of(m.pid)
+        elif m.backend == STRATA:
+            info["build"] = backends_mod.strata_build(m.cmd)
         info["labels"] = labels_mod.of_instance(
             m.name, m.backend, m.model_path, vision=bool(info.get("vision")),
             decision=bool(info.get("decision")), embeddings=info.get("embeddings"))

@@ -12,12 +12,14 @@ diffusers pipelines (FLUX.1) on [vLLM-Omni](https://github.com/vllm-project/vllm
 computer-vision models (ONNX graphs, e.g. RF-DETR fine-tunes) on ONNX
 Runtime or [Triton](https://github.com/triton-inference-server/server), and
 `.litertlm` models on Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM)
-(TensorRT-RTX on an RTX GPU).
+(TensorRT-RTX on an RTX GPU). Qwen4-35B-A3B and Inkling-2-Mini GGUFs can also
+run on [Strata](https://github.com/JetBrains-Hardware/Strata) (JetBrains'
+fork), much faster at long context.
 
 The backend is picked from the model format: a `.gguf` runs on
 `llama-server`, a checkpoint directory (`config.json` + `*.safetensors`) runs
 on `vllm serve` (or `sglang serve` with `--backend sglang`), a `.litertlm`
-on LiteRT-LM. All of them expose
+on LiteRT-LM; `--backend strata` asks for Strata. All of them expose
 the same OpenAI-compatible `/v1` API, so clients don't care which one is behind
 a port.
 
@@ -102,6 +104,9 @@ sections below describe, at the versions pinned in `engines.json`:
 - `litert`: a uv tool, `litert-lm-nightly` with NVIDIA's TensorRT-RTX plugin
   (`ai-edge-litert-sdk-nvidia-nightly`) and LiteRT's GPU accelerator
   (`ai-edge-litert-nightly`);
+- `strata`: the GitHub release pinned in `engines.json` (JetBrains' fork),
+  its archives checked against their SHA-256 and unpacked under
+  `~/.local/share/llm-runner/strata` (`--dir` elsewhere);
 - `triton`: the image pinned in `images.json` (NGC's iGPU build on a
   Jetson), pulled by digest, or `--archive FILE` from `llmctl images save`;
 - `vllm`, `sglang`, `llama` with `--runtime docker`: their image, and
@@ -386,6 +391,30 @@ uv tool install litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly \
 tool's `python`, or `llmctl config litert-bin /path/to/venv/bin/python`
 (`$LLM_RUNNER_LITERT_BIN`). TensorRT-RTX is for RTX cards; on a Jetson
 LiteRT-LM would run on its GPU (WebGPU) backend, untested.
+
+### 8. Strata (optional, for Qwen4-35B-A3B and Inkling-2-Mini)
+
+```bash
+llmctl setup strata --dir /data/strata      # ~1.2 GB unpacked
+llmctl config strata-cache /data/strata/prepared
+```
+
+Strata is an engine for two MoE models that keeps the experts a session
+uses on the GPU (an adaptive expert cache), streams Qwen4's 10.7 GiB engram
+from disk and drafts with DFlash2. llmctl uses
+[JetBrains' fork](https://github.com/JetBrains-Hardware/Strata) of
+[Strata](https://github.com/Niko1221/Strata): `setup` downloads the release
+pinned in `engines.json` (CUDA 13.5, NVIDIA GPUs from Turing on; the
+`linux-arm64` build has no Jetson Orin kernels), checks the archives'
+SHA-256 and unpacks them. A release brings its own Python, CUDA runtime and
+server (`server/strata_server.py`), which llmctl runs. Elsewhere:
+`llmctl config strata-bin /path/to/release/server/strata_server.py`
+(`$LLM_RUNNER_STRATA_BIN`).
+
+The first start of a Qwen4 GGUF prepares it into `strata-cache` (default
+`.strata-prepared` in the models dir): a trunk and a repacked copy of the
+experts, about the size of the GGUF, in under a minute. See
+[Qwen4 on Strata](#qwen4-on-strata).
 
 ## Models
 
@@ -986,6 +1015,51 @@ about 160 after 140k tokens of real text; 140k tokens read in about 35 s
 --full` gave it 92% overall, against 93% for llama.cpp's IQ4_XS of the same
 model; it lost a few points on knowledge, coding and tool calls, and wrote at
 about 330 tokens/s across the eval, against 220.
+
+### Qwen4 on Strata
+
+```bash
+llmctl run qwen4-35b-a3b-ud-iq4_xs --backend strata --ctx-size 262144
+```
+
+`--backend strata` serves a Qwen4-35B-A3B or Inkling-2-Mini GGUF on
+[Strata](#8-strata-optional-for-qwen4-35b-a3b-and-inkling-2-mini) instead of
+llama-server; any other GGUF is refused. Strata picks its own settings for
+the GPU it finds (`--preset auto`: on a 24 GB card an int8 KV cache, all of
+it on the GPU, and the engram streamed from disk). What llmctl passes:
+
+- `--ctx-size`, `--n-parallel`, `--no-reasoning`, `--no-vision`;
+- `--kv-quant` only when given (`q8_0` is Strata's int8, `f16`, `q4_0`);
+- the DFlash2 drafter: a `.dflash2` folder beside the GGUF (config.json +
+  model.safetensors of `incoai/Qwen4-35B-A3B-DFlash2`) is used by itself, or
+  `--draft FOLDER|FILE.pack`; `--no-draft` turns drafting off;
+- anything else after `-X`, e.g. `-X "--kv-resident 16384 --kv-early-pf on"`
+  (keep only the newest 16k tokens of KV on the GPU and stream the rest).
+
+The llama.cpp options (`--cpu-moe`, `--moe-cache-mib`, `--llama-bin`, …)
+don't apply and are ignored with a warning. Strata's port opens once the
+model is loaded (about 15 s, plus the first start's preparation). It answers
+llama-server's `/props` and `/slots`, so the gateway, `speedtest` and `eval`
+treat it like one; an eval is tied to the release's build.
+
+Measured on an RTX 4090 with the IQ4_XS GGUF and DFlash2 at 256k context, on
+a coding session (a prompt of real source files, then two short follow-ups,
+1024 tokens written each turn, reasoning on), against llama.cpp b12977 with
+the same GGUF, MTP drafter and a 4.7 GB expert cache:
+
+| prompt | Strata read | Strata write | llama.cpp read | llama.cpp write |
+|---|---|---|---|---|
+| 16k | 8.3k t/s | 355 t/s | 1.4k t/s | 182 t/s |
+| 64k | 11.4k t/s | 350 t/s | 2.8k t/s | 153 t/s |
+| 128k | 10.9k t/s | 377 t/s | 2.7k t/s | 128 t/s |
+| 230–245k | 10.1k t/s | 327 t/s | 2.5k t/s | 95 t/s |
+
+22.7 GB of GPU memory at most, against 23.7 GB; all 10,240 experts fit on
+the GPU at 256k. At 384k context (`--ctx-size 393216`) 4% of them don't:
+360k tokens are read at 9.3k t/s and written at about 260 t/s. Streaming the
+KV cache (`-X "--kv-resident 16384 --kv-early-pf on"`) fits every expert
+again but writes no faster (about 260 t/s at 350k, 295 at 128k). A follow-up
+turn reuses the cached prompt, as with llama.cpp.
 
 ### Computer-vision models (ONNX on ONNX Runtime or Triton)
 

@@ -1,6 +1,6 @@
 """Serving backends: how to find each server binary and build its argv.
 
-Eight backends are supported:
+Nine backends are supported:
 
 ``llama``
     llama.cpp's ``llama-server`` serving a single GGUF. The argv builder for
@@ -58,6 +58,16 @@ Eight backends are supported:
     at a time), run by the Python of a LiteRT-LM venv: ``uv tool install
     litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly``, or
     ``llmctl config litert-bin``. Host only, never picked for a GGUF.
+
+``strata``
+    The Strata engine (JetBrains' fork by default, ``engines.json``) on a
+    Qwen4-35B-A3B or Inkling-2-Mini GGUF: an adaptive expert cache on the
+    GPU, the engram streamed from disk, and DFlash2 drafting. The server is
+    the release's ``server/strata_server.py`` run by its own bundled Python;
+    it prepares a Qwen4 GGUF once (a trunk and a repacked copy of the
+    experts, in ``llmctl config strata-cache``) and loads before it
+    listens. Installed by ``llmctl setup strata``; NVIDIA GPUs from Turing
+    on, not a Jetson Orin (no sm_87 build). Only when asked for.
 """
 from __future__ import annotations
 
@@ -82,6 +92,7 @@ OMNI = "omni"
 ONNX = "onnx"
 TRITON = "triton"
 LITERT = "litert"
+STRATA = "strata"
 # Not model servers: the proxies (packages/model-proxy) that start with a
 # model of their kind and sit in front of it, with one API for every model of
 # that kind. See PROXIES.
@@ -90,7 +101,7 @@ OCR = "ocr"
 # Not a model server either: the `llmctl gateway` router that puts every
 # running model behind one port. Started with the first model.
 GATEWAY = "gateway"
-BACKENDS = (LLAMA, VLLM, SGLANG, DECIDER, OMNI, ONNX, TRITON, LITERT)
+BACKENDS = (LLAMA, VLLM, SGLANG, DECIDER, OMNI, ONNX, TRITON, LITERT, STRATA)
 # Engines that serve a Hugging Face checkpoint dir behind an OpenAI /v1 API.
 # They take the same llmctl options and are interchangeable for a model.
 HF_ENGINES = (VLLM, SGLANG)
@@ -99,7 +110,7 @@ PY_ENGINES = (*HF_ENGINES, OMNI)
 # Computer-vision backends: Triton's HTTP API on a CV model folder (cv.py).
 CV_BACKENDS = (ONNX, TRITON)
 # Engines whose binary `llmctl config <x>-bin` pins.
-BIN_ENGINES = (*PY_ENGINES, ONNX, LITERT)
+BIN_ENGINES = (*PY_ENGINES, ONNX, LITERT, STRATA)
 # LiteRT-LM's model files.
 LITERT_SUFFIX = ".litertlm"
 
@@ -192,7 +203,7 @@ def find_llama_server() -> str | None:
 # $LLM_RUNNER_<X>_BIN overrides discovery of each Python-packaged engine.
 _BIN_ENV = {VLLM: "LLM_RUNNER_VLLM_BIN", SGLANG: "LLM_RUNNER_SGLANG_BIN",
             OMNI: "LLM_RUNNER_OMNI_BIN", ONNX: "LLM_RUNNER_ONNX_BIN",
-            LITERT: "LLM_RUNNER_LITERT_BIN"}
+            LITERT: "LLM_RUNNER_LITERT_BIN", STRATA: "LLM_RUNNER_STRATA_BIN"}
 # (venv / uv tool name, executable) where they differ from the backend name.
 # vLLM-Omni's CLI is `vllm` from a venv that also holds vllm-omni; the onnx
 # backend runs llmctl's server with the Python of an onnxruntime venv, and the
@@ -233,6 +244,13 @@ def find_engine(backend: str) -> str | None:
     configured = config.get_engine_bin(backend)
     if configured and configured.is_file():
         return str(configured)
+
+    if backend == STRATA:
+        # A release unpacked by `llmctl setup strata`: its server script.
+        for c in sorted(strata_home().glob("*/" + STRATA_SERVER), reverse=True):
+            if c.is_file() and (c.parent.parent / STRATA_PYTHON).is_file():
+                return str(c)
+        return None
 
     dist, exe = _ENGINE_DIST.get(backend, (backend, backend))
     if backend not in _ENGINE_DIST:
@@ -316,6 +334,124 @@ def find_proxy(backend: str) -> str | None:
     return None
 
 
+# A Strata release, unpacked: the server script and the Python it brings.
+STRATA_SERVER = "server/strata_server.py"
+STRATA_PYTHON = "python/bin/python3"
+# The GGUF architectures Strata's server serves.
+STRATA_ARCHS = {"qwen4": ("qwen4", "qwen4exp", "qwen4_moe", "qwen4exp_q4_lite"),
+                "inkling": ("inkling2", "inkling2_loop")}
+
+
+def strata_home() -> Path:
+    """Where `llmctl setup strata` unpacks releases (one folder per tag)."""
+    from llm_runner import config
+    return config.get_path_setting("strata_home") or (
+        Path.home() / ".local" / "share" / "llm-runner" / "strata")
+
+
+def strata_root(server_script: str | Path) -> Path:
+    """The release folder a ``server/strata_server.py`` belongs to."""
+    return Path(server_script).resolve().parent.parent
+
+
+def strata_family(model_path: Path) -> str | None:
+    """``qwen4`` or ``inkling`` for a GGUF Strata serves, else None."""
+    if model_path.suffix != ".gguf" or not model_path.is_file():
+        return None
+    arch = gguf_metadata(model_path, lambda k: k == "general.architecture").get(
+        "general.architecture")
+    return next((fam for fam, archs in STRATA_ARCHS.items() if arch in archs), None)
+
+
+def strata_version(server_script: str | Path) -> str | None:
+    """``<engine version> (<build id>)`` from the release's build-info.json."""
+    try:
+        info = json.loads((strata_root(server_script) / "build-info.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict):
+        return None
+    build = info.get("build_id") or info.get("version")
+    return f"{info.get('engine_version') or '?'} ({build})" if build else info.get(
+        "engine_version")
+
+
+def strata_drafter(model_path: Path) -> Path | None:
+    """A DFlash2 drafter kept with a Qwen4 GGUF: ``.dflash2/`` beside it (a
+    Hugging Face folder with model.safetensors and config.json, or a packed
+    ``*.pack``). Hidden, so model discovery doesn't list it as a model."""
+    d = model_path.parent / ".dflash2"
+    if (d / "model.safetensors").is_file() and (d / "config.json").is_file():
+        return d
+    packs = sorted(d.glob("*.pack")) if d.is_dir() else []
+    return packs[0] if packs else None
+
+
+_STRATA_SHARD1 = re.compile(r"-00001-of-00002\.gguf$", re.IGNORECASE)
+_STRATA_MMPROJ = ("mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf")
+
+
+def _strata_stamp(path: Path | None) -> dict | None:
+    if path is None or not path.is_file():
+        return None
+    st = path.stat()
+    return {"name": path.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def strata_unblock_prepare(model_path: str | Path, cache: Path, vision: bool) -> bool:
+    """Let Strata prepare a Qwen4 GGUF again when its cached bundle is out of date.
+
+    Strata's --auto-prepare redoes a bundle whose stamp (.strata-source.json:
+    the two GGUF files and the projector, by name, size and mtime) no longer
+    matches, but its preparation then refuses to write over the bundle's
+    ple.gguf, a symlink to the GGUF it would read (release 0385cd90c). A new
+    download or a switch of --no-vision would leave the model unable to start.
+    This removes that symlink, and only that, when the stamp is out of date;
+    the preparation makes it again. True when it did."""
+    shard1 = Path(model_path).resolve()
+    if not _STRATA_SHARD1.search(shard1.name):
+        return False                       # a one-file GGUF: no PLE beside it to link
+    stem = _STRATA_SHARD1.sub("", shard1.name)
+    link = cache.resolve() / stem / "ple.gguf"
+    if not link.is_symlink():
+        return False
+    ple = shard1.with_name(_STRATA_SHARD1.sub("-00002-of-00002.gguf", shard1.name))
+    mmproj = None
+    if vision:
+        mmproj = next((d / n for d in (shard1.parent, shard1.parent.parent)
+                       for n in _STRATA_MMPROJ if (d / n).is_file()), None)
+    expected = {"schema": 1, "shard1": _strata_stamp(shard1),
+                "ple": _strata_stamp(ple.resolve() if ple.is_file() else None),
+                "mmproj": _strata_stamp(mmproj.resolve() if mmproj else None)}
+    try:
+        recorded = json.loads((link.parent / ".strata-source.json").read_text())
+    except (OSError, ValueError):
+        recorded = None
+    if recorded == expected:
+        return False
+    link.unlink()
+    return True
+
+
+def strata_build(cmd) -> str | None:
+    """The build id of the Strata release a launch command runs (``0385cd90c``)."""
+    script = next((a for a in cmd if str(a).endswith("strata_server.py")), None)
+    if not script:
+        return None
+    try:
+        info = json.loads((Path(script).parent.parent / "build-info.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return str(info.get("build_id") or "") or None
+
+
+def strata_has_vision(model_path: str | Path, cmd) -> bool:
+    """Strata reads images with the projector beside the GGUF (mmproj-*.gguf),
+    unless started with --no-vision."""
+    return "--no-vision" not in list(cmd) and any(
+        Path(model_path).parent.glob("mmproj*.gguf"))
+
+
 def litert_server_script() -> str:
     """llmctl's wrapper around ``litert-lm serve`` for the litert backend, run
     by the LiteRT-LM venv's Python (it imports nothing from llmctl)."""
@@ -367,6 +503,11 @@ def missing_hint(backend: str) -> str:
                 "$LLM_RUNNER_ONNX_BIN).")
     if backend == TRITON:
         return ("The triton backend runs in Docker; install the docker CLI.")
+    if backend == STRATA:
+        return ("Strata not found. `llmctl setup strata` downloads the release llmctl was "
+                "tested with (JetBrains' fork) and unpacks it; or point at an unpacked "
+                "release's server script with `llmctl config strata-bin "
+                "/path/to/release/server/strata_server.py` (or $LLM_RUNNER_STRATA_BIN).")
     if backend == LITERT:
         return ("LiteRT-LM not found. Install it as a uv tool with NVIDIA's TensorRT-RTX "
                 "plugin: `uv tool install --prerelease allow litert-lm-nightly --with "
@@ -1210,6 +1351,38 @@ def build_litert_cmd(python: str, model_path: Path, *, name: str, port: int,
            "--parallel", "1"]
     if reasoning is not None:
         cmd += ["--thinking", "on" if reasoning else "off"]
+    return cmd + list(extra or [])
+
+
+def build_strata_cmd(server: str, model_path: Path, *, name: str, port: int,
+                     ctx_size: int, prepare_dir: Path, host: str = "0.0.0.0",
+                     kv_quant: str | None = None, n_parallel: int | None = None,
+                     reasoning: bool | None = None, vision: bool = True,
+                     draft: Path | None = None, no_draft: bool = False,
+                     extra: list[str] | None = None) -> list[str]:
+    """``strata_server.py`` on a Qwen4 or Inkling GGUF (a Qwen4 split's first
+    file), with its release's Python. ``--preset auto`` picks the settings
+    for the GPU's memory (KV cache, experts kept in RAM, draft window) for
+    every flag not given here or in ``extra``, which comes last and wins.
+    A Qwen4 GGUF is prepared once into ``prepare_dir``; the gateway holds
+    the API key, so the server takes none."""
+    root = strata_root(server)
+    cmd = [str(root / STRATA_PYTHON), "-I", "-B", str(server), "--model", str(model_path),
+           "--auto-prepare", "--prepare-dir", str(prepare_dir), "--preset", "auto",
+           "--alias", name, "--host", host, "--port", str(port), "--no-api-key",
+           "--ctx-size", str(ctx_size)]
+    if kv_quant:
+        cmd += ["--kv-cache", kv_quant]          # f16, q8_0 → int8, q4_0 (Strata maps them)
+    if n_parallel:
+        cmd += ["--parallel", str(n_parallel)]
+    if reasoning is not None:
+        cmd += ["--reasoning", "on" if reasoning else "off"]
+    if not vision:
+        cmd.append("--no-vision")
+    if no_draft:
+        cmd += ["--drafting", "off"]
+    elif draft is not None:
+        cmd += ["--draft-model", str(draft)]
     return cmd + list(extra or [])
 
 

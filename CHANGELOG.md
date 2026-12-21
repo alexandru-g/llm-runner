@@ -7,6 +7,22 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.47.0] - 2026-12-21
+
+### Added
+
+- `strata` backend: Qwen4-35B-A3B and Inkling-2-Mini GGUFs on Strata
+  (`run --backend strata`), JetBrains' fork by default. `llmctl setup strata`
+  downloads the release pinned in `engines.json`, checks its SHA-256 and
+  unpacks it (`--dir`); `config strata-bin`, `config strata-cache` (where
+  Strata keeps the bundles it prepares from a GGUF). The DFlash2 drafter in a
+  `.dflash2` folder beside the GGUF is used by itself. The gateway reads its
+  queue from `/metrics/prometheus` and its slots from `/props`; `speedtest`
+  and `eval` treat it like llama-server, an eval tied to the release's build.
+- Before a Strata start, an out-of-date prepared bundle (new GGUF, projector,
+  or `--no-vision` switched) has its `ple.gguf` link removed, so Strata's
+  preparation can run again instead of refusing.
+
 ## [1.46.0] - 2026-12-18
 
 ### Added

@@ -41,7 +41,10 @@ import click
 from llm_runner import backends
 from llm_runner import config as config_mod
 from llm_runner import process as proc
-from llm_runner.backends import DECIDE, DECIDER, LITERT, LLAMA, OMNI, SGLANG, VLLM
+from llm_runner.backends import DECIDE, DECIDER, LITERT, LLAMA, OMNI, SGLANG, STRATA, VLLM
+
+# Engines with llama-server's /props, /slots and request fields (Strata's server copies them).
+_LLAMA_LIKE = (LLAMA, STRATA)
 
 STATE_FILE = proc.STATE_DIR / "speedtest.json"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
@@ -413,7 +416,7 @@ def configure(ts: Target | list[Target], chosen: Profile,
 
 
 def _warning(t: Target, values: dict) -> str | None:
-    if t.kind == TEXT and values.get("concurrency", 1) > 1 and t.backend == LLAMA:
+    if t.kind == TEXT and values.get("concurrency", 1) > 1 and t.backend in _LLAMA_LIKE:
         slots = _flag(list(t.cmd), "--parallel", "-np")
         if slots and slots.isdigit() and int(slots) < values["concurrency"]:
             return (f"{t.name} has {slots} slot(s): requests beyond that queue, "
@@ -535,7 +538,7 @@ def active_requests(t: Target) -> int | None:
             return None
         t = Target(t.name, LLAMA, port, TEXT)
     try:
-        if t.backend == LLAMA:
+        if t.backend in _LLAMA_LIKE:
             slots = _get_json(t, "/slots", timeout=2)
             if isinstance(slots, list):
                 return sum(1 for s in slots if isinstance(s, dict) and s.get("is_processing"))
@@ -563,7 +566,7 @@ def served_model(t: Target) -> str:
 def context_size(t: Target) -> int | None:
     """Tokens one request may hold (prompt + output), when the server says."""
     try:
-        if t.backend == LLAMA:
+        if t.backend in _LLAMA_LIKE:
             props = _get_json(t, "/props")
             n = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
             return int(n) if n else None
@@ -681,7 +684,7 @@ def _text_body(t: Target, model: str, words: int, gen: int, rng: random.Random,
         body["ignore_eos"] = True
     if stream:
         body["stream_options"] = {"include_usage": True}
-    if t.backend == LLAMA:
+    if t.backend in _LLAMA_LIKE:
         body["cache_prompt"] = False
         if stream:
             body["timings_per_token"] = False

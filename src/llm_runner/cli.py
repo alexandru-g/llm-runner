@@ -37,7 +37,7 @@ from llm_runner import registry
 from llm_runner import cv
 from llm_runner import engines as engines_mod
 from llm_runner.backends import (BIN_ENGINES, CV_BACKENDS, DECIDER, GATEWAY, HF_ENGINES, LITERT,
-                                 LLAMA, OMNI, ONNX, PY_ENGINES, SGLANG, TRITON, VLLM)
+                                 LLAMA, OMNI, ONNX, PY_ENGINES, SGLANG, STRATA, TRITON, VLLM)
 from llm_runner.registry import MODELS_DIR, ModelSpec, discover_models
 
 
@@ -425,6 +425,13 @@ def _warn_foreign_flags(ctx: click.Context, backend: str) -> None:
         # the runtime flags; everything else travels per request.
         groups = {LLAMA: _LLAMA_ONLY_PARAMS, hf: _HF_ENGINE_PARAMS,
                   "text-model": _TEXT_MODEL_PARAMS}
+    elif backend == STRATA:
+        # Strata takes the context, KV cache, slots, reasoning, --no-vision and
+        # the drafter; its expert placement is its own (-X for its flags).
+        groups = {LLAMA: {k: v for k, v in _LLAMA_ONLY_PARAMS.items()
+                          if k not in ("reasoning", "no_vision")},
+                  hf: _HF_ENGINE_PARAMS,
+                  "text-model": {"embeddings": "--embeddings/--no-embeddings"}}
     elif backend == LITERT:
         # LiteRT-LM takes the context and --reasoning/--no-reasoning; its KV
         # cache, slots and the rest are its own (-X for its server's flags).
@@ -442,6 +449,39 @@ def _warn_foreign_flags(ctx: click.Context, backend: str) -> None:
         if used:
             click.echo(f"warning: {other}-only option(s) ignored for {backend}: "
                        f"{', '.join(used)}", err=True)
+
+
+def _strata_cmd(ctx: click.Context, server: str, model_path: Path, *, name: str, port: int,
+                ctx_size: int, kv_quant: str, n_parallel: int | None, reasoning: bool | None,
+                vision: bool, draft_spec: str | None, no_draft: bool,
+                extra: list[str]) -> list[str]:
+    """Strata's command: the KV cache only when --kv-quant was given (else its
+    GPU preset's, int8 for Qwen4), and the drafter from --draft (a DFlash2
+    folder or .pack) or the one kept beside the GGUF (``.dflash2/``)."""
+    explicit = ctx.get_parameter_source("kv_quant") == click.core.ParameterSource.COMMANDLINE
+    draft = None
+    if draft_spec and not no_draft:
+        p = Path(draft_spec).expanduser()
+        if not p.exists():
+            raise click.BadOptionUsage("--draft", f"--draft '{draft_spec}': Strata takes a "
+                                       "DFlash2 folder (model.safetensors + config.json) "
+                                       "or a packed .pack file.")
+        draft = p.resolve()
+    elif not no_draft and backends.strata_family(model_path) == "qwen4":
+        draft = backends.strata_drafter(model_path)
+        if draft is not None:
+            click.echo(f"Drafter: DFlash2 at {draft} (--no-draft to leave it out).")
+    cache = registry.strata_cache()
+    cache.mkdir(parents=True, exist_ok=True)
+    if backends.strata_family(model_path) == "qwen4" and \
+            backends.strata_unblock_prepare(model_path, cache, vision):
+        click.echo(f"Strata will prepare {Path(model_path).name} again into {cache} "
+                   "(the GGUF, its projector or --no-vision changed).")
+    return backends.build_strata_cmd(
+        server, model_path, name=name, port=port, ctx_size=ctx_size, prepare_dir=cache,
+        host=config_mod.get_bind_host(), kv_quant=kv_quant if explicit else None,
+        n_parallel=n_parallel, reasoning=reasoning, vision=vision, draft=draft,
+        no_draft=no_draft, extra=extra)
 
 
 def _cv_cmd(backend: str, binary: str, model_path: Path, *, name: str, port: int,
@@ -938,6 +978,24 @@ def config_decider_dir(path: Path | None, clear: bool) -> None:
     click.echo(f"decider_dir set to {saved}")
     if os.environ.get("LLM_RUNNER_DECIDER_DIR"):
         click.echo("note: $LLM_RUNNER_DECIDER_DIR is set and overrides this.", err=True)
+
+
+@config.command("strata-cache")
+@click.argument("path", required=False, type=click.Path(file_okay=False, path_type=Path))
+@click.option("--clear", is_flag=True, help="Back to the default.")
+def config_strata_cache(path: Path | None, clear: bool) -> None:
+    """Where the strata backend keeps the models it prepares (a Qwen4 GGUF
+    becomes a trunk and a repacked copy of its experts, about the size of
+    the GGUF), or print it when PATH is omitted. Default: .strata-prepared in
+    the models dir. Example:
+
+      llmctl config strata-cache /data/strata/prepared
+    """
+    if clear:
+        config_mod.set_path_setting("strata_cache", None)
+    elif path is not None:
+        config_mod.set_path_setting("strata_cache", path)
+    click.echo(str(registry.strata_cache()))
 
 
 @config.command("gateway")
@@ -2156,14 +2214,15 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 @cli.command()
 @click.argument("model", required=False)
 @click.option("--backend", type=click.Choice(["auto", LLAMA, VLLM, SGLANG, DECIDER, OMNI,
-                                              ONNX, TRITON, LITERT]),
+                                              ONNX, TRITON, LITERT, STRATA]),
               default="auto", show_default=True,
               help="Serving engine. auto = llama-server for a GGUF, vllm for a "
                    "Hugging Face checkpoint directory, omni (vLLM-Omni) for a "
                    "diffusers pipeline, onnx (ONNX Runtime) for a CV model, litert "
                    "(LiteRT-LM) for a .litertlm file. sglang "
-                   "serves the same checkpoints as vllm, and triton (in Docker; "
-                   "TensorRT on a GPU) the same CV models as onnx; both only when "
+                   "serves the same checkpoints as vllm, triton (in Docker; "
+                   "TensorRT on a GPU) the same CV models as onnx, and strata a "
+                   "Qwen4-35B-A3B or Inkling-2-Mini GGUF; all three only when "
                    "asked for.")
 @click.option("--port", "-p", type=int, default=None,
               help="Listen port. Auto-selected starting at 8080 if omitted or taken.")
@@ -2537,6 +2596,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         raise click.UsageError(
             f"'{model_path.name}' is not a LiteRT-LM model (.litertlm); the litert backend "
             "serves those.")
+    elif backend == STRATA and backends.strata_family(model_path) is None:
+        raise click.UsageError(
+            f"'{model_path.name}' is not a GGUF Strata serves; it takes Qwen4-35B-A3B "
+            "and Inkling-2-Mini.")
     elif backend == LLAMA and model_path.is_dir():
         raise click.UsageError(
             f"'{model_path.name}' is a Hugging Face checkpoint directory; "
@@ -2583,7 +2646,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                                "--kv-quant q8_0 (→ fp8) or f16.")
     # decider.serve speaks the decision protocol itself; on the other engines a
     # decision model only serves raw completions.
-    decision = backend not in (DECIDER, OMNI, LITERT, *CV_BACKENDS) and (
+    decision = backend not in (DECIDER, OMNI, LITERT, STRATA, *CV_BACKENDS) and (
         spec.decision if spec else backends.is_decision_model(model_path))
     if decision:
         click.echo(f"note: '{model_path.name}' is a decision model — its answers are "
@@ -2592,7 +2655,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
 
     # Default embeddings mode by filename when the user didn't force it.
     stem = model_path.stem if model_path.is_file() else model_path.name
-    if backend in (OMNI, LITERT) or backend in CV_BACKENDS:
+    if backend in (OMNI, LITERT, STRATA) or backend in CV_BACKENDS:
         embeddings = False
     elif embeddings is None:
         embeddings = registry.looks_like_embedding_model(stem, model_path)
@@ -2618,7 +2681,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         if draft_spec:
             click.echo("Ignoring --draft: speculative decoding doesn't apply to "
                        "embedding servers.", err=True)
-    elif not no_draft and backend not in (OMNI, LITERT) and backend not in CV_BACKENDS:
+    elif not no_draft and backend not in (OMNI, LITERT, STRATA) and backend not in CV_BACKENDS:
         if draft_spec == registry.BUILTIN_DRAFT:
             draft_path, spec_type = _builtin_draft(model_path, backend, spec_type)
         else:
@@ -2653,6 +2716,11 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     elif backend in CV_BACKENDS:
         cmd = _cv_cmd(backend, binary, model_path, name=name, port=chosen_port,
                       runtime=runtime, extra=extra_args)
+    elif backend == STRATA:
+        cmd = _strata_cmd(ctx, binary, model_path, name=name, port=chosen_port,
+                          ctx_size=ctx_size, kv_quant=kv_quant, n_parallel=n_parallel,
+                          reasoning=reasoning, vision=not no_vision, draft_spec=draft_spec,
+                          no_draft=no_draft, extra=extra_args)
     elif backend == LITERT:
         cmd = backends.build_litert_cmd(binary, model_path, name=name, port=chosen_port,
                                         ctx_size=ctx_size, host=config_mod.get_bind_host(),
@@ -2847,7 +2915,9 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     if wait:
         # vllm/sglang load weights, profile memory and capture CUDA graphs
         # before they listen; llama-server is usually up in seconds.
-        timeout = 600 if backend in (*PY_ENGINES, DECIDER, TRITON, LITERT) else 120
+        # Strata prepares a Qwen4 GGUF on its first start (a minute or more).
+        timeout = (1200 if backend == STRATA else
+                   600 if backend in (*PY_ENGINES, DECIDER, TRITON, LITERT) else 120)
         t0 = time.time()
         if _wait_healthy(rec, timeout=timeout):
             proc.record_event(rec.name, "ready", f"pid {rec.pid} port {rec.port} after "
@@ -2873,6 +2943,10 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                    "--wait to block on /health. Generate with POST /v1/images/generations "
                    f"(model \"{name}\"; num_inference_steps, guidance_scale and seed per "
                    "request).")
+    elif backend == STRATA:
+        click.echo("Note: Strata loads the model before it listens; the first start of a "
+                   "Qwen4 GGUF prepares it once (about a minute) in "
+                   f"{registry.strata_cache()}. Use --wait to block on /health.")
     elif backend == LITERT:
         click.echo("Note: LiteRT-LM loads the model before it listens (~30 s; the first "
                    "start on a GPU also compiles it, minutes); use --wait to block on "
@@ -3094,6 +3168,8 @@ def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
 
 
 def _build_text(r: dict) -> str:
+    if r.get("backend") == STRATA:
+        return r.get("build") or "-"
     if r.get("backend") != LLAMA:
         return "-"
     now, then = r.get("build") or "-", r.get("build_on_restart")
@@ -3103,9 +3179,12 @@ def _build_text(r: dict) -> str:
 def _build_fields(row: dict, launch) -> dict:
     """``llama_bin`` (the launch's own choice), ``build`` and ``binary`` (what it
     runs now), and ``build_on_restart`` when a restart would run another build.
-    Host llama models only; the rest get nulls."""
+    Host llama models (and a Strata launch's release build); the rest get nulls."""
     out = {"llama_bin": getattr(launch, "llama_bin", None), "build": None, "binary": None,
            "build_on_restart": None}
+    if row["backend"] == STRATA:
+        out["build"] = backends.strata_build(getattr(launch, "cmd", None) or ())
+        return out
     if row["backend"] != LLAMA or (row.get("runtime") or {}).get("kind") == containers.DOCKER:
         return out
     now = llama_builds.running(row.get("pid"))
@@ -6345,11 +6424,14 @@ def _expected_cache_rule(caches: list[dict]) -> str:
 @click.option("--archive", type=click.Path(exists=True, dir_okay=False, path_type=Path),
               default=None, help="Load the image from this archive (`llmctl images save`) "
                                  "instead of pulling it.")
+@click.option("--dir", "into", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="strata: unpack the release under this folder (default "
+                   "~/.local/share/llm-runner/strata; remembered).")
 @click.option("--dry-run", is_flag=True, help="Show the plan and stop.")
 @click.option("--yes", "-y", is_flag=True, help="Don't ask before running it.")
 def setup_cmd(backend: str | None, runtime_kind: str | None, upgrade: bool, cpu: bool,
               index_url: str | None, find_links: Path | None, archive: Path | None,
-              dry_run: bool, yes: bool) -> None:
+              into: Path | None, dry_run: bool, yes: bool) -> None:
     """Show what each backend has on this host, or install what BACKEND needs.
 
     With no BACKEND: one row per backend, with the version found and the one
@@ -6364,6 +6446,9 @@ def setup_cmd(backend: str | None, runtime_kind: str | None, upgrade: bool, cpu:
                      a Jetson), pulled by digest or loaded with --archive
       --runtime docker  the same for vllm, sglang and llama, and their
                      runtime setting
+      strata         the release pinned in engines.json (JetBrains' fork),
+                     its archives checked against their SHA-256 and
+                     unpacked under --dir
       llama, decider checked only: build or clone them (README, Install)
 
     On a Jetson Orin with JetPack 6, vllm and omni take the versions tested
@@ -6396,10 +6481,16 @@ def setup_cmd(backend: str | None, runtime_kind: str | None, upgrade: bool, cpu:
             "--runtime docker` for its image." if backend == LLAMA else
             "clone and set up decider (README, Install step 4)."))
         return
+    if into is not None and backend != STRATA:
+        raise click.UsageError("--dir is for strata.")
     if (find_links or archive) is None and not dry_run:
         _require_online("setup")
+    if backend == STRATA and into is not None and not dry_run:
+        config_mod.set_path_setting("strata_home", into)
     try:
-        steps = (engines_mod.plan_image(backend, proc.STATE_DIR, cfg, archive=archive,
+        steps = (engines_mod.plan_release(backend, upgrade=upgrade, find_links=find_links,
+                                          into=into) if backend == STRATA else
+                 engines_mod.plan_image(backend, proc.STATE_DIR, cfg, archive=archive,
                                         set_runtime=backend != TRITON,
                                         upgrade=upgrade) if docker else
                  engines_mod.plan_engine(backend, upgrade=upgrade, cpu=cpu,

@@ -365,6 +365,8 @@ def of_launch(name: str, backend: str, model_path: str | None, cmd: list[str] | 
                 a.partition("=")[0] in ("--language-model-only", "--language-only") for a in cmd)
         elif backend == backends.LITERT:
             vision = backends.litert_has_vision(path)
+        elif backend == backends.STRATA:
+            vision = backends.strata_has_vision(path, cmd or [])
         else:
             vision = "--mmproj" in cmd
         decision = backend in (backends.DECIDE, backends.DECIDER) or (
