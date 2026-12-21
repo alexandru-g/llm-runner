@@ -7,6 +7,13 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.47.2] - 2026-12-21
+
+### Fixed
+
+- A gpuq launch of a Strata or LiteRT pin counts as that pin: `--gpu-mem`,
+  which gpuq adds and those engines ignore, no longer makes it "changed".
+
 ## [1.47.1] - 2026-12-21
 
 ### Fixed

@@ -314,3 +314,12 @@ def test_a_strata_pin_clones_to_the_ggufs_strata_serves(tmp_path, qwen4):
     ok = cli._clonable({"backend": backends.STRATA}, specs)
     assert {x.model_path for x in ok.values()} == {qwen4, abl}
     assert "gemma-4-12b" in cli._clonable({"backend": backends.LLAMA}, specs)
+
+
+def test_a_gpuq_launch_of_a_strata_pin_is_that_pin():
+    """gpuq adds --owner and --gpu-mem to the pin's options; Strata sizes itself."""
+    pin = {"name": "aio", "backend": backends.STRATA,
+           "args": ["q", "--backend", "strata", "--ctx-size", "81920", "--draft", "/d"]}
+    launch = ["q", "--backend", "strata", "--ctx-size", "81920", "--owner", "gpuq-1 worker",
+              "--gpu-mem", "0.87", "--draft", "/d"]
+    assert cli._pin_of(cli._pin_args(launch, backends.STRATA), [pin]) == "aio"

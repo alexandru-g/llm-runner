@@ -1402,7 +1402,9 @@ def _pin_options(args: list[str], backend: str, *, binary: str | None = None
     that's fine today may not be tomorrow's default."""
     ctx = run.make_context("run", list(args))
     src = click.core.ParameterSource
-    drop = ["owner", "dedicated"] + (["gpu_mem"] if backend == LLAMA else [])
+    # engines that size themselves and ignore --gpu-mem (gpuq adds it to every job)
+    drop = ["owner", "dedicated"] + (["gpu_mem"] if backend in (LLAMA, STRATA, LITERT)
+                                     else [])
     for name in drop:
         ctx.set_parameter_source(name, src.DEFAULT)
     if binary and not ctx.params["llama_bin"]:
