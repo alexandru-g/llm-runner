@@ -2153,6 +2153,48 @@ any$  llmctl ps --all                           # every model, and where calls g
 - Each gateway port (9000) must be reachable from the other machines, e.g.
   `sudo ufw allow from 192.168.8.0/24 to any port 9000 proto tcp`.
 
+### Sets: models that run together
+
+A set is the models one project needs, started and stopped as one, across
+the cluster. It's a list of **roles**: a role is the name clients call, with
+the pin that serves it on each node that can (`llmctl pin` first).
+
+```bash
+llmctl role put chat ws:aio orin:qwen4-strata   # chat: aio on ws, or the Orin's pin
+llmctl role put embed orin:bge-m3 lab:bge-m3
+llmctl set new notes chat embed                    # or `llmctl set new notes` to pick
+llmctl set start notes                             #   from what runs in the cluster
+llmctl set                                      # every set: running, degraded, stopped
+llmctl set show notes                              # where each role runs
+llmctl set stop notes
+```
+
+- **Where a role runs.** `set start` takes the roles that run nowhere yet,
+  biggest pin first, and starts each on the first node by priority (ws 0,
+  then orin 1, ...) that has a pin for it and the memory: the GPU's free
+  memory, or a Jetson's, minus 512 MiB. It never stops anything to make
+  room: a role that fits nowhere leaves the set *degraded*, and `set start`
+  says why (`ws has 3.9 GiB free, needs 22.6 GiB; orin has no pin qs`).
+- **Calling a role.** A model that serves a role answers to the role's name
+  as one more group, from any node's gateway: clients ask for `chat`,
+  wherever it landed.
+- **Sharing.** Roles are cluster-wide and unique by name. Two sets that list
+  `chat` share one running copy; a role that needs other settings is another
+  role. A role's pin that already runs (started by hand, or for another set)
+  is used as it is.
+- **Stopping.** `set stop` lets the set's roles go. A model stops once no
+  running set needs it, after its open requests finish; one you started by
+  hand keeps running.
+- **Stopping a set's model by hand** (`llmctl stop` or `pause`) asks whether
+  to stop it here (`llmctl set start` then runs the role elsewhere), to hold
+  the role off in its sets until the next `set start`, or to stop the sets.
+  Away from a terminal it stops it here.
+- `llmctl ps` shows a SETS column on a machine whose models serve sets.
+- The registry keeps the sets (`sets.json` in its state directory) and starts
+  models on the nodes through their gateways, with the cluster token; the
+  commands work from any node. Design and what comes next (moving roles off
+  a node that goes away, and back): [docs/sets.md](docs/sets.md).
+
 ### Control another machine: `--node`
 
 Any command that manages models runs on another node when you add `--node

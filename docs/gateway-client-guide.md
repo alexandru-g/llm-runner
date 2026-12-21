@@ -90,6 +90,7 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `llmctl.dedicated` | Started with `run --dedicated` (llmctl 1.20+): only its exact id reaches it, never a group, label or prefix. If another machine shares a model with the same id, the plain id goes to that one and only `id@node` reaches this one. It's someone's test or private copy, so don't pick it from the list unless you mean to. |
 | `llmctl.build` | The llama.cpp build a llama model runs (llmctl 1.21+), e.g. `b12818` or `b12776 unsloth`. Informational. |
 | `llmctl.labels` | What it is or can do (llmctl 1.19+): `chat`, `vision`, `reasoning`, `tools`, `embed`, `image`, `decide`, ... and any the operator added. |
+| `llmctl.roles`, `sets` | Only on a model a set started or took over (llmctl 1.48+): `roles` maps each role it serves to the sets that want it. A role is a name for a project's model (`chat`), chosen by the operator; ask for the role and you get whichever node runs it now. It works as a group name, and the role is in `groups`. |
 | `llmctl.eval` | Its eval scores (llmctl 1.32+), or `null` if it hasn't been evaluated as it runs now. See [Choosing by eval scores](#choosing-by-eval-scores). Each copy in `nodes` has its own. |
 
 A group gets its own entry in the list once two or more different models

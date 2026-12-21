@@ -33,6 +33,7 @@ from llm_runner import process as proc
 from llm_runner import tool_schemas as tool_schemas_mod
 from llm_runner import usage as usage_mod
 from llm_runner import pins as pins_mod
+from llm_runner import sets as sets_mod
 from llm_runner import registry
 from llm_runner import cv
 from llm_runner import engines as engines_mod
@@ -1514,6 +1515,34 @@ def _pin_rows(tags: dict[str, list[str]] | None = None) -> list[dict]:
             "state": state if state and _pin_of(args, [p]) else None,
             "model_state": state})
     return rows
+
+
+def pins_report() -> list[dict]:
+    """This machine's pins as its gateway tells the registry (sets): name,
+    model, backend, vram_mib, group, and ``launch``: the model, when it runs as
+    this pin."""
+    pins = _pins()
+    if not pins:
+        return []
+    specs, up = discover_models(), _launches()
+    out = []
+    for p in pins:
+        key = p["args"][0] if p["args"] and not p["args"][0].startswith("-") else None
+        spec = specs.get(registry.resolve_key(key, specs)[0] or "") if key else None
+        launch, group = None, None
+        if p["model"] in up:
+            spec_l, live, args = up[p["model"]]
+            if live is not None and _pin_of(args, [p]):
+                launch, group = p["model"], (registry.split_groups(spec_l.group) or [""])[0]
+        if group is None:
+            given = next((p["args"][i + 1] for i, a in enumerate(p["args"][:-1])
+                          if a == "--group"), None)
+            group = (registry.split_groups(given)[:1] or [""])[0] if given is not None else \
+                registry.default_group(spec.model_path) if spec else ""
+        out.append({"name": p["name"], "model": p["model"], "backend": p["backend"],
+                    "vram_mib": p.get("vram_mib"), "group": "" if group == "none" else group,
+                    "launch": launch})
+    return out
 
 
 def _pin_state_text(row: dict) -> str:
@@ -3033,8 +3062,12 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
         spec = specs.get(r["name"])
         r["run_args"] = list(spec.run_args) if spec is not None and spec.run_args \
             and r["backend"] != GATEWAY else None
+    serving = _serving().load()
     for r in rows:
         r["placement"] = _placement(r, launches.get(r["name"]))
+        # The sets' roles it serves (llmctl set), and their sets.
+        r["roles"] = sorted((serving.get(r["name"]) or {}).get("roles", {}))
+        r["sets"] = sets_mod.sets_of(serving.get(r["name"]))
     if as_json:
         from llm_runner import gpu
         live_pids = [r["pid"] for r in rows if r["pid"]]
@@ -3063,23 +3096,29 @@ def ps_cmd(show_all: bool, as_json: bool) -> None:
     tags = {r["name"]: ",".join(r["labels"]) or "-" for r in rows}
     tag_w = max(6, max(len(t) for t in tags.values()))
     built = {r["name"]: _build_text(r) for r in rows}
+    # SETS only on a machine whose models serve sets' roles.
+    in_sets = {r["name"]: ",".join(r["sets"]) for r in rows}
+    set_w = max(4, max(len(v) for v in in_sets.values())) + 1 if any(in_sets.values()) else 0
     from llm_runner import estimate as est
     click.echo(f"{'PID':<8} {'PORT':<6} {'BACKEND':<8} {'STARTED':<20} {'NAME':<28} "
                f"{'STATE':<11} {'RESTARTS':<8} {'OWNER':<10} {'RUNTIME':<{rt_w}} {'GPU':<5} "
-               f"{'GROUPS':<{grp_w}} {'LABELS':<{tag_w}} BUILD")
-    click.echo("-" * (133 + rt_w + grp_w + tag_w))
+               f"{'GROUPS':<{grp_w}} {'LABELS':<{tag_w}} "
+               + (f"{'SETS':<{set_w - 1}} " if set_w else "") + "BUILD")
+    click.echo("-" * (133 + rt_w + grp_w + tag_w + set_w))
     for r in rows:
         started = (dt.datetime.fromtimestamp(r["started_at"]).strftime("%Y-%m-%d %H:%M:%S")
                    if r["started_at"] else "-")
         state = r["state"] or "-"
         if r["next_restart_in"] is not None:
             state += f" ({r['next_restart_in']:.0f}s)"
-        click.echo(f"{r['pid'] or '-':<8} {r['port']:<6} {r['backend']:<8} {started:<20} "
+        click.echo((f"{r['pid'] or '-':<8} {r['port']:<6} {r['backend']:<8} {started:<20} "
                    f"{r['name']:<28} {state:<11} {r['restarts']:<8} {r['owner'] or '-':<10} "
                    f"{_runtime_label(r['runtime']):<{rt_w}} "
                    f"{est.placement_text(r.get('placement')):<5} "
                    f"{grp[r['name']] or '-':<{grp_w}} "
-                   f"{tags[r['name']]:<{tag_w}} {built[r['name']]}".rstrip())
+                   f"{tags[r['name']]:<{tag_w}} "
+                   + (f"{in_sets[r['name']] or '-':<{set_w - 1}} " if set_w else "")
+                   + f"{built[r['name']]}").rstrip())
     if any(r.get("build_on_restart") for r in rows):
         click.echo("\n→ = a restart moves it to that build (the machine's default, or its "
                    "own --llama-bin). `llmctl llama list` shows the builds.")
@@ -3469,6 +3508,8 @@ def stop(identifier: str | None, timeout: float) -> None:
             raise click.UsageError("No running models.")
         target = _only_model(running) or _pick_instance_interactively(running)
         identifier = str(target.pid)
+    live = proc.find(identifier)
+    _let_sets_go(live.name if live else identifier, "stop")
     rec = proc.stop(identifier, timeout=timeout)
     if rec is None:
         return _forget_down(identifier)
@@ -3547,6 +3588,7 @@ def pause(identifier: str | None) -> None:
     if proc.autostart_find(target.name) is None:
         raise click.UsageError(f"{target.name} is not in the autostart manifest, so it "
                                "couldn't be resumed; use `llmctl stop`.")
+    _let_sets_go(target.name, "pause")
     paused = [target]
     if target.backend not in backends.PROXIES:
         paused += _proxy_attached_to(target.port)
@@ -5267,6 +5309,358 @@ def registry_status() -> None:
     for n in sorted(rows, key=lambda r: (r["priority"], r["node"])):
         click.echo(f"  {n['node']:<14} {n['priority']:<5} {n['version']:<9} "
                    f"{str(n['age']) + 's':<7} {n['url']:<28} {', '.join(n['models']) or '-'}")
+
+# -------------------------------------------------------------------- sets --
+
+def _serving() -> sets_mod.Serving:
+    return sets_mod.Serving(proc.STATE_FILE.with_name("set-roles.json"))
+
+
+def _registry_base() -> str:
+    c = config_mod.get_cluster()
+    if c.registry_url:
+        return c.registry_url.rstrip("/")
+    if c.registry_serve:
+        gw = _gateway_record()
+        if gw is None:
+            raise click.UsageError("The gateway is not running (`llmctl gateway start`).")
+        return config_mod.local_url(gw.port)
+    raise click.UsageError("Sets live on the cluster's registry, and this machine is in no "
+                           "cluster (`llmctl registry set URL --token T`).")
+
+
+def _sets_call(req: dict, timeout: float = 30) -> dict:
+    """``POST /registry/v1/sets`` on the registry: the sets, after ``req``."""
+    c = config_mod.get_cluster()
+    url = _registry_base() + sets_mod.REGISTRY_PATH
+    r = urllib.request.Request(url, data=json.dumps(req).encode(),
+                               headers={"Content-Type": "application/json",
+                                        "X-Llmctl-Token": c.token or ""})
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read())["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            msg = f"HTTP {e.code}"
+        if e.code == 404:
+            msg = f"the registry at {url} doesn't know sets (llmctl before 1.48?)"
+        raise click.ClickException(msg) from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise click.ClickException(f"the registry at {url} isn't answering: {e}") from None
+
+
+def _echo_lines(view: dict) -> None:
+    for line in view.get("message") or []:
+        click.echo(line)
+
+
+def _role_where(r: dict) -> str:
+    if r["off"]:
+        return "held off"
+    if r["node"] is None:
+        return "not running"
+    return f"{r['node']} ({r['launch']}, {r['status']})"
+
+
+def _print_sets(view: dict) -> None:
+    sets = view.get("sets") or {}
+    if not sets:
+        click.echo("No sets. `llmctl set new NAME` makes one from what's running.")
+        return
+    w = max(4, max(len(n) for n in sets))
+    click.echo(f"{'SET':<{w}}  {'STATE':<9} ROLES")
+    for name, st in sets.items():
+        roles = ", ".join(f"{r['role']}@{r['node']}" if r["node"] else
+                          f"{r['role']} ({'off' if r['off'] else '-'})" for r in st["roles"])
+        click.echo(f"{name:<{w}}  {st['state']:<9} {roles}")
+
+
+@cli.group("set", invoke_without_command=True)
+@click.pass_context
+def set_group(ctx: click.Context) -> None:
+    """Sets: models that run together, across the cluster.
+
+    \b
+      llmctl set new notes                  # pick from what runs in the cluster
+      llmctl set start notes                # start what notes needs where it fits
+      llmctl set stop notes                 # stop what no other set needs
+      llmctl set ls | show notes
+      llmctl set add notes ocr | rm notes ocr | delete notes
+
+    A set is a list of roles. A role is the name clients call, with the pin
+    that serves it on each node that can (`llmctl role`). Two sets that list
+    the same role share one running copy. `set start` puts each role that
+    isn't running yet, biggest first, on the first node by priority that has
+    its pin and the memory for it, and never stops anything to make room.
+    The registry keeps the sets; these commands work from any node.
+    """
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(set_ls)
+
+
+@set_group.command("ls")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON.")
+def set_ls(as_json: bool) -> None:
+    """The sets: running, starting, degraded (a role runs nowhere) or stopped."""
+    view = _sets_call({"op": "status"})
+    if as_json:
+        click.echo(json.dumps({"sets": view["sets"], "roles": view["roles"]}, indent=2))
+        return
+    _print_sets(view)
+
+
+@set_group.command("show")
+@click.argument("name")
+def set_show(name: str) -> None:
+    """Where each of NAME's roles runs, and the pins it can run as."""
+    view = _sets_call({"op": "status"})
+    st = (view.get("sets") or {}).get(name)
+    if st is None:
+        raise click.UsageError(f"No set {name}. `llmctl set ls` lists them.")
+    click.echo(f"{name}: {st['state']}")
+    rows = [(r["role"], _role_where(r), ", ".join(f"{p['node']}:{p['pin']}" for p in r["pins"]))
+            for r in st["roles"]]
+    w0 = max(4, max(len(r[0]) for r in rows))
+    w1 = max(5, max(len(r[1]) for r in rows))
+    click.echo(f"  {'ROLE':<{w0}}  {'WHERE':<{w1}}  PINS")
+    for role, where, pins in rows:
+        click.echo(f"  {role:<{w0}}  {where:<{w1}}  {pins}")
+
+
+@set_group.command("new")
+@click.argument("name")
+@click.argument("roles", nargs=-1)
+@click.option("--replace", is_flag=True, help="Replace the set of that name.")
+def set_new(name: str, roles: tuple[str, ...], replace: bool) -> None:
+    """Make set NAME from ROLES (`llmctl role ls`), or, with none, pick what
+    runs in the cluster: each pick becomes a role (pinned first if it isn't
+    yet), with the same model's pins on other nodes as its fallbacks."""
+    if not roles:
+        if not _interactive():
+            raise click.UsageError("Name its roles (`llmctl set new NAME ROLE…`), or run it "
+                                   "in a terminal to pick from what's running.")
+        roles = tuple(_pick_roles())
+    view = _sets_call({"op": "set-new", "set": name, "roles": list(roles), "replace": replace})
+    _echo_lines(view)
+    if _interactive() and _asked(_questionary().confirm(f"Start {name} now?", default=True)):
+        _echo_lines(_sets_call({"op": "start", "set": name}, timeout=1800))
+
+
+def _pick_roles() -> list[str]:
+    """`set new`'s questions: launches across the cluster, then a role for each."""
+    q = _questionary()
+    view = _sets_call({"op": "status"})
+    nodes = view["nodes"]
+    choices = []
+    for n in nodes:
+        as_pin = {p["launch"]: p for p in n.get("pins") or [] if p.get("launch")}
+        for m in n.get("models") or []:
+            info = m.get("llmctl") or {}
+            if info.get("backend") == GATEWAY:
+                continue
+            pin = as_pin.get(m["id"])
+            label = (f"{n['node']:<8} {m['id']:<40} " +
+                     (f"pin {pin['name']}" if pin else "not pinned") +
+                     (f", serves {', '.join(info['roles'])}" if info.get("roles") else ""))
+            choices.append(q.Choice(label, (n, m, pin)))
+    if not choices:
+        raise click.ClickException("Nothing runs in the cluster to make a set from.")
+    picked = _asked(q.checkbox("Which models are in the set?", choices=choices))
+    if not picked:
+        raise click.Abort()
+    names = []
+    for node, m, pin in picked:
+        info = m.get("llmctl") or {}
+        if info.get("roles"):
+            role = sorted(info["roles"])[0]
+            click.echo(f"{m['id']} on {node['node']} already serves {role}: the set uses it.")
+            names.append(role)
+            continue
+        if pin is None:
+            pname = _asked(q.text(f"{m['id']} on {node['node']} isn't pinned. Pin it as:",
+                                  default=m["id"]))
+            _echo_lines(_sets_call({"op": "pin", "node": node["node"], "launch": m["id"],
+                                    "name": pname}, timeout=120))
+            pin = {"name": pname, "group": info.get("group") or ""}
+        roles = view["roles"]
+        mine = next((r for r, v in roles.items()
+                     if {"node": node["node"], "pin": pin["name"]} in v["pins"]), None)
+        if mine:
+            click.echo(f"{node['node']}:{pin['name']} is role {mine} already.")
+            names.append(mine)
+            continue
+        while True:
+            role = _asked(q.text(f"Role name for {node['node']}:{pin['name']} (what clients "
+                                 "call):", default=info.get("group") or pin["name"]))
+            if role not in roles:
+                pins = [f"{node['node']}:{pin['name']}"]
+                break
+            if any(p["node"] == node["node"] for p in roles[role]["pins"]):
+                click.echo(f"Role {role} has a pin on {node['node']} already; pick another name.")
+                continue
+            if _asked(q.confirm(f"Role {role} exists; add {node['node']}:{pin['name']} to it?",
+                                default=True)):
+                pins = [f"{p['node']}:{p['pin']}" for p in roles[role]["pins"]] + \
+                    [f"{node['node']}:{pin['name']}"]
+                break
+        group = pin.get("group") or info.get("group")
+        taken = {p.split(":")[0] for p in pins}
+        others = [q.Choice(f"{n['node']}:{p['name']}  ({p['model']})",
+                           f"{n['node']}:{p['name']}", checked=True)
+                  for n in nodes if n["node"] not in taken
+                  for p in n.get("pins") or [] if group and p.get("group") == group]
+        if others:
+            pins += _asked(q.checkbox(f"Fallbacks for {role} on other nodes:", choices=others))
+        view = _sets_call({"op": "role-put", "role": role, "pins": pins})
+        names.append(role)
+    return list(dict.fromkeys(names))
+
+
+@set_group.command("start")
+@click.argument("name")
+@click.option("--wait", is_flag=True, help="Wait until every role is ready (or runs nowhere).")
+def set_start(name: str, wait: bool) -> None:
+    """Start what set NAME needs: each role not running yet goes, biggest
+    first, to the first node by priority with its pin and room for it. A
+    role that runs already (for another set, or started by hand) is used as
+    it is. Roles held off come back."""
+    view = _sets_call({"op": "start", "set": name}, timeout=1800)
+    _echo_lines(view)
+    deadline = time.monotonic() + 1800
+    while wait and view["sets"][name]["state"] == "starting" and time.monotonic() < deadline:
+        time.sleep(5)
+        view = _sets_call({"op": "status"})
+    st = view["sets"][name]
+    click.echo(f"{name}: {st['state']}")
+    if st["state"] == "degraded":
+        raise SystemExit(1)
+
+
+@set_group.command("stop")
+@click.argument("name")
+def set_stop(name: str) -> None:
+    """Stop set NAME: its roles are let go, and a model stops once no running
+    set needs it, after its open requests. Models started by hand keep running."""
+    _echo_lines(_sets_call({"op": "stop", "set": name}, timeout=120))
+
+
+@set_group.command("add")
+@click.argument("name")
+@click.argument("roles", nargs=-1, required=True)
+def set_add(name: str, roles: tuple[str, ...]) -> None:
+    """Add ROLES to set NAME (started at once if the set runs)."""
+    _echo_lines(_sets_call({"op": "set-add", "set": name, "roles": list(roles)}, timeout=1800))
+
+
+@set_group.command("rm")
+@click.argument("name")
+@click.argument("roles", nargs=-1, required=True)
+def set_rm(name: str, roles: tuple[str, ...]) -> None:
+    """Take ROLES out of set NAME (let go at once if the set runs)."""
+    _echo_lines(_sets_call({"op": "set-rm", "set": name, "roles": list(roles)}, timeout=120))
+
+
+@set_group.command("delete")
+@click.argument("name")
+def set_delete(name: str) -> None:
+    """Delete set NAME (stop it first). Its roles stay (`llmctl role rm`)."""
+    _echo_lines(_sets_call({"op": "set-delete", "set": name}))
+
+
+@cli.group("role", invoke_without_command=True)
+@click.pass_context
+def role_group(ctx: click.Context) -> None:
+    """Roles: the names a set's clients call, with a pin per node.
+
+    \b
+      llmctl role put chat ws:aio orin:qwen4-strata
+      llmctl role ls
+      llmctl role rm chat
+
+    A launch that serves a role answers to the role's name as one more group,
+    so clients call `chat` wherever it runs. The order of the nodes doesn't
+    matter: a set starts a role on the first node by priority with room.
+    """
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(role_ls)
+
+
+@role_group.command("ls")
+def role_ls() -> None:
+    """Every role, its pins and the sets it's in."""
+    view = _sets_call({"op": "status"})
+    roles = view.get("roles") or {}
+    if not roles:
+        click.echo("No roles. `llmctl role put ROLE NODE:PIN…`, or `llmctl set new`.")
+        return
+    used: dict[str, list[str]] = {}
+    for s, st in (view.get("sets") or {}).items():
+        for r in st["roles"]:
+            used.setdefault(r["role"], []).append(s)
+    w = max(4, max(len(r) for r in roles))
+    click.echo(f"{'ROLE':<{w}}  {'SETS':<16} PINS")
+    for r, v in roles.items():
+        click.echo(f"{r:<{w}}  {','.join(used.get(r, [])) or '-':<16} "
+                   + ", ".join(f"{p['node']}:{p['pin']}" for p in v["pins"]))
+
+
+@role_group.command("put")
+@click.argument("role")
+@click.argument("pins", nargs=-1, required=True, metavar="NODE:PIN...")
+def role_put(role: str, pins: tuple[str, ...]) -> None:
+    """Make ROLE, or change its pins: one NODE:PIN per node that can serve it."""
+    _echo_lines(_sets_call({"op": "role-put", "role": role, "pins": list(pins)}, timeout=1800))
+
+
+@role_group.command("rm")
+@click.argument("role")
+def role_rm(role: str) -> None:
+    """Remove ROLE (no set may list it)."""
+    _echo_lines(_sets_call({"op": "role-rm", "role": role}))
+
+
+def _let_sets_go(name: str, verb: str) -> None:
+    """Before `stop` or `pause` of NAME: if it serves sets' roles, ask what's
+    meant. Away from a terminal: stop it here, and the sets run its roles
+    elsewhere at their next `set start`."""
+    serving = _serving()
+    entry = serving.of(name)
+    if not entry:
+        return
+    sets, roles = sets_mod.sets_of(entry), sorted(entry["roles"])
+    rl, sl = ", ".join(roles), ", ".join(sets)
+    plural = "s" if len(sets) > 1 else ""
+    desc = f"{name} serves {rl} for set{plural} {sl}."
+    if not _interactive():
+        click.echo(f"{desc} It stops here; `llmctl set start` runs {rl} on another node.",
+                   err=True)
+        serving.forget(name)
+        return
+    q = _questionary()
+    choice = _asked(q.select(desc, choices=[
+        q.Choice(f"{verb} it here; `llmctl set start` runs {rl} on another node", "here"),
+        q.Choice(f"{verb} it, and hold {rl} off in {sl} until `llmctl set start`", "off"),
+        q.Choice(f"stop set{plural} {sl}", "sets"),
+        q.Choice("cancel", "cancel")]))
+    if choice == "cancel":
+        raise click.Abort()
+    # Forgotten first, so the registry letting the roles go doesn't stop it too.
+    serving.forget(name)
+    try:
+        for s in sets:
+            if choice == "off":
+                _echo_lines(_sets_call({"op": "off", "set": s, "roles": [
+                    r for r, ss in entry["roles"].items() if s in ss]}, timeout=120))
+            elif choice == "sets":
+                _echo_lines(_sets_call({"op": "stop", "set": s}, timeout=120))
+    except click.ClickException:
+        for r, ss in entry["roles"].items():
+            for s in ss:
+                serving.add(name, r, s, manual=entry["manual"])
+        raise
+
 
 
 @cli.group()

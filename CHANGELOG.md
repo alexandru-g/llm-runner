@@ -7,6 +7,22 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.48.0] - 2026-12-21
+
+### Added
+
+- Sets: the models one project needs, started and stopped as one across the
+  cluster (`llmctl set new|start|stop|ls|show|add|rm|delete`). A set lists
+  roles (`llmctl role put chat ws:aio orin:qwen4-strata`): the name clients
+  call, with a pin per node. `set start` starts each role not running yet,
+  biggest first, on the first node by priority with its pin and the memory,
+  and uses what already runs; sets share roles by name. A model serving a role
+  answers to the role's name. `set stop` stops what no other running set
+  needs, after its open requests; models started by hand keep running.
+  `llmctl stop`/`pause` of a set's model asks what's meant. The registry keeps
+  the sets; heartbeats now carry each node's pins and free memory. See
+  docs/sets.md.
+
 ## [1.47.4] - 2026-12-21
 
 ### Added

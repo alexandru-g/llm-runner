@@ -694,11 +694,13 @@ class NodeRecord:
     models: list[dict]
     last_seen: float = field(default_factory=time.monotonic)
     instance: str | None = None     # the node's gateway process; see heartbeat()
+    pins: list = field(default_factory=list)     # its pins, for sets (1.48)
+    capacity: dict | None = None    # its free memory, for sets (1.48)
 
     def public(self, now: float) -> dict:
         return {"node": self.name, "url": self.url, "priority": self.priority,
                 "version": self.version, "age": round(now - self.last_seen, 1),
-                "models": self.models}
+                "models": self.models, "pins": self.pins, "capacity": self.capacity}
 
 
 class RegistryTable:
@@ -745,8 +747,11 @@ class RegistryTable:
                              f"node name \"{name}\" is in use by {old.url}; "
                              "give this machine another name (`llmctl node set --name`)."}}
             node_version = str(payload.get("version", "?"))
+            pins = payload.get("pins")
+            capacity = payload.get("capacity")
             self._nodes[name] = NodeRecord(name, url, priority, node_version, models, now,
-                                           instance)
+                                           instance, pins if isinstance(pins, list) else [],
+                                           capacity if isinstance(capacity, dict) else None)
             others = [r.public(now) for r in self._nodes.values() if r.name != name]
             versions = {r.name: r.version for r in self._nodes.values()}
         warnings = []

@@ -1,0 +1,184 @@
+# Sets: models that run together, across the cluster
+
+Status: the first part is built (definitions, placement on `set start`, the
+stop prompt); the loop isn't yet. Decisions (Alex, 2026-12-21):
+
+- A set spans the cluster, not one node.
+- The registry's gateway (lab) runs the loop that keeps sets running.
+- When a node comes back, its roles move back to it automatically.
+- Stopping a set's model by hand asks what you meant.
+- llmctl knows nothing about gpuq. gpuq stays reserved at normal times, so sets
+  run as normal; Alex unreserves it only for GPU work on a project.
+
+## What a set is
+
+A **set** is a name and a list of roles: `notes = [chat, embed, rerank, ocr]`.
+
+A **role** is the name clients call, plus the pin that serves it on each node
+that can:
+
+```
+role chat     ws: aio              (llama.cpp IQ4_XS 80k, projector on GPU)
+              orin: qwen4-strata   (Strata IQ4_XS 256k)
+role embed    orin: bge-m3
+              lab: bge-m3
+```
+
+- **Roles are cluster-wide and unique by name.** Two sets that list `chat`
+  share it, and one running copy serves both. A role that needs different
+  settings is a different role with its own name (`chat`, `chat-long`). So two
+  sets can never want "the same model, set up differently": the problem can't
+  arise.
+- **A pin stays what it is today:** one model with its exact launch, in each
+  node's `pins.json`. A role points at pins by `node:pin`. A pin can serve more
+  than one role.
+- **Clients call the role's name.** A launch serving a role answers to that name
+  as one more group (the gateway adds it in `describe()`, no restart needed).
+  The routing the cluster already does (ready first, then the lowest priority
+  number) picks the copy. Roles default to the pin's group (`qwen4-35b-a3b`),
+  so existing clients keep working.
+- **Pins aren't equal across nodes** (ws reads screenshots properly; the Orin's
+  Strata reads images at 300 tokens but has 256k context). Later a role can
+  state what it needs (`min_ctx`, `vision`) and skip pins that fall short. Not
+  in the first version.
+
+## Where things live
+
+| What | Where |
+|---|---|
+| Sets, roles, which sets are active, roles held off | `sets.json` in the registry's state dir (lab) |
+| Pins | each node's `pins.json`, as now |
+| Which roles a running launch serves, for which sets; started by hand or not | each node's `set-roles.json`, by launch name, kept across restarts; forgotten when the launch is stopped by hand |
+| Each node's pins and free memory | added to its heartbeat (`pins`, `capacity`) |
+
+`capacity` is free and total MiB of the GPU, or of system memory on a Jetson
+(unified), from `gpu.readings()`. Pins already record `vram_mib`.
+
+## Commands
+
+```
+llmctl set                         # menu, like `llmctl pin`
+llmctl set new NAME                # pick running launches across the cluster
+llmctl set start|stop NAME
+llmctl set ls                      # running / degraded / stopped, per role
+llmctl set show NAME               # each role: where it runs, its fallbacks, why
+llmctl set add|rm NAME ROLE
+llmctl set delete NAME
+llmctl role ls | put ROLE NODE:PIN… | rm ROLE
+```
+
+All of them talk to the registry (`/registry/v1/sets`, cluster token), so they
+work the same from any node.
+
+**`set new`** lists every running launch in the cluster (multi-select). For each
+pick:
+
+- if it isn't pinned yet, it's pinned on its node, asking for a name (default:
+  the model's name), as `llmctl pin` does;
+- it becomes a role, named after its group unless that role already exists with
+  other pins;
+- pins in the same group on other nodes are offered as fallbacks.
+
+## Placement
+
+Run when a set starts, and on every pass of the loop:
+
+1. **Wanted:** every role of every active set, minus roles held off.
+2. **Already there:** a role is met if a ready or loading launch on a live node
+   serves it, or runs one of its pins (then that launch is *adopted*: the role
+   is added to it, and it is marked `manual` if a person started it).
+3. **The rest, biggest first:** sort by the largest `vram_mib` among the role's
+   pins. For each role, go through live nodes by priority (ws 0, orin 1, lab 9)
+   and take the first that has a pin for it and enough free memory: free
+   capacity minus what this pass already placed there, with a 512 MiB margin.
+4. **Nowhere fits:** the role stays unplaced and the set shows as degraded,
+   saying which role and what is short. **Nothing is ever stopped to make
+   room** for another set.
+
+Starting goes through a narrow node endpoint, not `--node` remote control (so
+`gateway control on` isn't needed): `POST /node/v1/roles/start {pin, role, set}`
+runs `llmctl run PIN` there with the role recorded on the launch. Also
+`…/roles/adopt`, `…/roles/release` and `…/roles/pin` (for `set new`). They take the cluster token, and only
+from the registry's address.
+
+## Stopping
+
+**`set stop NAME`** drops the set from the active list and releases its roles
+from their launches. A launch is stopped once no active set holds it, unless
+it's `manual` (a person started it; it keeps running, just without the role).
+It's stopped after its open requests finish (or 2 minutes).
+
+**Stopping a set's launch by hand** (`llmctl stop` or `pause`) asks:
+
+```
+aio serves chat for sets notes, research.
+  1. stop it here; the sets run chat on another node
+  2. stop it and hold chat off in notes, research until `llmctl set start`
+  3. stop sets notes and research
+  4. cancel
+```
+
+Until the loop is built, option 1 means the role runs elsewhere at the next
+`llmctl set start`; with the loop, at once.
+
+**Without a terminal** nobody can answer, so it takes option 1. That's what
+lets gpuq's standby work unchanged: when the standby `aio` stands aside for a
+job, chat moves to the Orin. When gpuq brings `aio` back, the loop adopts it
+and chat moves back to ws. A launch stopped by option 1 marks that node
+"stood aside" for the role, so the loop doesn't start it there again right
+away; the mark clears when the pin is started there again (by anyone) or on
+`set start`.
+
+## The loop (registry only)
+
+Every 15 seconds the registry runs placement. It also:
+
+- **Waits for a lost node.** A node is dropped from the table after 15 s
+  without a heartbeat. Its roles move only after **2 minutes** gone, so a
+  gateway restart during a deploy (models keep running) moves nothing.
+- **Warms up after its own restart.** The registry's table is empty after a
+  restart; it doesn't place anything for 30 s, until every node has sent a
+  heartbeat. Otherwise the first node to report would get everyone's roles.
+- **Gives up on crashes.** A node's supervisor restarts a crashed launch. Once
+  it gives up (`crashed`), the role counts as unmet on that node and moves.
+- **Moves roles back.** A role running on a node with a worse priority than a
+  live node that has a pin for it and room: start it on the better node, once
+  that node has been back **5 minutes** (no flapping through a reboot). When the
+  new copy is ready the gateway prefers it already; the old copy's role is
+  released and the old copy is stopped after its open requests finish.
+- **Removes duplicates.** Two copies of a role (a node came back from a network
+  blip, or restored its launches after a reboot): keep the better node's,
+  release the other the same way.
+- **Says what it did.** Every start, move and release is an `llmctl events`
+  entry (`set notes: chat ws→orin, ws gone 2m`), and shows in Grafana later.
+
+If lab is down, sets keep running where they are, but nothing moves. That's
+the same as the registry itself today.
+
+## What `ps` and the gateway show
+
+- `llmctl ps`: a `SETS` column (`notes,research`), `*` after a manual launch.
+- `/v1/models` `llmctl` block: `roles` and `sets`, beside `groups`.
+- `llmctl registry status`: active sets and their state below the node list.
+
+## Building it
+
+**First release:**
+
+- `sets.json` and its API on the registry.
+- Heartbeat `pins` and `capacity`.
+- The node role endpoints, and `LaunchSpec.roles`/`manual`.
+- Role names as groups in `describe()`.
+- The `set` and `role` commands, with placement on `set start`. Running it
+  again fixes a degraded set by hand.
+- The stop prompt.
+
+**Second release:**
+
+- The 15-second loop: grace period, warm-up, moving back, duplicates, "stood
+  aside" marks.
+- Events.
+
+Tests use fake nodes in one process: a `RegistryTable` and gateways on
+loopback with sandboxed state, as the cluster tests do now. Nothing touches
+real launches.

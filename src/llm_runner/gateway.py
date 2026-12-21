@@ -60,6 +60,7 @@ from llm_runner import logs
 from llm_runner import metrics as metrics_mod
 from llm_runner import usage as usage_mod
 from llm_runner import process as proc
+from llm_runner import sets as sets_mod
 from llm_runner import supervisor as sup_mod
 from llm_runner import tool_schemas, tracing
 from llm_runner.evals.published import Published
@@ -266,6 +267,8 @@ class LocalModels:
         self._seen: set[tuple[str, int]] = set()
         # holds.json, read when it changes: which engines `stop` is taking down.
         self.holds_file = state_file.with_name("holds.json")
+        # set-roles.json: which launches serve which sets' roles (llm_runner.sets).
+        self.serving = sets_mod.Serving(state_file.with_name("set-roles.json"))
         self._holds_key: tuple[int, int] | None = None
         self._holds: dict = {}
         self._holds_lock = threading.Lock()
@@ -628,14 +631,22 @@ class LocalModels:
         status = self.status(m)
         if status == "ready" and self.evaluating(m.name, m.pid) is not None:
             status = "evaluating"           # `llmctl eval` has it: routed to last
+        served = None if m.dedicated else self.serving.of(m.name)
+        # A launch that serves a set's role answers to the role's name too.
+        groups = m.groups + [r for r in sorted((served or {}).get("roles", {}))
+                             if r not in m.groups]
         info: dict = {"backend": m.backend, "api": m.api, "port": m.port,
                       "path_prefix": f"/m/{m.name}", "status": status,
-                      "group": (m.groups or [None])[0], "owner": m.owner,
+                      "group": (groups or [None])[0], "owner": m.owner,
                       "model_path": m.model_path,
                       "runtime": m.runtime[0], "image": m.runtime[1],
                       "image_digest": m.runtime[2], "image_id": m.runtime[3]}
-        if len(m.groups) > 1:
-            info["groups"] = m.groups
+        if len(groups) > 1:
+            info["groups"] = groups
+        if served:
+            info["roles"] = served["roles"]
+            info["sets"] = sets_mod.sets_of(served)
+            info["manual"] = served["manual"]
         info["dedicated"] = m.dedicated
         if m.backend == DECIDE:
             # It reads images when the llama-server behind it has an mmproj.
@@ -683,6 +694,44 @@ class LocalModels:
             decision=bool(info.get("decision")), embeddings=info.get("embeddings"))
         return {"id": m.name, "object": "model", "created": int(m.started_at),
                 "owned_by": "llmctl", "llmctl": info}
+
+
+def pins_mod_path() -> Path:
+    from llm_runner import pins
+    return pins.path()
+
+
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _capacity() -> dict | None:
+    """Free memory for placing a set's role: the GPU with the most free, or a
+    Jetson's system memory (it's the GPU's too)."""
+    known = [g for g in gpu_mod.gpus() if g.free_mib is not None]
+    if not known:
+        return None
+    g = max(known, key=lambda g: g.free_mib)
+    return {"free_mib": g.free_mib, "total_mib": g.total_mib, "unified": g.unified}
+
+
+def _llmctl(*args: str, timeout: float = 900) -> tuple[int, str]:
+    """Run llmctl here, as a person would, with no terminal to ask on."""
+    import subprocess
+    from llm_runner import control
+    try:
+        r = subprocess.run([*control.llmctl_argv(), *args], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def _tail(text: str, n: int = 3) -> str:
+    return " / ".join(line.strip() for line in text.strip().splitlines()[-n:] if line.strip())
 
 
 def lan_ip() -> str:
@@ -862,6 +911,15 @@ class Gateway:
         # Restarts crashed models; its loop runs in serve().
         self.supervisor = sup_mod.Supervisor(
             on_restart=lambda name: self.metrics.restarts.inc(model=name, node=self.node))
+        # Sets (llm_runner.sets): the registry keeps them, every node serves roles.
+        # The callables are what tests replace: they read or change this machine.
+        self.sets_store = sets_mod.Store(self.local.state_file.with_name("sets.json")) \
+            if self.table is not None else None
+        self._placing = threading.Lock()
+        self._pins_cache: tuple[tuple, list[dict]] = ((), [])
+        self.pins_report: Callable[[], list[dict]] = self._pins_report
+        self.capacity: Callable[[], dict | None] = _capacity
+        self.llmctl: Callable[..., tuple[int, str]] = _llmctl
 
     @property
     def token(self) -> str | None:
@@ -965,6 +1023,219 @@ class Gateway:
         return {"object": "list", "data": self.model_list(local_only),
                 "llmctl": routing_maps(self.instances(local_only), labels_mod.preferences())}
 
+    # ---------------------------------------------------------------- sets --
+    def _pins_report(self) -> list[dict]:
+        """This machine's pins for the heartbeat (cli.pins_report), worked out
+        again when the pins or the launches change, or a minute on."""
+        files = (pins_mod_path(), self.local.state_file, self.local.autostart_file)
+        key = tuple(_mtime(f) for f in files) + (int(time.monotonic() // 60),)
+        if key != self._pins_cache[0]:
+            try:
+                from llm_runner import cli
+                self._pins_cache = (key, cli.pins_report())
+            except Exception as e:       # noqa: BLE001 - never stops the heartbeat
+                logs.emit(f"sets: can't list the pins: {e}", event="sets", level="warn")
+                self._pins_cache = (key, self._pins_cache[1])
+        return self._pins_cache[1]
+
+    def from_registry(self, peer: str) -> bool:
+        """A call from the registry's machine (or this one)."""
+        if _is_loopback(peer) or peer == lan_ip():
+            return True
+        if self.cluster is None or not self.cluster.registry_url:
+            return False
+        from llm_runner import control
+        return peer in control._addresses(self.cluster.registry_url)
+
+    def _refresh(self) -> None:
+        """After a node change: tell the registry now, not at the next heartbeat."""
+        self._pins_cache = ((), self._pins_cache[1])
+        if self.cluster is not None:
+            self.heartbeat_once()
+
+    def node_roles(self, op: str, req: dict) -> tuple[int, dict]:
+        """``/node/v1/roles/OP``, from the registry: start a pin for a role,
+        take over a running launch, let a role go, or pin a launch."""
+        role, sets = req.get("role"), [str(s) for s in req.get("sets") or []]
+        serving = self.local.serving
+        if op == "start":
+            pin = str(req.get("pin") or "")
+            found = next((p for p in self.pins_report() if p["name"] == pin), None)
+            if found is None:
+                return 404, {"error": {"code": "pin_not_found",
+                                       "message": f"{self.node} has no pin {pin}."}}
+            launch = found["model"]
+            new = serving.of(launch) is None
+            for s in sets:
+                serving.add(launch, role, s)
+            code, out = self.llmctl("run", pin)
+            if code != 0:
+                if new:
+                    serving.forget(launch)
+                return 409, {"error": {"code": "start_failed", "message":
+                             f"{self.node}: llmctl run {pin} failed: {_tail(out)}"}}
+            logs.emit(f"sets: started {pin} ({launch}) for {role} ({', '.join(sets)})",
+                      event="sets", action="start", model=launch, role=role, sets=sets)
+            self._refresh()
+            return 200, {"launch": launch, "message": f"started {pin} on {self.node}"}
+        if op == "adopt":
+            launch = str(req.get("launch") or "")
+            if not any(m.name == launch for m in self.local.models()):
+                return 404, {"error": {"code": "model_not_found",
+                                       "message": f"{launch} isn't running on {self.node}."}}
+            manual = serving.of(launch) is None
+            for s in sets:
+                serving.add(launch, role, s, manual=manual)
+            logs.emit(f"sets: {launch} serves {role} ({', '.join(sets)})", event="sets",
+                      action="adopt", model=launch, role=role, sets=sets)
+            self._refresh()
+            return 200, {"launch": launch, "message": f"{launch} on {self.node} serves it"}
+        if op == "release":
+            freed = []
+            for s in sets:
+                freed += serving.release(role, s)
+            for launch in freed:
+                threading.Thread(target=self._stop_after_requests, args=(launch,),
+                                 daemon=True).start()
+            if freed:
+                logs.emit(f"sets: {role} let go; stopping {', '.join(freed)}", event="sets",
+                          action="release", role=role, sets=sets, models=freed)
+            self._refresh()
+            return 200, {"stopping": freed}
+        if op == "pin":
+            launch, name = str(req.get("launch") or ""), str(req.get("name") or "")
+            code, out = self.llmctl("pin", launch, name)
+            if code != 0:
+                return 409, {"error": {"code": "pin_failed", "message":
+                             f"{self.node}: llmctl pin {launch} {name} failed: {_tail(out)}"}}
+            self._refresh()
+            return 200, {"pin": name, "message": _tail(out)}
+        return 404, {"error": {"code": "not_found", "message": f"No node operation {op}."}}
+
+    def _stop_after_requests(self, launch: str, wait: float = 120.0) -> None:
+        """Stop a launch no set needs, once its open requests are done (or
+        after ``wait`` seconds)."""
+        end = time.monotonic() + wait
+        while time.monotonic() < end and any(
+                k[0] == launch and n for k, n in list(self.local._relaying.items())):
+            time.sleep(1)
+        code, out = self.llmctl("stop", launch)
+        logs.emit(f"sets: stopped {launch}" if code == 0 else
+                  f"sets: can't stop {launch}: {_tail(out)}", event="sets",
+                  level="info" if code == 0 else "warn", action="stop", model=launch)
+        self._refresh()
+
+    def _to_node(self, node: dict, op: str, body: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            node["url"].rstrip("/") + sets_mod.NODE_PATH + op, data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", TOKEN_HEADER: self.token or ""})
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.loads(e.read() or b"{}")
+            except ValueError:
+                return e.code, {"error": {"message": f"HTTP {e.code}"}}
+        except (OSError, ValueError) as e:
+            return 0, {"error": {"message": f"{node['node']} unreachable: {e}"}}
+
+    def sets_request(self, req: dict) -> tuple[int, dict]:
+        """``/registry/v1/sets``: the sets as they stand (``op`` status), or a
+        change to them, placed or let go at once (outside the store's lock:
+        a start can take minutes, and `set ls` shouldn't wait for it)."""
+        store = self.sets_store
+        op = req.get("op") or "status"
+        lines: list[str] = []
+        gone: list[str] = []
+        try:
+            if op == "pin":
+                status, reply = self._to_node(self._node_row(str(req.get("node") or "")),
+                                              "pin", req)
+                if status != 200:
+                    raise sets_mod.SetError(reply.get("error", {}).get("message", "failed"))
+                return 200, self.sets_view(store.load(), [reply.get("message") or ""])
+            with store.lock:
+                data = store.load()
+                if op != "status":
+                    name = req.get("set")
+                    before = {s: list(v["roles"]) for s, v in data["sets"].items()}
+                    was_off = {s: list(v["off"]) for s, v in data["sets"].items()}
+                    lines.append(sets_mod.apply_op(data, req))
+                    store.save(data)
+                    if op == "stop":
+                        gone = before.get(name, [])
+                    elif op == "off":
+                        gone = [r for r in data["sets"][name]["off"]
+                                if r not in was_off.get(name, [])]
+                    elif op == "set-rm":
+                        gone = [r for r in before.get(name, [])
+                                if r not in data["sets"][name]["roles"]]
+        except sets_mod.SetError as e:
+            return 400, {"error": {"code": "invalid_set", "message": str(e)}}
+        if gone:
+            lines += self.release(req.get("set"), gone)
+        if op in ("start", "set-add", "set-new", "role-put") and sets_mod.wanted(data):
+            lines += self.place(data)
+        return 200, self.sets_view(store.load(), lines)
+
+    def _node_row(self, name: str) -> dict:
+        node = next((n for n in self.table.snapshot() if n["node"] == name), None)
+        if node is None:
+            raise sets_mod.SetError(f"No node {name} in the cluster.")
+        return node
+
+    def place(self, data: dict) -> list[str]:
+        """Start or take over what the active sets need (sets.plan)."""
+        lines = []
+        with self._placing:
+            plan = sets_mod.plan(data, self.table.snapshot())
+            nodes = {n["node"]: n for n in self.table.snapshot()}
+            for a in plan.actions:
+                body = {"role": a.role, "sets": a.sets, "pin": a.pin, "launch": a.launch}
+                status, reply = self._to_node(nodes[a.node], a.kind, body)
+                if status == 200:
+                    lines.append(f"{a.role}: " + (f"started {a.pin} on {a.node}"
+                                                  if a.kind == "start" else
+                                                  f"{a.launch} on {a.node} serves it"))
+                    logs.emit(f"sets: {a.role} ({', '.join(a.sets)}): {a.kind} "
+                              f"{a.launch} on {a.node}", event="sets", action=a.kind,
+                              role=a.role, node=a.node, model=a.launch)
+                else:
+                    lines.append(f"{a.role}: {reply.get('error', {}).get('message', status)}")
+            for role, copy in plan.met.items():
+                if not any(a.role == role for a in plan.actions):
+                    lines.append(f"{role}: runs on {copy.node} ({copy.launch})")
+            for role, why in plan.unplaced.items():
+                lines.append(f"{role}: nowhere to run it: {why}")
+                logs.emit(f"sets: {role}: nowhere to run it: {why}", event="sets",
+                          level="warn", action="unplaced", role=role)
+        return lines
+
+    def release(self, set_name: str, roles: list[str]) -> list[str]:
+        """``set_name`` lets ``roles`` go on every node that serves them for it."""
+        lines = []
+        for n in self.table.snapshot():
+            for role in roles:
+                if not any(set_name in ((m.get("llmctl") or {}).get("roles") or {}).get(role, [])
+                           for m in n.get("models") or []):
+                    continue
+                status, reply = self._to_node(n, "release", {"role": role, "sets": [set_name]})
+                if status != 200:
+                    lines.append(f"{role}: {reply.get('error', {}).get('message', status)}")
+                elif reply.get("stopping"):
+                    lines.append(f"{role}: stopping {', '.join(reply['stopping'])} on "
+                                 f"{n['node']} once its requests are done")
+                else:
+                    lines.append(f"{role}: let go on {n['node']} (still running: "
+                                 "another set uses it, or it was started by hand)")
+        return lines
+
+    def sets_view(self, data: dict, lines: list[str] | None = None) -> dict:
+        nodes = self.table.snapshot()
+        return {"message": [x for x in lines or [] if x], "roles": data["roles"],
+                "sets": sets_mod.status(data, nodes), "nodes": nodes}
+
     # ---------------------------------------------------------- heartbeats --
     def heartbeat_payload(self) -> dict:
         return {"protocol": PROTOCOL, "version": __version__, "node": self.node,
@@ -972,7 +1243,8 @@ class Gateway:
                 "advertise": self.cluster.node_advertise if self.cluster else None,
                 # For a registry behind a reverse proxy, which sees the proxy's address.
                 "lan": f"http://{lan_ip()}:{self.port}", "instance": self.instance,
-                "models": self.local_described()}
+                "models": self.local_described(),
+                "pins": self.pins_report(), "capacity": self.capacity()}
 
     def _post_registry(self, path: str, payload: dict, timeout: float = 4) -> tuple[int, dict]:
         req = urllib.request.Request(
@@ -1409,6 +1681,8 @@ def make_handler(gw: Gateway):
 
             if path.startswith("/registry/v1/"):
                 return self._registry(path, body)
+            if path.startswith(sets_mod.NODE_PATH):
+                return self._node_roles(path, body)
             if path.startswith("/control/v1/"):
                 return self._control(path, body)
             # A request from another gateway: authenticated, and never sent on.
@@ -1615,11 +1889,34 @@ def make_handler(gw: Gateway):
                     payload, peer, proxied=gw.access().via_proxy(peer, self.headers))
                 gw.sync_from_table()
                 return self._json(status, reply)
+            if path == sets_mod.REGISTRY_PATH and self.command == "POST":
+                if not isinstance(payload, dict):
+                    return self._error(400, "invalid_json", "Send a JSON object.")
+                status, reply = gw.sets_request(payload)
+                return self._json(status, reply)
             if path == "/registry/v1/goodbye" and self.command == "POST":
                 gw.table.goodbye(str(payload.get("node", "")))
                 gw.sync_from_table()
                 return self._json(200, {"ok": True})
             return self._error(404, "not_found", f"No registry endpoint {self.command} {path}.")
+
+        def _node_roles(self, path: str, body: bytes) -> None:
+            """The registry placing a set's role here (Gateway.node_roles)."""
+            if not self._authorized():
+                return
+            peer = self.client_address[0]
+            if not gw.from_registry(peer):
+                return self._error(403, "forbidden", "Only the registry places roles here.")
+            if self.command != "POST":
+                return self._error(405, "method_not_allowed", "POST only.")
+            try:
+                req = json.loads(body or b"{}")
+            except ValueError:
+                return self._error(400, "invalid_json", "Body is not valid JSON.")
+            if not isinstance(req, dict):
+                return self._error(400, "invalid_json", "Send a JSON object.")
+            status, reply = gw.node_roles(path[len(sets_mod.NODE_PATH):], req)
+            return self._json(status, reply)
 
         # ------------------------------------------------------------ control --
         def _control(self, path: str, body: bytes) -> None:
