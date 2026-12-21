@@ -169,11 +169,11 @@ def detect(path: Path, backend: str, name: str, *, vision: bool, decision: bool,
     elif decision or backend in (backends.DECIDER, backends.DECIDE) or (
             path.is_dir() and backends._DECISION_FILENAMES.match(path.name)):
         out.append("decide")
+    elif any(t.startswith("rerank") for t in toks):
+        out.append("rerank")            # runs in embeddings mode, but scores, not embeds
     elif embeddings or (embeddings is None and looks_like_embedding_model(
             name, path if path.is_dir() else None)):
         out.append("embed")
-    elif any(t.startswith("rerank") for t in toks):
-        out.append("rerank")
     elif backend == backends.OCR or "ocr" in toks or "docling" in toks:
         out.append("ocr")               # reads documents' text; not a model to chat with
     else:

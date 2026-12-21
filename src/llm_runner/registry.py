@@ -257,8 +257,9 @@ _GENERATIVE_ARCH = re.compile(r"For(CausalLM|ConditionalGeneration|ImageTextToTe
 
 
 def looks_like_embedding_model(name: str, path: Path | None = None) -> bool:
-    """Guess embedding mode from a model's name, unless ``path`` (an HF
-    folder) declares a text-generating architecture."""
+    """Guess embedding mode from a model's name (a reranker's too: it runs in
+    llama-server's embeddings mode), unless ``path`` (an HF folder) declares a
+    text-generating architecture."""
     if path is not None and path.is_dir():
         try:
             archs = json.loads((path / "config.json").read_text()).get("architectures") or []
@@ -266,9 +267,20 @@ def looks_like_embedding_model(name: str, path: Path | None = None) -> bool:
             archs = []
         if any(_GENERATIVE_ARCH.search(str(a)) for a in archs):
             return False
-    tokens = [t for t in re.split(r"[-_.\s]+", name.lower()) if t]
-    return any(t in _EMBEDDING_NAME_TOKENS or t.startswith(_EMBEDDING_NAME_PREFIXES)
-               for t in tokens)
+    tokens = _name_tokens(name)
+    return looks_like_reranker(name) or any(
+        t in _EMBEDDING_NAME_TOKENS or t.startswith(_EMBEDDING_NAME_PREFIXES) for t in tokens)
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [t for t in re.split(r"[-_.\s]+", name.lower()) if t]
+
+
+def looks_like_reranker(name: str) -> bool:
+    """A reranker by its name (bge-reranker-v2-m3, Qwen3-Reranker-0.6B, jina-reranker).
+    llama-server serves /v1/rerank only in embeddings mode with rank pooling
+    (`--reranking`); with cls pooling it answers 501."""
+    return any(t.startswith("rerank") for t in _name_tokens(name))
 
 
 def _find_mmproj(folder: Path) -> Path | None:

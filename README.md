@@ -908,6 +908,9 @@ llama-server -m bge-m3-Q8_0.gguf --embeddings --pooling cls -c 8192 -b 8192 -ub 
 
 - `--pooling [none|mean|cls|last|rank]` sets the pooling strategy (default
   `cls`, which bge-m3 expects). Ignored without `--embeddings`.
+- A reranker by its name (`bge-reranker-v2-m3`, `Qwen3-Reranker-0.6B`, any
+  `*rerank*`) starts in embedding mode with `--pooling rank`, llama-server's
+  `--reranking`, and answers `/v1/rerank`; with `cls` that endpoint answers 501.
 - `-c/--ctx-size` defaults to `8192` in embedding mode (vs `32768` for chat).
 - `-b/--batch-size` and `-ub/--ubatch-size` default to the context size so a
   full-length input embeds in a single pass. Override either if needed.

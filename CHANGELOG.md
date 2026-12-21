@@ -7,6 +7,17 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.47.3] - 2026-12-21
+
+### Fixed
+
+- A reranker by its name (`bge-reranker-v2-m3`, `Qwen3-Reranker`, any
+  `*rerank*`) starts with rank pooling, llama-server's `--reranking`, so
+  `/v1/rerank` answers instead of 501 "Start it with `--reranking`". It used to
+  get the embedding default (`--pooling cls`), and one without an embedding name
+  (Qwen3-Reranker) started as a chat model. `--pooling` still overrides; a
+  reranker's launch is labelled `rerank`, not `embed`.
+
 ## [1.47.2] - 2026-12-21
 
 ### Fixed

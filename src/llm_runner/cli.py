@@ -2449,9 +2449,11 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
                    "nomic-embed, ...) by filename; pass --embeddings or "
                    "--no-embeddings to force it either way.")
 @click.option("--pooling", type=click.Choice(["none", "mean", "cls", "last", "rank"]),
-              default="cls",
-              help="Pooling strategy for --embeddings mode (default: cls, which "
-                   "bge-m3 expects). Ignored without --embeddings.")
+              default=None,
+              help="Pooling strategy for --embeddings mode. Default: rank for a "
+                   "reranker by its name (llama-server's --reranking, which serves "
+                   "/v1/rerank), else cls, which bge-m3 expects. Ignored without "
+                   "--embeddings.")
 @click.option("--batch-size", "-b", type=int, default=None,
               help="llama-server's logical batch size. Default: the context size for "
                    "--embeddings and for non-causal models (vllm-d3), else llama-server's.")
@@ -2474,7 +2476,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         n_gpu_layers: int, cpu_moe: str | None, engram: str | None, engram_in: str,
         no_vision: bool,
         no_mmproj_offload: bool,
-        embeddings: bool | None, pooling: str, batch_size: int | None,
+        embeddings: bool | None, pooling: str | None, batch_size: int | None,
         ubatch_size: int | None, draft_spec: str | None, no_draft: bool,
         spec_type: str | None, spec_n_max: int, n_parallel: int | None,
         cache_ram: int, kv_unified: bool | None, ctx_checkpoints: int | None) -> None:
@@ -2669,6 +2671,12 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         if embeddings:
             click.echo(f"Detected embedding model '{stem}' — starting "
                        "in --embeddings mode (use --no-embeddings to override).")
+    # A reranker needs rank pooling: with cls, /v1/rerank answers 501.
+    if pooling is None:
+        pooling = "rank" if embeddings and registry.looks_like_reranker(stem) else "cls"
+        if pooling == "rank":
+            click.echo(f"Detected reranker '{stem}' — rank pooling, serves /v1/rerank "
+                       "(--pooling cls to override).")
 
     if port is not None and _port_in_use(port):
         raise click.UsageError(f"Port {port} is already in use.")
