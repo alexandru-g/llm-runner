@@ -323,3 +323,39 @@ def test_a_gpuq_launch_of_a_strata_pin_is_that_pin():
     launch = ["q", "--backend", "strata", "--ctx-size", "81920", "--owner", "gpuq-1 worker",
               "--gpu-mem", "0.87", "--draft", "/d"]
     assert cli._pin_of(cli._pin_args(launch, backends.STRATA), [pin]) == "aio"
+
+
+# ---------------------------------------------------------------- Jetson --
+
+def test_on_a_jetson_the_kv_cache_stays_resident(tmp_path, qwen4, run_env, monkeypatch):
+    monkeypatch.setattr(backends, "is_jetson", lambda: True)
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata"])
+    assert out.exit_code == 0, out.output
+    assert _arg(run_env["cmd"], "--kv-resident") == "0" and "whole KV cache" in out.output
+    out = CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata",
+                                       "-X", "--kv-resident 8192"])
+    assert run_env["cmd"].count("--kv-resident") == 1 and _arg(run_env["cmd"], "--kv-resident") == "8192"
+
+
+def test_elsewhere_strata_picks_it(tmp_path, qwen4, run_env, monkeypatch):
+    monkeypatch.setattr(backends, "is_jetson", lambda: False)
+    CliRunner().invoke(cli.cli, ["run", "--ft", str(qwen4), "--backend", "strata"])
+    assert "--kv-resident" not in run_env["cmd"]
+
+
+def test_a_jetson_builds_strata_instead_of_downloading_it(tmp_path, release_pin, monkeypatch):
+    monkeypatch.setattr(backends, "is_jetson", lambda: True)
+    with pytest.raises(engines.SetupError, match="build-strata-jetson.sh"):
+        engines.plan_release("strata")
+
+
+def test_a_build_of_the_tested_release_counts_as_it(tmp_path, release_pin, monkeypatch):
+    links, pin, found = release_pin
+    server = _release(tmp_path / "rt", build="b1-sm87")
+    found["server"] = str(server)
+    st = engines._release_status("strata")
+    assert st.state == "ok" and "built here" in st.note
+    _release(tmp_path / "rt", build="b2-sm87")
+    monkeypatch.setattr(backends, "is_jetson", lambda: True)
+    st = engines._release_status("strata")
+    assert st.state == "differs" and "build-strata-jetson.sh" in st.note

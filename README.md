@@ -404,9 +404,8 @@ uses on the GPU (an adaptive expert cache), streams Qwen4's 10.7 GiB engram
 from disk and drafts with DFlash2. llmctl uses
 [JetBrains' fork](https://github.com/JetBrains-Hardware/Strata) of
 [Strata](https://github.com/Niko1221/Strata): `setup` downloads the release
-pinned in `engines.json` (CUDA 13.5, NVIDIA GPUs from Turing on; the
-`linux-arm64` build has no Jetson Orin kernels), checks the archives'
-SHA-256 and unpacks them. A release brings its own Python, CUDA runtime and
+pinned in `engines.json` (CUDA 13.5, NVIDIA GPUs from Turing on), checks the
+archives' SHA-256 and unpacks them. A release brings its own Python, CUDA runtime and
 server (`server/strata_server.py`), which llmctl runs. Elsewhere:
 `llmctl config strata-bin /path/to/release/server/strata_server.py`
 (`$LLM_RUNNER_STRATA_BIN`).
@@ -415,6 +414,22 @@ The first start of a Qwen4 GGUF prepares it into `strata-cache` (default
 `.strata-prepared` in the models dir): a trunk and a repacked copy of the
 experts, about the size of the GGUF, in under a minute. See
 [Qwen4 on Strata](#qwen4-on-strata).
+
+**On a Jetson** (AGX Orin, JetPack 6) the release doesn't run: it needs CUDA
+13, and JetPack 6's driver has 12.x. Build the engine there from the same
+release instead (about 15 minutes on an AGX Orin):
+
+```bash
+scripts/build-strata-jetson.sh            # builds in ~/strata, sets strata-bin
+```
+
+It builds the release's tag as JetBrains' release build does (Qwen4's
+`q4_lite` shape), with the Jetson's CUDA toolkit for its GPU and CPU, then
+puts the engine beside the release's own Python and server. `llmctl setup`
+counts it as the tested release. On a Jetson `run --backend strata` keeps the
+whole KV cache resident (`--kv-resident 0`): Strata sizes itself like a
+graphics card and would stream all but the newest 16k tokens, which with
+memory shared with the CPU only costs time.
 
 ## Models
 
@@ -1057,7 +1072,18 @@ the same GGUF, MTP drafter and a 4.7 GB expert cache:
 | 128k | 10.9k t/s | 377 t/s | 2.7k t/s | 128 t/s |
 | 230–245k | 10.1k t/s | 327 t/s | 2.5k t/s | 95 t/s |
 
-22.7 GB of GPU memory at most, against 23.7 GB; all 10,240 experts fit on
+On an AGX Orin (64 GB, JetPack 6.2, engine built as above), against
+llama.cpp b12977 with its MTP drafter, both at 256k context:
+
+| prompt | Strata read | Strata write | llama.cpp read | llama.cpp write |
+|---|---|---|---|---|
+| 16k | 919 t/s | 47–58 t/s | 641 t/s | 46–48 t/s |
+| 64k | 911 t/s | 47–54 t/s | 624 t/s | 41–42 t/s |
+| 128k | 872 t/s | 46–52 t/s | 598 t/s | 38–39 t/s |
+
+About 50 GB of the Orin's memory in use either way (with its other models).
+
+On the RTX 4090: 22.7 GB of GPU memory at most, against 23.7 GB; all 10,240 experts fit on
 the GPU at 256k. At 384k context (`--ctx-size 393216`) 4% of them don't:
 360k tokens are read at 9.3k t/s and written at about 260 t/s. Streaming the
 KV cache (`-X "--kv-resident 16384 --kv-early-pf on"`) fits every expert

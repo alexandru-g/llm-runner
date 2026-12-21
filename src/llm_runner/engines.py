@@ -214,11 +214,19 @@ def _release_status(backend: str) -> Status:
         return Status(backend, "missing", tested=tested, note=f"llmctl setup {backend}")
     version = backends.strata_version(server)
     build = pin.get("build")
-    state = "ok" if version and build and f"({build})" in version else "differs"
+    # a build of the release's source made here (scripts/build-strata-jetson.sh) is "<build>-sm87"
+    own = bool(version and build and f"({build}-" in version)
+    state = "ok" if version and build and (f"({build})" in version or own) else "differs"
     where = str(backends.strata_root(server))
-    note = "" if state == "ok" else (f"tested: {pin.get('tag')}; llmctl setup {backend} --upgrade"
-                                     if version else "version unknown")
+    note = ("built here from the tested release" if own else "" if state == "ok" else
+            _strata_differs_note(backend, pin) if version else "version unknown")
     return Status(backend, state, version, tested, where, note)
+
+
+def _strata_differs_note(backend: str, pin: dict) -> str:
+    if backends.is_jetson():
+        return f"tested: {pin.get('tag')}; build it: scripts/build-strata-jetson.sh"
+    return f"tested: {pin.get('tag')}; llmctl setup {backend} --upgrade"
 
 
 def plan_release(backend: str, *, upgrade: bool = False, find_links: Path | None = None,
@@ -228,6 +236,11 @@ def plan_release(backend: str, *, upgrade: bool = False, find_links: Path | None
     pin = pin_for(backend)
     if not pin or pin.get("kind") != "release":
         raise SetupError(f"{backend} has no release in engines.json")
+    if backends.is_jetson():
+        # The release's arm64 build needs CUDA 13 (JetPack 6's driver has 12.x) and has no Orin (sm_87) code.
+        raise SetupError(f"{pin['repo']}'s {backend} release doesn't run on a Jetson (CUDA 13, no Orin "
+                         "build). Build it here from the same release: scripts/build-strata-jetson.sh "
+                         "in the llm-runner repo (about 15 minutes); it sets strata-bin.")
     plat = release_platform()
     assets = (pin.get("assets") or {}).get(plat or "")
     if not assets:

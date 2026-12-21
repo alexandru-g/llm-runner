@@ -471,6 +471,12 @@ def _strata_cmd(ctx: click.Context, server: str, model_path: Path, *, name: str,
         draft = backends.strata_drafter(model_path)
         if draft is not None:
             click.echo(f"Drafter: DFlash2 at {draft} (--no-draft to leave it out).")
+    if backends.is_jetson() and not any(a.split("=")[0] == "--kv-resident" for a in extra):
+        # Strata sizes itself like a graphics card with that much memory and keeps only the newest
+        # 16k tokens of KV cache resident; with memory shared with the CPU that streaming only costs
+        # (Orin, 128k: decode 25-35 against 46-52 t/s, prefill 517 against 872).
+        extra = ["--kv-resident", "0", *extra]
+        click.echo("Jetson: the whole KV cache stays resident (-X \"--kv-resident N\" to stream it).")
     cache = registry.strata_cache()
     cache.mkdir(parents=True, exist_ok=True)
     if backends.strata_family(model_path) == "qwen4" and \

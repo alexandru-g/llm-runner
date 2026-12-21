@@ -7,6 +7,22 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.47.4] - 2026-12-21
+
+### Added
+
+- Strata on a Jetson: `scripts/build-strata-jetson.sh` builds the pinned
+  release's engine with the Jetson's CUDA 12 toolkit for its GPU and CPU and
+  makes it llmctl's strata (JetBrains' arm64 build needs CUDA 13 and has no
+  Orin code). `llmctl setup` counts such a build of the tested release as it;
+  `setup strata` on a Jetson points to the script instead of downloading.
+
+### Changed
+
+- On a Jetson, `run --backend strata` keeps the whole KV cache resident
+  (`--kv-resident 0`; `-X "--kv-resident N"` overrides). On an AGX Orin at
+  128k this took decoding from 25–35 to 46–52 tokens/s.
+
 ## [1.47.3] - 2026-12-21
 
 ### Fixed
