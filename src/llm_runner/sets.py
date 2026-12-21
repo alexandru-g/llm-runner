@@ -23,12 +23,27 @@ import json
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Free memory a node keeps after a placement (MiB): a start never fills it to the byte.
 MARGIN_MIB = 512
+# The registry's loop (Gateway.run_sets_loop): a pass every LOOP_EVERY seconds,
+# none in the first WARM_UP after the registry starts (until every node has
+# sent a heartbeat). A node gone less than GRACE (a gateway restart in a
+# deploy) keeps its roles; a node back less than SETTLE doesn't get them back
+# yet (no flapping through a reboot); a start that failed on a node isn't tried
+# there again for RETRY_AFTER.
+LOOP_EVERY = 15.0
+WARM_UP = 30.0
+GRACE = 120.0
+SETTLE = 300.0
+RETRY_AFTER = 300.0
+# `llmctl node drain`: how long the other nodes get to take a drained node's
+# roles before it stops its set models anyway.
+DRAIN_WITHIN = 120.0
 
 # What a node calls on itself for the registry (gateway.py).
 NODE_PATH = "/node/v1/roles/"
@@ -111,9 +126,10 @@ class Serving:
                 sets.append(set_name)
             self._save(launches)
 
-    def release(self, role: str, set_name: str) -> list[str]:
+    def release(self, role: str, set_name: str, *, manual_too: bool = False) -> list[str]:
         """``set_name`` lets ``role`` go on every launch. Returns the launches
-        that now serve nothing and were started by a set: they can stop."""
+        that now serve nothing and were started by a set (``manual_too``: or
+        by hand, on a drained node): they can stop."""
         with self._lock:
             launches = self.load()
             freed = []
@@ -126,7 +142,7 @@ class Serving:
                     del entry["roles"][role]
                 if not entry["roles"]:
                     del launches[name]
-                    if not entry["manual"]:
+                    if manual_too or not entry["manual"]:
                         freed.append(name)
             self._save(launches)
             return freed
@@ -141,6 +157,38 @@ class Serving:
             return entry
 
 
+class Drain:
+    """``llmctl node drain``: this node takes no set models, and hands its own
+    to other nodes, stopping them itself after ``within`` seconds anyway.
+    ``drained.json``: ``{"since": epoch, "within": s, "reason": str|None}``."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def get(self) -> dict | None:
+        try:
+            d = _read(self.path)
+        except SetError:
+            return None
+        return d if d.get("since") is not None else None
+
+    def set(self, within: float, reason: str | None = None) -> dict:
+        d = {"since": time.time(), "within": float(within), "reason": reason}
+        _write(self.path, d)
+        return d
+
+    def clear(self) -> bool:
+        try:
+            self.path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+
+    def overdue(self, now: float | None = None) -> bool:
+        d = self.get()
+        return d is not None and (now or time.time()) - d["since"] >= d.get("within", 0)
+
+
 def sets_of(entry: dict | None) -> list[str]:
     """The sets a launch serves (from its :class:`Serving` entry)."""
     return sorted({s for sets in (entry or {}).get("roles", {}).values() for s in sets})
@@ -152,6 +200,9 @@ class Store:
     """The registry's sets and roles: ``{"roles": {role: {"pins": [{"node",
     "pin"}]}}, "sets": {set: {"roles": [...], "active": bool, "off": [...]}}}``.
     ``off``: roles held off in that set (a person stopped them) until the next
+    ``set start``. ``aside``: ``{role: [node]}``, nodes where a person stopped
+    the role's model (`llmctl stop`, gpuq's standby standing aside): the role
+    isn't started there again until its pin is started there by someone, or
     ``set start``."""
 
     def __init__(self, path: Path):
@@ -166,7 +217,9 @@ class Store:
                                         for p in v.get("pins", [])]}
                           for r, v in roles.items()},
                 "sets": {s: {"roles": list(v.get("roles", [])), "active": bool(v.get("active")),
-                             "off": list(v.get("off", []))} for s, v in sets.items()}}
+                             "off": list(v.get("off", []))} for s, v in sets.items()},
+                "aside": {r: list(n) for r, n in (data.get("aside") or {}).items()
+                          if isinstance(n, list)}}
 
     def save(self, data: dict) -> None:
         _write(self.path, data)
@@ -254,6 +307,8 @@ def apply_op(data: dict, req: dict) -> str:
     if op == "start":
         name = a_set()
         sets[name]["active"], sets[name]["off"] = True, []
+        for r in sets[name]["roles"]:
+            data.setdefault("aside", {}).pop(r, None)
         return f"Started set {name}."
     if op == "stop":
         name = a_set()
@@ -264,6 +319,15 @@ def apply_op(data: dict, req: dict) -> str:
         names = [check_name(r, "Role") for r in req.get("roles") or []]
         sets[name]["off"] += [r for r in names if r not in sets[name]["off"]]
         return f"Set {name}: {', '.join(names)} held off until `llmctl set start {name}`."
+    if op == "aside":
+        node = check_name(req.get("node"), "Node")
+        names = [r for r in req.get("roles") or [] if r in roles]
+        for r in names:
+            nodes = data.setdefault("aside", {}).setdefault(r, [])
+            if node not in nodes:
+                nodes.append(node)
+        return f"{', '.join(names) or 'Nothing'} won't start on {node} again until " \
+            "`llmctl set start`."
     raise SetError(f"Unknown operation {op!r}.")
 
 
@@ -306,6 +370,33 @@ class Plan:
     actions: list[Action] = field(default_factory=list)
     met: dict[str, Copy] = field(default_factory=dict)
     unplaced: dict[str, str] = field(default_factory=dict)   # role -> why, in words
+    waiting: dict[str, str] = field(default_factory=dict)    # role -> what for, in words
+
+
+@dataclass
+class Memory:
+    """What the registry's loop keeps between passes: since when each node is
+    in the cluster, when each was last seen, where each role last ran, and
+    the starts that failed."""
+    started: float = field(default_factory=time.monotonic)
+    present_since: dict[str, float] = field(default_factory=dict)
+    last_present: dict[str, float] = field(default_factory=dict)
+    home: dict[str, str] = field(default_factory=dict)
+    failed: dict[tuple[str, str], float] = field(default_factory=dict)
+    said: dict[str, str] = field(default_factory=dict)
+
+    def see(self, nodes: list[dict], now: float) -> None:
+        live = {n["node"] for n in nodes}
+        for n in live:
+            self.present_since.setdefault(n, now)
+            self.last_present[n] = now
+        for n in list(self.present_since):
+            if n not in live:
+                del self.present_since[n]
+
+    def remember(self, plan: Plan) -> None:
+        for role, copy in plan.met.items():
+            self.home[role] = copy.node
 
 
 def _gib(mib: float) -> str:
@@ -328,34 +419,116 @@ def copies(nodes: list[dict]) -> list[Copy]:
 _UP = ("ready", "loading", "starting", "evaluating", "restarting", "unknown")
 
 
-def plan(data: dict, nodes: list[dict]) -> Plan:
-    """Where each wanted role runs, and what to start or take over for it.
+def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
+         now: float | None = None) -> Plan:
+    """Where each wanted role runs, and what to start, take over or let go.
 
     A role is met by a launch on a live node that serves it, or that runs one
     of its pins (taken over: *adopt*). The rest go biggest first, each to the
     first node by priority that has its pin and room for it. Nothing is ever
-    stopped to make room."""
+    stopped to make room.
+
+    With ``memory`` (the registry's loop) it also waits for a node gone less
+    than GRACE before moving its roles, moves a role back to a better node
+    that has been back SETTLE (starting it there, or taking over its pin
+    running there), and lets go of the worse copies of a role once the best
+    one is ready. Without it (`set start`) it only starts and takes over."""
     out = Plan()
+    now = time.monotonic() if now is None else now
     want = wanted(data)
+    aside = data.get("aside") or {}
     live = sorted(nodes, key=lambda n: (int(n.get("priority", 0)), n["node"]))
+    by_node = {n["node"]: n for n in live}
+    drained = {n["node"] for n in live if n.get("drained")}
     every = [c for c in copies(live) if c.status in _UP]
-    todo = []
+    reserved: dict[str, float] = {}
+
+    def tried(role: str, node: str) -> bool:
+        t = memory.failed.get((role, node)) if memory else None
+        return t is not None and now - t < RETRY_AFTER
+
+    def room(role: str, n: dict, pin_name: str, why: list[str]) -> dict | None:
+        """The pin, if ``role`` can start on node ``n`` now; else None, and why."""
+        node = n["node"]
+        pin = _pin_of(n, pin_name)
+        if node in drained:
+            why.append(f"{node} is drained")
+            return None
+        if not pin:
+            why.append(f"{node} has no pin {pin_name}")
+            return None
+        if node in aside.get(role, []):
+            why.append(f"{node}: stopped there by hand")
+            return None
+        if tried(role, node):
+            why.append(f"{node}: the last start failed")
+            return None
+        if any(c.node == node and c.launch == pin["model"] for c in every):
+            why.append(f"{node} runs {pin['model']} with other settings")
+            return None
+        need = (pin.get("vram_mib") or 0) + MARGIN_MIB
+        free = (n.get("capacity") or {}).get("free_mib")
+        if free is not None:
+            free -= reserved.get(node, 0)
+            if free < need:
+                why.append(f"{node} has {_gib(max(free, 0))} free, needs {_gib(need)}")
+                return None
+        reserved[node] = reserved.get(node, 0) + need
+        return pin
+
+    todo: list[str] = []
+    back: list[tuple] = []          # roles that may move back, once the rest are placed
     for role, sets in want.items():
         pins = {p["node"]: p["pin"] for p in data["roles"][role]["pins"]}
-        serving = [c for c in every if role in c.roles]
-        running = [c for c in every if c.pin is not None and pins.get(c.node) == c.pin]
-        found = sorted(serving or running, key=lambda c: (c.status != "ready", c.priority))
-        if not found:
+        serving = sorted((c for c in every if role in c.roles),
+                         key=lambda c: (c.priority, c.node))
+        # Copies on a drained node are on their way out: let go once another is ready.
+        leaving = [c for c in serving if c.node in drained]
+        serving = [c for c in serving if c.node not in drained]
+        running = sorted((c for c in every if role not in c.roles and c.pin is not None
+                          and c.node not in drained and pins.get(c.node) == c.pin),
+                         key=lambda c: (c.priority, c.node))
+        if leaving:
+            ready = [c for c in serving if c.status == "ready"]
+            if ready:
+                out.actions += [Action("release", c.node, role, c.roles[role],
+                                       launch=c.launch, pin=c.pin) for c in leaving]
+            elif not serving and not running:
+                out.met[role] = leaving[0]
+                todo.append(role)
+                continue
+        if not serving:
+            if running:
+                best = running[0]
+                out.met[role] = best
+                out.actions.append(Action("adopt", best.node, role, list(sets),
+                                          launch=best.launch, pin=best.pin))
+                continue
+            home = memory.home.get(role) if memory else None
+            if home and home not in by_node and \
+                    now - memory.last_present.get(home, float("-inf")) < GRACE:
+                gone = now - memory.last_present[home]
+                out.waiting[role] = f"waiting for {home} to come back (gone {gone:.0f} s)"
+                continue
             todo.append(role)
             continue
-        best = found[0]
-        out.met[role] = best
+        ready = [c for c in serving if c.status == "ready"]
+        best = serving[0]
+        out.met[role] = ready[0] if ready else best
         missing = [s for s in sets if s not in best.roles.get(role, [])]
         if missing:
             out.actions.append(Action("adopt", best.node, role, missing, launch=best.launch,
                                       pin=best.pin))
-    by_node = {n["node"]: n for n in live}
-    reserved: dict[str, float] = {}
+        if memory is None:
+            continue
+        if len(serving) > 1:
+            if best.status == "ready":
+                out.met[role] = best
+                for c in serving[1:]:
+                    out.actions.append(Action("release", c.node, role, c.roles[role],
+                                              launch=c.launch, pin=c.pin))
+            continue                            # a move is under way
+        back.append((role, best, pins, running, sets))
 
     def size(role: str) -> int:
         sizes = [_pin_of(by_node.get(p["node"]), p["pin"]).get("vram_mib") or 0
@@ -364,35 +537,37 @@ def plan(data: dict, nodes: list[dict]) -> Plan:
 
     for role in sorted(todo, key=lambda r: (-size(r), r)):
         pins = {p["node"]: p["pin"] for p in data["roles"][role]["pins"]}
-        why = []
+        why: list[str] = []
+        for n in live:
+            if n["node"] not in pins:
+                continue
+            pin = room(role, n, pins[n["node"]], why)
+            if pin:
+                out.actions.append(Action("start", n["node"], role, list(want[role]),
+                                          pin=pins[n["node"]], launch=pin["model"]))
+                break
+        else:
+            why += [f"{nd} is not in the cluster" for nd in pins if nd not in by_node]
+            out.unplaced[role] = "; ".join(why) or "no node has a pin for it"
+    # Back to a better node (its pin running there, or room to start it), after
+    # the roles that run nowhere: they come first to free memory.
+    for role, best, pins, running, sets in back:
         for n in live:
             node = n["node"]
-            if node not in pins:
+            if int(n.get("priority", 0)) >= best.priority or node not in pins:
                 continue
-            pin = _pin_of(n, pins[node])
-            if not pin:
-                why.append(f"{node} has no pin {pins[node]}")
+            there = next((c for c in running if c.node == node), None)
+            if there is not None:
+                out.actions.append(Action("adopt", node, role, list(sets), launch=there.launch,
+                                          pin=there.pin))
+                break
+            if now - memory.present_since.get(node, now) < SETTLE:
                 continue
-            other = next((c for c in every if c.node == node and c.launch == pin["model"]), None)
-            if other is not None:
-                why.append(f"{node} runs {pin['model']} with other settings")
-                continue
-            need = (pin.get("vram_mib") or 0) + MARGIN_MIB
-            cap = n.get("capacity") or {}
-            free = cap.get("free_mib")
-            if free is not None:
-                free -= reserved.get(node, 0)
-                if free < need:
-                    why.append(f"{node} has {_gib(max(free, 0))} free, needs {_gib(need)}")
-                    continue
-            reserved[node] = reserved.get(node, 0) + need
-            out.actions.append(Action("start", node, role, list(want[role]), pin=pins[node],
-                                      launch=pin["model"]))
-            break
-        else:
-            gone = [nd for nd in pins if nd not in by_node]
-            why += [f"{nd} is not in the cluster" for nd in gone]
-            out.unplaced[role] = "; ".join(why) or "no node has a pin for it"
+            pin = room(role, n, pins[node], [])
+            if pin:
+                out.actions.append(Action("start", node, role, list(sets), pin=pins[node],
+                                          launch=pin["model"]))
+                break
     return out
 
 

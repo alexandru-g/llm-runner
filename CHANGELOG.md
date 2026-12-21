@@ -7,6 +7,25 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.0] - 2026-12-21
+
+### Added
+
+- Sets keep running: the registry checks the running sets every 15 seconds.
+  A node gone 2 minutes has its roles started elsewhere; a role goes back to
+  a better node once it has been back 5 minutes with room (at once if its
+  pin runs there again), and the old copy is let go when the new one is
+  ready; duplicates after a network blip keep the better node's. A model of a
+  set stopped by hand, or away from a terminal (a GPU queue standing it
+  aside), moves its role elsewhere and doesn't get it back on that node until
+  its pin starts there again or `set start`. The registry's `llmctl events`
+  shows each move as `role:NAME`.
+- `llmctl node drain` takes a machine out of the sets, e.g. to lend its GPU to
+  other work: its set models are handed to other nodes (started there, and
+  let go here once ready), and whatever still serves a set after 2 minutes
+  (`--within`, or `--now`) is stopped anyway. `llmctl node undrain` brings the
+  roles back. `llmctl node`, `llmctl registry` and `llmctl set show` show it.
+
 ## [1.48.0] - 2026-12-21
 
 ### Added

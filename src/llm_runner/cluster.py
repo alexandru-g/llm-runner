@@ -696,11 +696,13 @@ class NodeRecord:
     instance: str | None = None     # the node's gateway process; see heartbeat()
     pins: list = field(default_factory=list)     # its pins, for sets (1.48)
     capacity: dict | None = None    # its free memory, for sets (1.48)
+    drained: dict | None = None     # `llmctl node drain` (1.49)
 
     def public(self, now: float) -> dict:
         return {"node": self.name, "url": self.url, "priority": self.priority,
                 "version": self.version, "age": round(now - self.last_seen, 1),
-                "models": self.models, "pins": self.pins, "capacity": self.capacity}
+                "models": self.models, "pins": self.pins, "capacity": self.capacity,
+                "drained": self.drained}
 
 
 class RegistryTable:
@@ -751,7 +753,9 @@ class RegistryTable:
             capacity = payload.get("capacity")
             self._nodes[name] = NodeRecord(name, url, priority, node_version, models, now,
                                            instance, pins if isinstance(pins, list) else [],
-                                           capacity if isinstance(capacity, dict) else None)
+                                           capacity if isinstance(capacity, dict) else None,
+                                           payload.get("drained") if isinstance(
+                                               payload.get("drained"), dict) else None)
             others = [r.public(now) for r in self._nodes.values() if r.name != name]
             versions = {r.name: r.version for r in self._nodes.values()}
         warnings = []

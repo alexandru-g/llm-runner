@@ -1,7 +1,7 @@
 # Sets: models that run together, across the cluster
 
-Status: the first part is built (definitions, placement on `set start`, the
-stop prompt); the loop isn't yet. Decisions (Alex, 2026-12-21):
+Status: built (1.48.0: definitions, placement on `set start`, the stop
+prompt; the loop after it). Decisions (Alex, 2026-12-21):
 
 - A set spans the cluster, not one node.
 - The registry's gateway (lab) runs the loop that keeps sets running.
@@ -118,9 +118,6 @@ aio serves chat for sets notes, research.
   4. cancel
 ```
 
-Until the loop is built, option 1 means the role runs elsewhere at the next
-`llmctl set start`; with the loop, at once.
-
 **Without a terminal** nobody can answer, so it takes option 1. That's what
 lets gpuq's standby work unchanged: when the standby `aio` stands aside for a
 job, chat moves to the Orin. When gpuq brings `aio` back, the loop adopts it
@@ -149,11 +146,43 @@ Every 15 seconds the registry runs placement. It also:
 - **Removes duplicates.** Two copies of a role (a node came back from a network
   blip, or restored its launches after a reboot): keep the better node's,
   release the other the same way.
-- **Says what it did.** Every start, move and release is an `llmctl events`
-  entry (`set notes: chat ws→orin, ws gone 2m`), and shows in Grafana later.
+- **Doesn't hammer a failing node.** A start that failed on a node isn't tried
+  there for 5 minutes; a role that fits nowhere is tried every pass, and said
+  once until its reason changes.
+- **Says what it did.** Every start, take-over, let-go, wait and failure is an
+  `llmctl events` entry on the registry, as `role:NAME` (`set_start`,
+  `set_adopt`, `set_release`, `set_waiting`, `set_unplaced`, `…_failed`), and a
+  `sets` line in its log. A Grafana panel is still to do.
 
 If lab is down, sets keep running where they are, but nothing moves. That's
 the same as the registry itself today.
+
+## Draining a node
+
+`llmctl node drain [--within S | --now] [--reason TEXT]` on a machine takes it
+out of the sets for a while, e.g. while a GPU queue lends its GPU to other
+work, without stopping the sets. `llmctl node undrain` ends it.
+
+- The flag is a file in the node's state dir (`drained.json`), so it lasts
+  through a reboot or a registry restart, and goes out with every heartbeat.
+  The node's gateway tells the registry as soon as it changes, and the loop
+  makes a pass at once.
+- Placement treats a drained node as unavailable: no starts, no take-overs,
+  no moving back.
+- Its set models are handed over the way roles move back: each role starts
+  on another node (or its pin running there is taken over), and the copy on
+  the drained node is let go once that one is ready, after its open
+  requests. On a drained node a model started by hand is stopped too:
+  freeing the node is the point.
+- After `--within` seconds (default 120) the node's own gateway stops
+  whatever still serves a set, even with nowhere else to go (the set shows
+  degraded, and it's in the node's `llmctl events`). This doesn't need the
+  registry. `--now` stops them from the command itself.
+- Models outside sets, and the gateway, keep running.
+- After `undrain` the node has been in the cluster all along, so roles move
+  back at the next pass, when there's room (no settling time).
+- A role that runs nowhere is placed before any role moves back, so a move
+  back never takes the memory a missing role needs.
 
 ## What `ps` and the gateway show
 

@@ -47,7 +47,7 @@ def test_serving_add_release_forget(tmp_path):
 # -------------------------------------------------------------------- store --
 
 def _data():
-    return {"roles": {}, "sets": {}}
+    return {"roles": {}, "sets": {}, "aside": {}}
 
 
 def test_ops_check_what_they_are_given():
@@ -79,7 +79,7 @@ def test_ops_check_what_they_are_given():
 
 def test_store_round_trip(tmp_path):
     st = sm.Store(tmp_path / "sets.json")
-    assert st.load() == {"roles": {}, "sets": {}}
+    assert st.load() == {"roles": {}, "sets": {}, "aside": {}}
     d = st.load()
     sm.apply_op(d, {"op": "role-put", "role": "chat", "pins": ["ws:aio"]})
     sm.apply_op(d, {"op": "set-new", "set": "notes", "roles": ["chat"]})
@@ -449,7 +449,8 @@ class _Q:
         return type("A", (), {"ask": lambda _: self.answer})()
 
 
-@pytest.mark.parametrize("answer,ops", [("here", []),
+@pytest.mark.parametrize("answer,ops", [("here", [{"op": "aside", "node": "here",
+                                                  "roles": ["chat"]}]),
                                         ("off", [{"op": "off", "set": "notes", "roles": ["chat"]},
                                                  {"op": "off", "set": "research",
                                                   "roles": ["chat"]}]),
@@ -460,6 +461,8 @@ def test_stop_in_a_terminal_asks(monkeypatch, answer, ops):
     serving.add("qwen4-aio", "chat", "notes")
     serving.add("qwen4-aio", "chat", "research")
     calls = []
+    from llm_runner import config as config_mod
+    config_mod.update(node_name="here")
     monkeypatch.setattr(cli, "_interactive", lambda: True)
     monkeypatch.setattr(cli, "_questionary", lambda: _Q(answer))
     monkeypatch.setattr(cli, "_sets_call", lambda req, timeout=30: calls.append(req) or {})
@@ -541,3 +544,254 @@ def test_pins_report_for_the_heartbeat(tmp_path, monkeypatch):
          "launch": None},
         {"name": "gone", "model": "z", "backend": "llama", "vram_mib": None, "group": "",
          "launch": None}]
+
+
+# --------------------------------------------------------------------- loop --
+
+def _mem(now=1000.0, **present):
+    """A loop that has run a while, each node in ``present`` there since that long ago."""
+    m = sm.Memory(started=0.0)
+    for node, ago in present.items():
+        m.present_since[node], m.last_present[node] = now - ago, now
+    return m
+
+
+def test_a_lost_node_keeps_its_roles_for_a_while():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    orin = _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)})
+    m = _mem(orin=1000)
+    m.home["chat"], m.last_present["ws"] = "ws", 1000 - 60
+    p = sm.plan(d, [orin], m, 1000)
+    assert p.actions == [] and "waiting for ws to come back (gone 60 s)" in p.waiting["chat"]
+    p = sm.plan(d, [orin], m, 1000 + sm.GRACE)
+    assert [(a.kind, a.node) for a in p.actions] == [("start", "orin")]
+    assert sm.plan(d, [orin], None, 1000).actions[0].node == "orin"     # `set start`: at once
+
+
+def test_a_role_moves_back_once_the_better_node_has_settled():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    nodes = [_n("ws", 0, 24000, {"aio": ("qwen4-aio", 22000)}),
+             _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)},
+                models=[_m("qwen4-s", roles={"chat": ["notes"]})])]
+    assert sm.plan(d, nodes, _mem(ws=60, orin=1000), 1000).actions == []
+    p = sm.plan(d, nodes, _mem(ws=sm.SETTLE, orin=1000), 1000)
+    assert [(a.kind, a.node, a.pin) for a in p.actions] == [("start", "ws", "aio")]
+    assert sm.plan(d, nodes, None, 1000).actions == []                  # `set start` doesn't
+    nodes[0]["capacity"]["free_mib"] = 8000                             # no room: stays put
+    assert sm.plan(d, nodes, _mem(ws=sm.SETTLE, orin=1000), 1000).actions == []
+    # Its pin running there again (gpuq's standby came back): taken over at once.
+    nodes[0] = _n("ws", 0, 1000, {"aio": ("qwen4-aio", 22000)}, models=[_m("qwen4-aio")])
+    d["aside"] = {"chat": ["ws"]}
+    p = sm.plan(d, nodes, _mem(ws=10, orin=1000), 1000)
+    assert [(a.kind, a.node, a.launch) for a in p.actions] == [("adopt", "ws", "qwen4-aio")]
+
+
+def test_two_copies_keep_the_better_one_once_ready():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    nodes = [_n("ws", 0, 0, {}, models=[_m("qwen4-aio", "loading", {"chat": ["notes"]})]),
+             _n("orin", 1, 0, {}, models=[_m("qwen4-s", "ready", {"chat": ["notes"]})])]
+    m = _mem(ws=1000, orin=1000)
+    p = sm.plan(d, nodes, m, 1000)
+    assert p.actions == [] and p.met["chat"].node == "orin"             # ws still loading
+    nodes[0]["models"][0]["llmctl"]["status"] = "ready"
+    p = sm.plan(d, nodes, m, 1000)
+    assert [(a.kind, a.node, a.sets) for a in p.actions] == [("release", "orin", ["notes"])]
+
+
+def test_stopped_by_hand_or_failed_isnt_tried_again():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    nodes = [_n("ws", 0, 24000, {"aio": ("qwen4-aio", 22000)}),
+             _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)})]
+    d["aside"] = {"chat": ["ws"]}
+    p = sm.plan(d, nodes, _mem(ws=1000, orin=1000), 1000)
+    assert [(a.kind, a.node) for a in p.actions] == [("start", "orin")]
+    nodes[1]["models"] = [_m("qwen4-s", roles={"chat": ["notes"]})]
+    assert sm.plan(d, nodes, _mem(ws=1000, orin=1000), 1000).actions == []   # no move back
+    d["aside"], nodes[1]["models"] = {}, []
+    m = _mem(ws=1000, orin=1000)
+    m.failed[("chat", "ws")] = 1000 - 10
+    assert sm.plan(d, nodes, m, 1000).actions[0].node == "orin"
+    assert sm.plan(d, nodes, m, 1000 + sm.RETRY_AFTER).actions[0].node == "ws"
+    sm.apply_op(d, {"op": "aside", "node": "ws", "roles": ["chat"]})
+    assert d["aside"] == {"chat": ["ws"]}
+    sm.apply_op(d, {"op": "start", "set": "notes"})                       # clears it
+    assert d["aside"] == {}
+
+
+def _ready(node, launch):
+    return any(m["id"] == launch and m["llmctl"]["status"] == "ready"
+               for m in node.g.local_described())
+
+
+def test_the_loop_moves_a_role_off_a_lost_node_and_back(nodes):
+    lab, ws, orin = nodes["lab"].g, nodes["ws"], nodes["orin"]
+    _sets(nodes, op="role-put", role="chat", pins=["ws:aio", "orin:qs"])
+    _sets(nodes, op="set-new", set="notes", roles=["chat"])
+    _sets(nodes, op="start", set="notes")
+    m = sm.Memory(started=0.0)
+    assert lab.sets_tick(m, now=100) == []                     # all well: nothing to do
+    assert m.home == {"chat": "ws"}
+    # ws goes away (its model with it, as in a power cut).
+    lab.table.goodbye("ws")
+    ws._write([])
+    assert lab.sets_tick(m, now=150) == ["chat: waiting for ws to come back (gone 50 s)"]
+    assert lab.sets_tick(m, now=100 + sm.GRACE) == ["chat: started qs on orin"]
+    assert orin.running() == ["qwen4-s"]
+    # ws back, empty: chat goes back after it settles, then orin's copy goes.
+    ws.g.heartbeat_once()
+    assert lab.sets_tick(m, now=300) == []
+    assert lab.sets_tick(m, now=300 + sm.SETTLE) == ["chat: started aio on ws"]
+    assert _until(lambda: _ready(ws, "qwen4-aio"))
+    ws.g.heartbeat_once()
+    lines = lab.sets_tick(m, now=310 + sm.SETTLE)
+    assert lines == ["chat: let go of qwen4-s on orin, stopping it once its requests are done"]
+    assert _until(lambda: orin.running() == [])
+    events = (lab.local.state_file.parent / "events.jsonl").read_text()
+    assert '"set_start"' in events and '"set_release"' in events and '"set_waiting"' in events
+
+
+def test_the_loop_waits_at_first_and_without_active_sets(nodes):
+    lab = nodes["lab"].g
+    _sets(nodes, op="role-put", role="chat", pins=["ws:aio"])
+    _sets(nodes, op="set-new", set="notes", roles=["chat"])
+    m = sm.Memory(started=0.0)
+    assert lab.sets_tick(m, now=10) == [] and nodes["ws"].running() == []
+    with lab.sets_store.lock:                     # active, but the registry just started
+        d = lab.sets_store.load()
+        d["sets"]["notes"]["active"] = True
+        lab.sets_store.save(d)
+    assert lab.sets_tick(m, now=sm.WARM_UP - 1) == []
+    assert lab.sets_tick(m, now=sm.WARM_UP) == ["chat: started aio on ws"]
+
+
+def test_a_model_stood_aside_by_hand_runs_elsewhere_then_comes_back(nodes, monkeypatch):
+    from llm_runner import config as config_mod
+    lab, ws, orin = nodes["lab"].g, nodes["ws"], nodes["orin"]
+    _sets(nodes, op="role-put", role="chat", pins=["ws:aio", "orin:qs"])
+    _sets(nodes, op="set-new", set="notes", roles=["chat"])
+    _sets(nodes, op="start", set="notes")
+    # As gpuq's standby does: `llmctl stop` with no terminal, on ws.
+    config_mod.update(registry_url=f"http://127.0.0.1:{lab.port}", cluster_token=TOKEN,
+                      node_name="ws")
+    monkeypatch.setattr(cli, "_serving", lambda: ws.g.local.serving)
+    cli._let_sets_go("qwen4-aio", "stop")
+    ws._write([])
+    ws.g.heartbeat_once()
+    assert lab.sets_store.load()["aside"] == {"chat": ["ws"]}
+    m = sm.Memory(started=0.0)
+    assert lab.sets_tick(m, now=1000) == ["chat: started qs on orin"]
+    assert lab.sets_tick(m, now=1000 + sm.SETTLE * 2) == []          # not back while aside
+    # gpuq starts aio again: taken over, then orin's copy goes.
+    ws._write(["qwen4-aio"])
+    ws.g.heartbeat_once()
+    assert lab.sets_tick(m, now=3000) == ["chat: qwen4-aio on ws serves it"]
+    assert lab.sets_store.load()["aside"] == {}
+    assert _until(lambda: _ready(ws, "qwen4-aio"))
+    ws.g.heartbeat_once()
+    assert lab.sets_tick(m, now=3010)[0].startswith("chat: let go of qwen4-s on orin")
+    assert _until(lambda: orin.running() == [])
+
+
+# -------------------------------------------------------------------- drain --
+
+def test_drain_flag(tmp_path):
+    d = sm.Drain(tmp_path / "drained.json")
+    assert d.get() is None and not d.overdue() and d.clear() is False
+    d.set(120, "gpu work")
+    assert d.get()["reason"] == "gpu work" and not d.overdue()
+    assert d.overdue(time.time() + 121)
+    assert d.clear() and d.get() is None
+
+
+def test_a_drained_node_hands_its_roles_over():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]), ("embed", ["ws:bge"]))
+    ws = _n("ws", 0, 24000, {"aio": ("qwen4-aio", 22000), "bge": ("bge-m3", 1500)},
+            models=[_m("qwen4-aio", roles={"chat": ["notes"]}),
+                    _m("bge-m3", roles={"embed": ["notes"]})])
+    ws["drained"] = {"since": 1, "within": 120}
+    orin = _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)})
+    m = _mem(ws=1000, orin=1000)
+    p = sm.plan(d, [ws, orin], m, 1000)
+    # chat starts on orin; ws's copy stays until that one is ready. embed has nowhere.
+    assert [(a.kind, a.role, a.node) for a in p.actions] == [("start", "chat", "orin")]
+    assert p.unplaced == {"embed": "ws is drained"} and p.met["embed"].node == "ws"
+    orin["models"] = [_m("qwen4-s", "loading", {"chat": ["notes"]})]
+    assert sm.plan(d, [ws, orin], m, 1000).actions == []
+    orin["models"][0]["llmctl"]["status"] = "ready"
+    p = sm.plan(d, [ws, orin], m, 1000)
+    assert [(a.kind, a.role, a.node) for a in p.actions] == [("release", "chat", "ws")]
+    # Nothing new goes to a drained node, and nothing moves back to it.
+    ws["models"] = []
+    assert sm.plan(d, [ws, orin], m, 1000).actions == []
+    del ws["drained"]                                         # undrained: back at once
+    # embed, which runs nowhere, goes first; chat's move back no longer fits beside it.
+    assert [(a.kind, a.role, a.node) for a in sm.plan(d, [ws, orin], m, 1000).actions] == [
+        ("start", "embed", "ws")]
+
+
+def test_a_drained_node_takes_over_nothing():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    ws = _n("ws", 0, 0, {"aio": ("qwen4-aio", 22000)}, models=[_m("qwen4-aio")])
+    ws["drained"] = {"since": 1, "within": 120}
+    orin = _n("orin", 1, 0, {"qs": ("qwen4-s", 30000)}, models=[_m("qwen4-s")])
+    p = sm.plan(d, [ws, orin], _mem(ws=1000, orin=1000), 1000)
+    assert [(a.kind, a.node) for a in p.actions] == [("adopt", "orin")]
+
+
+def test_release_on_a_drained_node_stops_models_started_by_hand_too(tmp_path):
+    s = sm.Serving(tmp_path / "set-roles.json")
+    s.add("aio", "chat", "notes", manual=True)
+    assert s.release("chat", "notes", manual_too=True) == ["aio"]
+
+
+def test_draining_ws_moves_chat_to_orin_and_stops_ws_copy(nodes):
+    lab, ws, orin = nodes["lab"].g, nodes["ws"], nodes["orin"]
+    ws._write(["qwen4-aio"])                                  # started by hand, then taken over
+    ws.g.heartbeat_once()
+    _sets(nodes, op="role-put", role="chat", pins=["ws:aio", "orin:qs"])
+    _sets(nodes, op="set-new", set="notes", roles=["chat"])
+    _sets(nodes, op="start", set="notes")
+    ws.g.local.drain.set(120, "gpu work")
+    ws.g.heartbeat_once()
+    m = sm.Memory(started=0.0)
+    assert lab.sets_tick(m, now=1000) == ["chat: started qs on orin"]
+    assert _until(lambda: _ready(orin, "qwen4-s"))
+    orin.g.heartbeat_once()
+    assert lab.sets_tick(m, now=1010)[0].startswith("chat: let go of qwen4-aio on ws, stopping")
+    assert _until(lambda: ws.running() == [])
+    status, body = _call(ws.g, "/v1/chat/completions", {"model": "chat", "messages": []})
+    assert status == 200 and body["who"] == "orin"
+    assert lab.sets_tick(m, now=2000) == []                   # nothing goes back while drained
+    ws.g.local.drain.clear()
+    ws.g.heartbeat_once()
+    assert lab.sets_tick(m, now=2010) == ["chat: started aio on ws"]
+
+
+def test_past_the_deadline_the_node_stops_its_set_models_itself(nodes):
+    ws = nodes["ws"]
+    ws._write(["qwen4-aio", "other"])
+    ws.g.local.serving.add("qwen4-aio", "chat", "notes", manual=True)
+    ws.g.local.drain.set(120)
+    assert ws.g.enforce_drain() == []
+    ws.g.local.drain.set(0)
+    assert ws.g.enforce_drain() == ["qwen4-aio"]
+    assert ws.running() == ["other"] and ws.g.local.serving.load() == {}
+    assert '"by": "drain"' in (ws.dir / "events.jsonl").read_text()
+
+
+def test_node_drain_now_stops_set_models_here(monkeypatch):
+    cli._serving().add("qwen4-aio", "chat", "notes")
+    stopped = []
+    monkeypatch.setattr(proc, "find", lambda ident: None)
+    monkeypatch.setattr(proc, "stop", lambda ident, **kw: stopped.append(ident))
+    monkeypatch.setattr(cli, "_forget_down", lambda name: None)
+    out = CliRunner().invoke(cli.cli, ["node", "drain", "--now", "--reason", "gpu work"])
+    assert out.exit_code == 0, out.output
+    assert stopped == ["qwen4-aio"] and "is drained" in out.output
+    assert cli._drain().get()["within"] == 0
+    out = CliRunner().invoke(cli.cli, ["node"])
+    assert "Drained:   since" in out.output and "gpu work" in out.output
+    out = CliRunner().invoke(cli.cli, ["node", "undrain"])
+    assert "takes set models again" in out.output and cli._drain().get() is None
+    out = CliRunner().invoke(cli.cli, ["node", "drain"])
+    assert "sets place nothing here" in out.output and cli._drain().get()["within"] == 120

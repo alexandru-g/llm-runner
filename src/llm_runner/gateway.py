@@ -269,6 +269,8 @@ class LocalModels:
         self.holds_file = state_file.with_name("holds.json")
         # set-roles.json: which launches serve which sets' roles (llm_runner.sets).
         self.serving = sets_mod.Serving(state_file.with_name("set-roles.json"))
+        # drained.json: `llmctl node drain` (no set models here for now).
+        self.drain = sets_mod.Drain(state_file.with_name("drained.json"))
         self._holds_key: tuple[int, int] | None = None
         self._holds: dict = {}
         self._holds_lock = threading.Lock()
@@ -916,6 +918,8 @@ class Gateway:
         self.sets_store = sets_mod.Store(self.local.state_file.with_name("sets.json")) \
             if self.table is not None else None
         self._placing = threading.Lock()
+        self.sets_memory: sets_mod.Memory | None = None     # the loop's, once it runs
+        self.sets_wake = threading.Event()                  # a pass now (`node drain`)
         self._pins_cache: tuple[tuple, list[dict]] = ((), [])
         self.pins_report: Callable[[], list[dict]] = self._pins_report
         self.capacity: Callable[[], dict | None] = _capacity
@@ -1092,8 +1096,9 @@ class Gateway:
             return 200, {"launch": launch, "message": f"{launch} on {self.node} serves it"}
         if op == "release":
             freed = []
+            drained = self.local.drain.get() is not None
             for s in sets:
-                freed += serving.release(role, s)
+                freed += serving.release(role, s, manual_too=drained)
             for launch in freed:
                 threading.Thread(target=self._stop_after_requests, args=(launch,),
                                  daemon=True).start()
@@ -1149,6 +1154,9 @@ class Gateway:
         lines: list[str] = []
         gone: list[str] = []
         try:
+            if op == "pass":
+                self.sets_wake.set()
+                return 200, self.sets_view(store.load(), [])
             if op == "pin":
                 status, reply = self._to_node(self._node_row(str(req.get("node") or "")),
                                               "pin", req)
@@ -1185,32 +1193,135 @@ class Gateway:
             raise sets_mod.SetError(f"No node {name} in the cluster.")
         return node
 
-    def place(self, data: dict) -> list[str]:
-        """Start or take over what the active sets need (sets.plan)."""
+    def place(self, data: dict, memory: sets_mod.Memory | None = None,
+              now: float | None = None) -> list[str]:
+        """Start, take over or let go what the active sets need (sets.plan).
+        ``memory``: a pass of the loop (it also moves roles); None: `set start`."""
         lines = []
         with self._placing:
-            plan = sets_mod.plan(data, self.table.snapshot())
-            nodes = {n["node"]: n for n in self.table.snapshot()}
+            nodes = self.table.snapshot()
+            now = time.monotonic() if now is None else now
+            if memory is not None:
+                memory.see(nodes, now)
+            plan = sets_mod.plan(data, nodes, memory, now)
+            by_node = {n["node"]: n for n in nodes}
             for a in plan.actions:
                 body = {"role": a.role, "sets": a.sets, "pin": a.pin, "launch": a.launch}
-                status, reply = self._to_node(nodes[a.node], a.kind, body)
+                status, reply = self._to_node(by_node[a.node], a.kind, body)
                 if status == 200:
-                    lines.append(f"{a.role}: " + (f"started {a.pin} on {a.node}"
-                                                  if a.kind == "start" else
-                                                  f"{a.launch} on {a.node} serves it"))
-                    logs.emit(f"sets: {a.role} ({', '.join(a.sets)}): {a.kind} "
-                              f"{a.launch} on {a.node}", event="sets", action=a.kind,
-                              role=a.role, node=a.node, model=a.launch)
+                    what = (f"started {a.pin} on {a.node}" if a.kind == "start" else
+                            f"{a.launch} on {a.node} serves it" if a.kind == "adopt" else
+                            f"let go of {a.launch} on {a.node}"
+                            + (", stopping it once its requests are done"
+                               if reply.get("stopping") else ""))
+                    lines.append(f"{a.role}: {what}")
+                    self._set_event(a.role, a.kind, what, a.sets, node=a.node, model=a.launch)
+                    if a.kind == "adopt":
+                        self._clear_aside(a.role, a.node)
                 else:
-                    lines.append(f"{a.role}: {reply.get('error', {}).get('message', status)}")
-            for role, copy in plan.met.items():
-                if not any(a.role == role for a in plan.actions):
-                    lines.append(f"{role}: runs on {copy.node} ({copy.launch})")
-            for role, why in plan.unplaced.items():
-                lines.append(f"{role}: nowhere to run it: {why}")
-                logs.emit(f"sets: {role}: nowhere to run it: {why}", event="sets",
-                          level="warn", action="unplaced", role=role)
+                    msg = reply.get("error", {}).get("message", status)
+                    lines.append(f"{a.role}: {msg}")
+                    if memory is not None and a.kind == "start":
+                        memory.failed[(a.role, a.node)] = now
+                    self._set_event(a.role, f"{a.kind}_failed", str(msg), a.sets, node=a.node,
+                                    level="warn")
+            if memory is None:
+                for role, copy in plan.met.items():
+                    if not any(a.role == role for a in plan.actions):
+                        lines.append(f"{role}: runs on {copy.node} ({copy.launch})")
+            for role, why in [*plan.unplaced.items(), *plan.waiting.items()]:
+                text = why if role in plan.waiting else f"nowhere to run it: {why}"
+                lines.append(f"{role}: {text}")
+                # The loop says a role's trouble when it changes, not every pass.
+                if memory is None or memory.said.get(role) != text:
+                    self._set_event(role, "waiting" if role in plan.waiting else "unplaced",
+                                    text, level="warn")
+            if memory is not None:
+                for role in list(memory.said):
+                    if role not in plan.unplaced and role not in plan.waiting:
+                        del memory.said[role]
+                for role, why in plan.unplaced.items():
+                    memory.said[role] = f"nowhere to run it: {why}"
+                for role, why in plan.waiting.items():
+                    memory.said[role] = why
+                memory.remember(plan)
         return lines
+
+    def _set_event(self, role: str, event: str, detail: str, sets: list[str] | None = None,
+                   level: str = "info", **fields) -> None:
+        """A line in the registry's `llmctl events` (as role:NAME) and its log."""
+        proc.record_event(f"role:{role}", f"set_{event}", detail,
+                          state_dir=self.local.state_file.parent,
+                          sets=",".join(sets) if sets else None, **fields)
+        logs.emit(f"sets: {role}: {detail}", event="sets", level=level, action=event,
+                  role=role, **fields)
+
+    def _clear_aside(self, role: str, node: str) -> None:
+        with self.sets_store.lock:
+            data = self.sets_store.load()
+            nodes = data["aside"].get(role) or []
+            if node in nodes:
+                nodes.remove(node)
+                if not nodes:
+                    del data["aside"][role]
+                self.sets_store.save(data)
+
+    def sets_tick(self, memory: sets_mod.Memory, now: float | None = None) -> list[str]:
+        """One pass of the registry's loop: what the active sets need, placed."""
+        now = time.monotonic() if now is None else now
+        data = self.sets_store.load()
+        if now - memory.started < sets_mod.WARM_UP or not sets_mod.wanted(data):
+            memory.see(self.table.snapshot(), now)
+            return []
+        return self.place(data, memory, now)
+
+    def run_sets_loop(self, stop: threading.Event) -> None:
+        """The registry keeps the active sets running (docs/sets.md). A pass
+        every LOOP_EVERY seconds, or at once when woken (`op: pass`)."""
+        memory = self.sets_memory = sets_mod.Memory()
+        while not stop.is_set():
+            self.sets_wake.wait(sets_mod.LOOP_EVERY)
+            self.sets_wake.clear()
+            if stop.is_set():
+                break
+            try:
+                self.sets_tick(memory)
+            except Exception as e:      # noqa: BLE001 - a bad pass mustn't end the loop
+                logs.emit(f"sets: loop: {type(e).__name__}: {e}", event="sets", level="error")
+
+    def wake_registry(self) -> None:
+        """Ask the registry's loop for a pass now (this node was drained or
+        undrained): the hand-over starts in seconds, not at the next pass."""
+        try:
+            if self.own_registry():
+                self.sets_wake.set()
+            elif self.cluster is not None and self.cluster.registry_url:
+                self._post_registry(sets_mod.REGISTRY_PATH, {"op": "pass"}, timeout=4)
+        except (OSError, ValueError) as e:
+            logs.emit(f"sets: can't reach the registry: {e}", event="sets", level="warn")
+
+    def enforce_drain(self) -> list[str]:
+        """On a drained node past its deadline: stop every model that still
+        serves a set (the other nodes had their chance). Returns their names."""
+        if not self.local.drain.overdue():
+            return []
+        stopped = []
+        for launch, entry in self.local.serving.load().items():
+            self.local.serving.forget(launch)
+            code, out = self.llmctl("stop", launch)
+            stopped.append(launch)
+            self._drain_event(launch, entry, code, out)
+        if stopped:
+            self._refresh()
+        return stopped
+
+    def _drain_event(self, launch: str, entry: dict, code: int, out: str) -> None:
+        roles = ", ".join(sorted(entry["roles"]))
+        logs.emit(f"sets: drained: stopped {launch} ({roles})" if code == 0 else
+                  f"sets: drained: can't stop {launch}: {_tail(out)}", event="sets",
+                  level="info" if code == 0 else "warn", action="drain", model=launch)
+        proc.record_event(launch, "stopped", f"node drained; served {roles}", by="drain",
+                          state_dir=self.local.state_file.parent)
 
     def release(self, set_name: str, roles: list[str]) -> list[str]:
         """``set_name`` lets ``roles`` go on every node that serves them for it."""
@@ -1244,7 +1355,8 @@ class Gateway:
                 # For a registry behind a reverse proxy, which sees the proxy's address.
                 "lan": f"http://{lan_ip()}:{self.port}", "instance": self.instance,
                 "models": self.local_described(),
-                "pins": self.pins_report(), "capacity": self.capacity()}
+                "pins": self.pins_report(), "capacity": self.capacity(),
+                "drained": self.local.drain.get()}
 
     def _post_registry(self, path: str, payload: dict, timeout: float = 4) -> tuple[int, dict]:
         req = urllib.request.Request(
@@ -1318,15 +1430,22 @@ class Gateway:
 
     def run_heartbeats(self, stop: threading.Event) -> None:
         last_sent, last_mtime = 0.0, None
+        last_drain = _mtime(self.local.drain.path)
         while not stop.is_set():
-            try:
-                mtime = self.local.state_file.stat().st_mtime
-            except OSError:
-                mtime = None
-            if time.monotonic() - last_sent >= HEARTBEAT_EVERY or mtime != last_mtime:
+            mtime = _mtime(self.local.state_file)
+            drain = _mtime(self.local.drain.path)
+            if time.monotonic() - last_sent >= HEARTBEAT_EVERY or mtime != last_mtime \
+                    or drain != last_drain:
                 last_sent, last_mtime = time.monotonic(), mtime
                 self.heartbeat_once()
                 self.probe_nodes()
+                if drain != last_drain:
+                    last_drain = drain
+                    self.wake_registry()
+            try:
+                self.enforce_drain()
+            except Exception as e:      # noqa: BLE001 - never ends the heartbeats
+                logs.emit(f"sets: drain: {type(e).__name__}: {e}", event="sets", level="error")
             stop.wait(1.0)
 
     def goodbye(self) -> None:
@@ -1351,9 +1470,11 @@ class Gateway:
                 "last_heartbeat_age": None if age is None else round(age, 1),
                 "error": self.view.error, "warnings": self.view.warnings,
                 "node_url": self.view.node_url,
+                "drained": self.local.drain.get(),
                 "local_models": [d["id"] for d in self.local_described()],
                 "nodes": [{k: n[k] for k in ("node", "url", "priority", "version", "age")}
-                          | {"models": [m["id"] for m in n.get("models", [])]}
+                          | {"models": [m["id"] for m in n.get("models", [])],
+                             "drained": n.get("drained")}
                           for n in self.view.nodes()]}
 
 
@@ -2440,6 +2561,8 @@ def serve(port: int = DEFAULT_PORT, host: str = "0.0.0.0") -> None:
         logs.emit(f"cluster: {role}, reporting to {gw.cluster.registry_url or 'itself'}",
                   event="cluster")
         threading.Thread(target=gw.run_heartbeats, args=(stop,), daemon=True).start()
+        if gw.sets_store is not None:
+            threading.Thread(target=gw.run_sets_loop, args=(stop,), daemon=True).start()
     threading.Thread(target=gw.supervisor.run, args=(stop,), daemon=True).start()
 
     def _term(*_):

@@ -2185,15 +2185,37 @@ llmctl set stop notes
 - **Stopping.** `set stop` lets the set's roles go. A model stops once no
   running set needs it, after its open requests finish; one you started by
   hand keeps running.
+- **Keeping them running.** The registry checks the running sets every 15
+  seconds:
+  - a node that goes away keeps its roles for 2 minutes (a gateway restart
+    moves nothing), then they start elsewhere;
+  - a role on a worse node goes back to a better one once that node has been
+    back 5 minutes and has room, or at once if its pin runs there again. The
+    old copy is let go when the new one is ready, after its open requests;
+  - a role that fits nowhere is retried every pass; a start that failed on a
+    node isn't tried there again for 5 minutes;
+  - it waits 30 seconds after the registry itself starts.
+  Every start, take-over, let-go and wait is in the registry's `llmctl
+  events` (as `role:NAME`).
 - **Stopping a set's model by hand** (`llmctl stop` or `pause`) asks whether
-  to stop it here (`llmctl set start` then runs the role elsewhere), to hold
-  the role off in its sets until the next `set start`, or to stop the sets.
-  Away from a terminal it stops it here.
+  to stop it here (the sets run the role on another node, and not here again
+  until its pin is started here or `set start`), to hold the role off in its
+  sets until the next `set start`, or to stop the sets. Away from a terminal
+  it stops it here, so a script or a GPU queue standing a model aside just
+  moves the role, and gets it back when it starts the pin again.
+- **Draining a node.** `llmctl node drain` takes a machine out of the sets,
+  e.g. to free its GPU for other work: nothing is started there, and each of
+  its set models is handed over, started on another node (or taken over
+  where its pin runs) and let go here once the new copy is ready. Whatever
+  still serves a set there after 2 minutes (`--within`) is stopped anyway,
+  even with nowhere else to go; `--now` stops them at once. Models outside
+  sets keep running. `llmctl node undrain` lets the sets back, and roles
+  return at the registry's next pass if there's room. `llmctl node` and
+  `llmctl registry` show a drained node.
 - `llmctl ps` shows a SETS column on a machine whose models serve sets.
 - The registry keeps the sets (`sets.json` in its state directory) and starts
   models on the nodes through their gateways, with the cluster token; the
-  commands work from any node. Design and what comes next (moving roles off
-  a node that goes away, and back): [docs/sets.md](docs/sets.md).
+  commands work from any node. Design: [docs/sets.md](docs/sets.md).
 
 ### Control another machine: `--node`
 

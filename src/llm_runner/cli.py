@@ -5126,6 +5126,63 @@ def node(ctx: click.Context) -> None:
     click.echo(f"Advertise: {c.node_advertise or '(address the registry sees)'}")
     click.echo(f"Spill:     {'on' if c.spill else 'off'}  (calls to a busy model go to a free "
                "copy elsewhere)")
+    d = _drain().get()
+    click.echo("Drained:   " + (f"since {dt.datetime.fromtimestamp(d['since']):%Y-%m-%d %H:%M}"
+                                + (f" ({d['reason']})" if d.get("reason") else "")
+                                + "  (`llmctl node undrain`)" if d else "no"))
+
+
+def _drain() -> sets_mod.Drain:
+    return sets_mod.Drain(proc.STATE_FILE.with_name("drained.json"))
+
+
+@node.command("drain")
+@click.option("--within", type=click.FloatRange(min=0), default=sets_mod.DRAIN_WITHIN,
+              show_default=True, metavar="SECONDS",
+              help="How long other nodes get to take over this node's set models; then "
+                   "they're stopped here anyway.")
+@click.option("--now", is_flag=True, help="Stop this node's set models at once (--within 0).")
+@click.option("--reason", default=None, help="Shown in `llmctl node` and the registry.")
+@click.pass_context
+def node_drain(ctx: click.Context, within: float, now: bool, reason: str | None) -> None:
+    """Take this machine out of the sets, e.g. to free its GPU for other work.
+
+    Sets start nothing here until `llmctl node undrain`. The models here that
+    serve a set's role are handed over: the registry starts each role on
+    another node (or takes over its pin running there), and lets go of the
+    copy here once the new one is ready, after its open requests. Whatever
+    still serves a set here after --within is stopped anyway, even with
+    nowhere else to go (the set shows as degraded). Models outside sets, and
+    the gateway, keep running."""
+    within = 0.0 if now else within
+    _drain().set(within, reason)
+    serving = _serving().load()
+    name = config_mod.get_cluster().node_name
+    if within == 0:
+        for launch in serving:
+            _serving().forget(launch)
+            ctx.invoke(stop, identifier=launch, timeout=10.0)
+        click.echo(f"{name} is drained: sets place nothing here until `llmctl node undrain`.")
+        return
+    if serving:
+        click.echo(f"{name} is drained: {', '.join(serving)} move to other nodes; what's "
+                   f"still here in {within:.0f} s is stopped anyway.")
+    else:
+        click.echo(f"{name} is drained: sets place nothing here until `llmctl node undrain`.")
+    if not _gateway_record():
+        click.echo("note: the gateway isn't running here, so nothing is handed over or "
+                   "stopped on time (`llmctl gateway start`).", err=True)
+
+
+@node.command("undrain")
+def node_undrain() -> None:
+    """Let the sets use this machine again: roles that ran here come back
+    when there's room (at the registry's next pass, within seconds)."""
+    name = config_mod.get_cluster().node_name
+    if _drain().clear():
+        click.echo(f"{name} takes set models again.")
+    else:
+        click.echo(f"{name} wasn't drained.")
 
 
 @node.command("set")
@@ -5304,9 +5361,12 @@ def registry_status() -> None:
         click.echo("This machine is the registry.")
     click.echo(f"\n  {'NODE':<14} {'PRIO':<5} {'VERSION':<9} {'SEEN':<7} {'URL':<28} MODELS")
     rows = [{"node": status["node"] + " (here)", "priority": status["priority"],
+             "drained": status.get("drained"),
              "version": status["version"], "age": 0, "url": status.get("node_url") or "",
              "models": status["local_models"]}] + status["nodes"]
     for n in sorted(rows, key=lambda r: (r["priority"], r["node"])):
+        if n.get("drained"):
+            n = {**n, "node": n["node"] + " (drained)"}
         click.echo(f"  {n['node']:<14} {n['priority']:<5} {n['version']:<9} "
                    f"{str(n['age']) + 's':<7} {n['url']:<28} {', '.join(n['models']) or '-'}")
 
@@ -5356,12 +5416,13 @@ def _echo_lines(view: dict) -> None:
         click.echo(line)
 
 
-def _role_where(r: dict) -> str:
+def _role_where(r: dict, drained: set[str] = frozenset()) -> str:
     if r["off"]:
         return "held off"
     if r["node"] is None:
         return "not running"
-    return f"{r['node']} ({r['launch']}, {r['status']})"
+    return f"{r['node']} ({r['launch']}, {r['status']}" + \
+        (", drained: moving)" if r["node"] in drained else ")")
 
 
 def _print_sets(view: dict) -> None:
@@ -5420,7 +5481,10 @@ def set_show(name: str) -> None:
     if st is None:
         raise click.UsageError(f"No set {name}. `llmctl set ls` lists them.")
     click.echo(f"{name}: {st['state']}")
-    rows = [(r["role"], _role_where(r), ", ".join(f"{p['node']}:{p['pin']}" for p in r["pins"]))
+    drained = {n["node"] for n in view.get("nodes") or [] if n.get("drained")}
+    if drained:
+        click.echo(f"drained: {', '.join(sorted(drained))} (no set models there)")
+    rows = [(r["role"], _role_where(r, drained), ", ".join(f"{p['node']}:{p['pin']}" for p in r["pins"]))
             for r in st["roles"]]
     w0 = max(4, max(len(r[0]) for r in rows))
     w1 = max(5, max(len(r[1]) for r in rows))
@@ -5621,10 +5685,22 @@ def role_rm(role: str) -> None:
     _echo_lines(_sets_call({"op": "role-rm", "role": role}))
 
 
+def _stood_aside(roles: list[str]) -> None:
+    """Tell the registry the roles stopped here by hand: its loop runs them on
+    another node, and not here again until the pin is started here by someone
+    or `set start`. Best effort: the stop goes ahead without it."""
+    try:
+        _sets_call({"op": "aside", "node": config_mod.get_cluster().node_name,
+                    "roles": roles}, timeout=5)
+    except (click.ClickException, click.UsageError) as e:
+        click.echo(f"note: couldn't tell the registry ({e.message}); `llmctl set start` "
+                   "places the roles again.", err=True)
+
+
 def _let_sets_go(name: str, verb: str) -> None:
     """Before `stop` or `pause` of NAME: if it serves sets' roles, ask what's
-    meant. Away from a terminal: stop it here, and the sets run its roles
-    elsewhere at their next `set start`."""
+    meant. Away from a terminal (gpuq's standby standing aside): stop it here,
+    and the registry's loop runs its roles on another node."""
     serving = _serving()
     entry = serving.of(name)
     if not entry:
@@ -5634,13 +5710,13 @@ def _let_sets_go(name: str, verb: str) -> None:
     plural = "s" if len(sets) > 1 else ""
     desc = f"{name} serves {rl} for set{plural} {sl}."
     if not _interactive():
-        click.echo(f"{desc} It stops here; `llmctl set start` runs {rl} on another node.",
-                   err=True)
+        click.echo(f"{desc} It {verb}s here; the sets run {rl} on another node.", err=True)
         serving.forget(name)
+        _stood_aside(roles)
         return
     q = _questionary()
     choice = _asked(q.select(desc, choices=[
-        q.Choice(f"{verb} it here; `llmctl set start` runs {rl} on another node", "here"),
+        q.Choice(f"{verb} it here; the sets run {rl} on another node", "here"),
         q.Choice(f"{verb} it, and hold {rl} off in {sl} until `llmctl set start`", "off"),
         q.Choice(f"stop set{plural} {sl}", "sets"),
         q.Choice("cancel", "cancel")]))
@@ -5648,6 +5724,9 @@ def _let_sets_go(name: str, verb: str) -> None:
         raise click.Abort()
     # Forgotten first, so the registry letting the roles go doesn't stop it too.
     serving.forget(name)
+    if choice == "here":
+        _stood_aside(roles)
+        return
     try:
         for s in sets:
             if choice == "off":
