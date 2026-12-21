@@ -7,6 +7,15 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.1] - 2026-12-21
+
+### Fixed
+
+- `llmctl set start` right after a set's model was stopped by hand no longer
+  leaves the role degraded until the next check: when the registry, a
+  heartbeat behind, asks a node to take over a model that has just stopped,
+  the node starts the role's pin instead.
+
 ## [1.49.0] - 2026-12-21
 
 ### Added

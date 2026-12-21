@@ -1062,6 +1062,11 @@ class Gateway:
         take over a running launch, let a role go, or pin a launch."""
         role, sets = req.get("role"), [str(s) for s in req.get("sets") or []]
         serving = self.local.serving
+        if op == "adopt" and req.get("pin") and not any(
+                m.name == req.get("launch") for m in self.local.models()):
+            # The registry saw it running a moment ago (a heartbeat behind): it
+            # has just stopped, so start its pin instead.
+            op = "start"
         if op == "start":
             pin = str(req.get("pin") or "")
             found = next((p for p in self.pins_report() if p["name"] == pin), None)

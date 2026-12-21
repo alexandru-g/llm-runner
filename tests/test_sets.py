@@ -795,3 +795,16 @@ def test_node_drain_now_stops_set_models_here(monkeypatch):
     assert "takes set models again" in out.output and cli._drain().get() is None
     out = CliRunner().invoke(cli.cli, ["node", "drain"])
     assert "sets place nothing here" in out.output and cli._drain().get()["within"] == 120
+
+
+def test_taking_over_a_model_that_just_stopped_starts_its_pin(nodes):
+    ws = nodes["ws"]
+    status, reply = _call(ws.g, sm.NODE_PATH + "adopt",
+                          {"launch": "qwen4-aio", "pin": "aio", "role": "chat", "sets": ["notes"]},
+                          {"X-Llmctl-Token": TOKEN})
+    assert status == 200 and ws.calls == [("run", "aio")]
+    assert ws.g.local.serving.of("qwen4-aio") == {"roles": {"chat": ["notes"]}, "manual": False}
+    status, _ = _call(ws.g, sm.NODE_PATH + "adopt", {"launch": "gone", "role": "chat",
+                                                     "sets": ["notes"]},
+                      {"X-Llmctl-Token": TOKEN})
+    assert status == 404                                       # no pin to start instead
