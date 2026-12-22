@@ -38,7 +38,17 @@ Two different situations:
 **A project's normal runtime** (its service, pipeline, app or scheduled runs) only
 ever calls the gateway. It never starts, queues or stops models, and never uses
 gpuq. It relies on models the user keeps running:
-- Call them by group or id from `/v1/models` (not `dedicated` ones).
+- If the user runs an llmctl **set** for the project, call its **roles** as
+  `"model": "role:NAME"` (`role:chat`, `role:embed`, `role:ocr`, ...): whichever
+  machine serves the role now answers, and the cluster moves roles between
+  machines on its own. Ask the user for the role names (`llmctl set show NAME`
+  lists them; a model serving one has `llmctl.roles` in `/v1/models`). A role's
+  OCR or decision endpoint answers to the same name on its own API: `role:ocr`
+  on `/v1/ocr`, `role:decider` on `/v1/systemone`. `role:NAME` never falls back
+  to another model: while the role isn't running you get 404 `model_not_found`
+  (retry as the guide says). The bare role name works too, but when the role
+  isn't running it may reach any model with a label of that name.
+- Otherwise call them by group or id from `/v1/models` (not `dedicated` ones).
 - If the project needs a model that isn't kept running, or a different context or
   quant, ask the user to have it served. Say which model, the context, how many
   parallel requests and on which machine if it matters.

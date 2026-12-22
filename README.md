@@ -2177,7 +2177,9 @@ llmctl set stop notes
   says why (`ws has 3.9 GiB free, needs 22.6 GiB; orin has no pin qs`).
 - **Calling a role.** A model that serves a role answers to the role's name
   as one more group, from any node's gateway: clients ask for `chat`,
-  wherever it landed.
+  wherever it landed. `role:chat` reaches only the role (never a label or
+  prefix match, and 404 while it runs nowhere), and a role's OCR or decision
+  endpoint answers to it on `/v1/ocr` or `/v1/systemone`.
 - **Sharing.** Roles are cluster-wide and unique by name. Two sets that list
   `chat` share one running copy; a role that needs other settings is another
   role. A role's pin that already runs (started by hand, or for another set)

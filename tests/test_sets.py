@@ -330,6 +330,12 @@ def test_a_set_starts_where_it_fits_and_clients_call_the_role(nodes):
     # Started again: nothing new.
     reply = _sets(nodes, op="start", set="notes")
     assert "chat: runs on ws (qwen4-aio)" in reply["message"]
+    # Another set: said only for its own roles, and nothing for one not started.
+    reply = _sets(nodes, op="set-new", set="research", roles=["chat"])
+    assert not any("runs on" in m for m in reply["message"])
+    reply = _sets(nodes, op="start", set="research")
+    assert not any(m.startswith("embed:") for m in reply["message"])
+    assert "chat: qwen4-aio on ws serves it" in reply["message"]
     assert [c[0] for c in nodes["ws"].calls] == ["run"]
 
 
@@ -860,3 +866,60 @@ def test_taking_over_a_model_that_just_stopped_starts_its_pin(nodes):
                                                      "sets": ["notes"]},
                       {"X-Llmctl-Token": TOKEN})
     assert status == 404                                       # no pin to start instead
+
+
+# ------------------------------------------------------ calling a role --
+
+def _i(id, node, api="openai", roles=None, endpoint_roles=None, labels=(), prio=0):
+    from llm_runner.cluster import Instance
+    info = {"api": api, "status": "ready", "port": 1, "labels": list(labels),
+            "groups": [id, *(roles or {}), *(endpoint_roles or [])]}
+    if roles:
+        info["roles"] = roles
+    if endpoint_roles:
+        info["endpoint_roles"] = endpoint_roles
+    return Instance(id, node, prio, False, info)
+
+
+def test_role_prefix_reaches_only_the_role():
+    from llm_runner.cluster import OCR, OPENAI, Unroutable, pick
+    insts = [_i("qwen4", "ws", roles={"chat": ["notes"]}, labels=["chat"]),
+             _i("gemma", "orin", labels=["chat"], prio=1),
+             _i("docling", "orin", roles={"ocr": ["notes"]}, labels=["ocr"], prio=1),
+             _i("docling.ocr", "orin", api=OCR, endpoint_roles=["ocr"], labels=["ocr"], prio=1),
+             _i("other.ocr", "ws", api=OCR, labels=["ocr"])]
+    assert [c.id for c in pick(insts, "role:chat", OPENAI)] == ["qwen4"]
+    # On the OCR API the role reaches the endpoint in front of its model (the
+    # bare name too: a role is a group, ahead of the label that has both).
+    assert [c.id for c in pick(insts, "role:ocr", OCR)] == ["docling.ocr"]
+    assert [c.id for c in pick(insts, "ocr", OCR)] == ["docling.ocr"]
+    assert [c.id for c in pick(insts, "role:ocr", OPENAI)] == ["docling"]
+    assert [c.id for c in pick(insts, "role:ocr@orin", OCR)] == ["docling.ocr"]
+    with pytest.raises(Unroutable, match="not served on node \"ws\""):
+        pick(insts, "role:ocr@ws", OCR)
+    # Not running: an error, never a model that only has the label.
+    down = [i for i in insts if i.id != "qwen4"]
+    with pytest.raises(Unroutable, match="serves role \"chat\"; is its set running") as e:
+        pick(down, "role:chat", OPENAI)
+    assert e.value.status == 404 and e.value.code == "model_not_found"
+    assert pick(down, "chat", OPENAI)[0].id == "gemma"            # the bare name falls back
+    with pytest.raises(Unroutable, match="runs as embedder, on another API"):
+        pick(insts + [_i("embedder", "orin", api="kserve", roles={"embed": ["notes"]})],
+             "role:embed", OPENAI)
+
+
+def test_an_endpoint_answers_to_its_models_roles(nodes):
+    ws = nodes["ws"]
+    port = ws.backend.server_address[1]
+    base = _rec("docling", port)
+    endpoint = {**_rec("docling.ocr", port + 1), "backend": "ocr",
+                "cmd": ["ocr-proxy", "serve", "--backend", f"http://127.0.0.1:{port}"]}
+    ws.state.write_text(json.dumps([base, endpoint]))
+    ws.g.local.serving.add("docling", "ocr", "notes")
+    info = {d["id"]: d["llmctl"] for d in ws.g.local_described()}
+    assert info["docling"]["roles"] == {"ocr": ["notes"]}
+    assert info["docling.ocr"]["endpoint_roles"] == ["ocr"]
+    assert "ocr" in (info["docling.ocr"].get("groups") or [info["docling.ocr"]["group"]])
+    assert "roles" not in info["docling.ocr"]           # not a copy of the role for placing
+    assert [c.launch for c in sm.copies([{"node": "ws", "models": [
+        {"id": k, "llmctl": v} for k, v in info.items()]}]) if c.roles] == ["docling"]

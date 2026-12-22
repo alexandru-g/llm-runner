@@ -7,6 +7,25 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.4] - 2026-12-22
+
+### Added
+
+- `"model": "role:NAME"` reaches only what serves the set role NAME, never a
+  label or prefix match, and answers 404 `model_not_found` while the role runs
+  nowhere (the bare name falls back to a label of that name).
+- A role's OCR and decision endpoints answer to the role's name on their own
+  API: `role:ocr` on `/v1/ocr`, `role:decider` on `/v1/systemone`.
+  `/v1/models` lists the roles behind an endpoint as `llmctl.endpoint_roles`.
+- The `llmctl-client` skill tells projects to call their set's roles as
+  `role:NAME`.
+
+### Fixed
+
+- `llmctl set start`, `set new`, `set add` and `role put` say where the roles
+  they were about run, not every running set's; `set new` of a set that isn't
+  started says nothing of where its roles run.
+
 ## [1.49.3] - 2026-12-22
 
 ### Added

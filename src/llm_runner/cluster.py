@@ -99,6 +99,12 @@ class Instance:
         """What it is or can do (chat, vision, ...; llmctl 1.19+)."""
         return self.info.get("labels") or []
 
+    @property
+    def roles(self) -> list[str]:
+        """The set roles it serves (1.48+), or that the model behind this
+        endpoint serves (``endpoint_roles``, 1.49.4+)."""
+        return list(self.info.get("roles") or {}) + list(self.info.get("endpoint_roles") or [])
+
     def answers_to(self, name: str) -> bool:
         return name == self.id or name in self.groups
 
@@ -295,6 +301,10 @@ def rank(cands: list[Instance], route: Route | None = None, by_label: bool = Fal
                                        _preferred(c, names or []), keys[at[id(c)]]))
 
 
+# `"model": "role:chat"` reaches only what serves the set role chat (1.49.4).
+ROLE_PREFIX = "role:"
+
+
 def split_pin(requested: str) -> tuple[str, str | None]:
     name, at, node = requested.rpartition("@")
     return (name, node) if at and name and node else (requested, None)
@@ -377,6 +387,27 @@ def pick(instances: list[Instance], requested: object, api: str,
         raise Unroutable(400, "invalid_model", "\"model\" must be a string.")
     name, node = split_pin(requested) if requested else ("", None)
 
+    if name.startswith(ROLE_PREFIX):
+        # `role:NAME`: only what serves the set role, never a label or prefix.
+        role = name[len(ROLE_PREFIX):]
+        cands = [i for i in shared if role in i.roles]
+        if not cands:
+            serving = sorted({i.id for i in instances if role in i.roles and not i.dedicated})
+            raise Unroutable(404, "model_not_found",
+                             f"No running {kind} serves role \"{role}\"" +
+                             (f" (it runs as {', '.join(serving)}, on another API)."
+                              if serving else "; is its set running? (`llmctl set ls`)"))
+        chosen, by_label = role, False
+        if node is not None:
+            where = ", ".join(sorted({i.node for i in cands}))
+            cands = [i for i in cands if i.node == node]
+            if not cands:
+                raise Unroutable(404, "model_not_found",
+                                 f"Role {role} is not served on node \"{node}\" (it is on: "
+                                 f"{where}).")
+        return _pick_tail(cands, chosen, by_label, kind, needs_vision, prefer, route, needs,
+                          calibration)
+
     if not name:
         if len(open_ids) == 1:
             chosen = open_ids[0]
@@ -417,6 +448,16 @@ def pick(instances: list[Instance], requested: object, api: str,
         if not cands:
             raise Unroutable(404, "model_not_found",
                              f"{chosen} is not running on node \"{node}\" (it runs on: {where}).")
+    return _pick_tail(cands, chosen, by_label, kind, needs_vision, prefer, route, needs,
+                      calibration)
+
+
+def _pick_tail(cands: list[Instance], chosen: str, by_label: bool, kind: str,
+               needs_vision: bool, prefer: dict[str, list[str]] | None, route: Route | None,
+               needs: dict[str, int] | None,
+               calibration: tuple[frozenset[str], bool] | None) -> list[Instance]:
+    """:func:`pick` once the name is settled: vision, request size,
+    calibration, then the order."""
     if needs_vision:
         seeing = [i for i in cands if i.info.get("vision")]
         if not seeing:

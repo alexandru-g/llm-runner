@@ -634,8 +634,16 @@ class LocalModels:
         if status == "ready" and self.evaluating(m.name, m.pid) is not None:
             status = "evaluating"           # `llmctl eval` has it: routed to last
         served = None if m.dedicated else self.serving.of(m.name)
+        # The model an endpoint (.decide, .ocr) stands in front of.
+        behind = None
+        if m.backend in backends.PROXIES:
+            upstream = urlsplit(_flag(m.cmd, "--backend") or "").port
+            behind = next((x for x in models or [] if x.port == upstream), None)
+        # Its roles reach the endpoint too, on the endpoint's own API.
+        via = [] if m.dedicated or behind is None else \
+            sorted((self.serving.of(behind.name) or {}).get("roles", {}))
         # A launch that serves a set's role answers to the role's name too.
-        groups = m.groups + [r for r in sorted((served or {}).get("roles", {}))
+        groups = m.groups + [r for r in [*sorted((served or {}).get("roles", {})), *via]
                              if r not in m.groups]
         info: dict = {"backend": m.backend, "api": m.api, "port": m.port,
                       "path_prefix": f"/m/{m.name}", "status": status,
@@ -645,6 +653,8 @@ class LocalModels:
                       "image_digest": m.runtime[2], "image_id": m.runtime[3]}
         if len(groups) > 1:
             info["groups"] = groups
+        if via:
+            info["endpoint_roles"] = via
         if served:
             info["roles"] = served["roles"]
             info["sets"] = sets_mod.sets_of(served)
@@ -652,8 +662,6 @@ class LocalModels:
         info["dedicated"] = m.dedicated
         if m.backend == DECIDE:
             # It reads images when the llama-server behind it has an mmproj.
-            upstream = urlsplit(_flag(m.cmd, "--backend") or "").port
-            behind = next((x for x in models or [] if x.port == upstream), None)
             info["vision"] = bool(behind and "--mmproj" in behind.cmd)
             info["decision"] = True
             info.update(self.decision_spec(m))
@@ -1201,7 +1209,13 @@ class Gateway:
         if gone:
             lines += self.release(req.get("set"), gone)
         if op in ("start", "set-add", "set-new", "role-put") and sets_mod.wanted(data):
-            lines += self.place(data)
+            # Placed for every running set; said only for the roles asked about.
+            if op == "role-put":
+                only = {str(req.get("role"))}
+            else:
+                st = data["sets"].get(str(req.get("set")), {})
+                only = set(st.get("roles") or []) if st.get("active") else set()
+            lines += self.place(data, only=only)
         return 200, self.sets_view(store.load(), lines)
 
     def own(self, data: dict, req: dict) -> list[str]:
@@ -1239,9 +1253,11 @@ class Gateway:
         return node
 
     def place(self, data: dict, memory: sets_mod.Memory | None = None,
-              now: float | None = None) -> list[str]:
+              now: float | None = None, only: set[str] | None = None) -> list[str]:
         """Start, take over or let go what the active sets need (sets.plan).
-        ``memory``: a pass of the loop (it also moves roles); None: `set start`."""
+        ``memory``: a pass of the loop (it also moves roles); None: `set start`.
+        ``only``: the roles to say where they run or why they can't (what was
+        done is said for every role)."""
         lines = []
         with self._placing:
             nodes = self.table.snapshot()
@@ -1275,11 +1291,13 @@ class Gateway:
                                     level="warn")
             if memory is None:
                 for role, copy in plan.met.items():
-                    if not any(a.role == role for a in plan.actions):
+                    if not any(a.role == role for a in plan.actions) and \
+                            (only is None or role in only):
                         lines.append(f"{role}: runs on {copy.node} ({copy.launch})")
             for role, why in [*plan.unplaced.items(), *plan.waiting.items()]:
                 text = why if role in plan.waiting else f"nowhere to run it: {why}"
-                lines.append(f"{role}: {text}")
+                if only is None or role in only:
+                    lines.append(f"{role}: {text}")
                 # The loop says a role's trouble when it changes, not every pass.
                 if memory is None or memory.said.get(role) != text:
                     self._set_event(role, "waiting" if role in plan.waiting else "unplaced",

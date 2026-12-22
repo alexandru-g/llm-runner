@@ -90,7 +90,8 @@ This is the standard OpenAI list, plus an `llmctl` block on each entry:
 | `llmctl.dedicated` | Started with `run --dedicated` (llmctl 1.20+): only its exact id reaches it, never a group, label or prefix. If another machine shares a model with the same id, the plain id goes to that one and only `id@node` reaches this one. It's someone's test or private copy, so don't pick it from the list unless you mean to. |
 | `llmctl.build` | The llama.cpp build a llama model runs (llmctl 1.21+), e.g. `b12818` or `b12776 unsloth`. Informational. |
 | `llmctl.labels` | What it is or can do (llmctl 1.19+): `chat`, `vision`, `reasoning`, `tools`, `embed`, `image`, `decide`, ... and any the operator added. |
-| `llmctl.roles`, `sets` | Only on a model a set started or took over (llmctl 1.48+): `roles` maps each role it serves to the sets that want it. A role is a name for a project's model (`chat`), chosen by the operator; ask for the role and you get whichever node runs it now. It works as a group name, and the role is in `groups`. |
+| `llmctl.roles`, `sets` | Only on a model a set started or took over (llmctl 1.48+): `roles` maps each role it serves to the sets that want it. A role is a name for a project's model (`chat`), chosen by the operator; ask for the role and you get whichever node runs it now. It works as a group name, and the role is in `groups`; `role:NAME` reaches only the role (see Naming). |
+| `llmctl.endpoint_roles` | On an OCR or decision endpoint (llmctl 1.49.4+): the roles of the model behind it, which reach the endpoint on its API (in `groups` too). It isn't one of the role's copies itself. |
 | `llmctl.eval` | Its eval scores (llmctl 1.32+), or `null` if it hasn't been evaluated as it runs now. See [Choosing by eval scores](#choosing-by-eval-scores). Each copy in `nodes` has its own. |
 
 A group gets its own entry in the list once two or more different models
@@ -144,7 +145,8 @@ The `"model"` field accepts these forms:
 | `"gemma-4-26b-a4b-it"` | The group: any of its members, typically every quant of one model. The best member answers. |
 | `"gemma-4-26b"` | A prefix. Unique prefixes work. A prefix matching several quants of one group means the group. |
 | `"chat"` | A label (llmctl 1.19+): any running model labelled so (`chat`, `vision`, `embed`, `image`, ...), when no model or group has that name. Never matched by prefix. The node's `llmctl label prefer` order goes first, then eval scores (1.32+, see [Choosing by eval scores](#choosing-by-eval-scores)). A capability (`vision`, `reasoning`, `tools`) goes only to chat models while any has it. Not for `/m/<name>/` paths. |
-| `"quyet@orin"` | Pins a machine. Works with ids, groups, labels and prefixes. |
+| `"role:chat"` | A set's role (llmctl 1.49.4+): only a model that serves the role `chat` now, wherever the cluster runs it, never a label or prefix match. On `/v1/ocr` and `/v1/systemone` it reaches the endpoint in front of the role's model. While no copy serves it: 404 `model_not_found` ("is its set running?"). The bare `"chat"` reaches the role too (a role is one of its model's groups), but falls back to the label when the role isn't running. |
+| `"quyet@orin"` | Pins a machine. Works with ids, groups, labels, prefixes and `role:` names. |
 | no `model` | Allowed only when exactly one model serves that kind of request. |
 
 Recommendations:

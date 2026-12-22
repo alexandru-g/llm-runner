@@ -36,7 +36,11 @@ role embed    orin: bge-m3
   as one more group (the gateway adds it in `describe()`, no restart needed).
   The routing the cluster already does (ready first, then the lowest priority
   number) picks the copy. Roles default to the pin's group (`qwen4-35b-a3b`),
-  so existing clients keep working.
+  so existing clients keep working. `role:NAME` (1.49.4) is the strict form:
+  only a copy serving the role, 404 while none does, where the bare name falls
+  back to a label of that name. The launch's OCR or decision endpoint answers
+  to its roles too, on its own API (`endpoint_roles`), without being a copy
+  of the role for placing.
 - **Pins aren't equal across nodes** (ws reads screenshots properly; the Orin's
   Strata reads images at 300 tokens but has 256k context). Later a role can
   state what it needs (`min_ctx`, `vision`) and skip pins that fall short. Not
