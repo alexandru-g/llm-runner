@@ -2445,7 +2445,8 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
                    "next to the model.")
 @click.option("--spec-type", "spec_type", default=None,
               help="Speculative decoding type (llama-server --spec-type). Default: "
-                   "draft-dspark for a DSpark drafter (dspark-*.gguf), else draft-mtp, "
+                   "draft-dspark for a DSpark drafter (dspark-*.gguf), draft-dflash for a "
+                   "DFlash one (dflash-*.gguf), else draft-mtp, "
                    "for Gemma-4-style MTP drafters. Only used when a drafter is attached.")
 @click.option("--spec-draft-n-max", "--spec-n-max", "spec_n_max", type=int,
               default=3,

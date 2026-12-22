@@ -77,7 +77,7 @@ def strata_cache() -> Path:
 # `-assistant` / `-draft` / `-eagle` variants cover other drafter conventions,
 # and `dspark-*.gguf` is a DSpark block drafter (Inkling 2's, Unsloth's naming).
 _DRAFT_NAME_HINTS = ("-mtp", "mtp-", "_mtp", "-assistant", "-draft", "-eagle",
-                     "dspark-", "-dspark")
+                     "dspark-", "-dspark", "dflash-", "-dflash", "dflash2-", "-dflash2")
 
 
 def _looks_like_draft(stem: str) -> bool:
@@ -161,8 +161,11 @@ def builtin_drafter(model_path: Path) -> str | None:
 
 def draft_spec_type(draft: Path) -> str:
     """llama-server's ``--spec-type`` for a drafter file: a DSpark block
-    drafter needs ``draft-dspark``; MTP heads and the rest take ``draft-mtp``."""
-    return "draft-dspark" if "dspark" in draft.name.lower() else "draft-mtp"
+    drafter needs ``draft-dspark``, a DFlash(-2) one ``draft-dflash`` (Unsloth's
+    ``dflash-*.gguf``); MTP heads and the rest take ``draft-mtp``."""
+    name = draft.name.lower()
+    return "draft-dspark" if "dspark" in name else \
+        "draft-dflash" if "dflash" in name else "draft-mtp"
 
 
 # The model's recommended sampling, as its original (safetensors) repo ships

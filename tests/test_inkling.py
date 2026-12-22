@@ -109,6 +109,21 @@ def test_dspark_drafter_is_attached_and_gets_its_spec_type(tmp_path):
     assert registry.draft_spec_type(folder / "mtp-gemma.gguf") == "draft-mtp"
 
 
+def test_dflash_drafter_is_attached_and_gets_its_spec_type(tmp_path):
+    # Unsloth's Muse Glimmer 1.5: dflash-*.gguf beside the quants.
+    folder = tmp_path / "muse"
+    folder.mkdir()
+    (folder / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf").write_bytes(b"GGUF")
+    (folder / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf").write_bytes(b"GGUF")
+    [spec] = registry.discover_models(tmp_path).values()
+    assert spec.draft_path.name == "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+    assert registry.draft_spec_type(spec.draft_path) == "draft-dflash"
+    from llm_runner import cli
+    assert cli._gguf_kind("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf") == "draft"
+    assert cli._gguf_kind("dflash-Muse-Glimmer-1.5-30B-BF16.gguf") == "draft"
+    assert cli._gguf_kind("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf") == "quant"
+
+
 def test_sampling_keeps_what_the_model_sets(tmp_path):
     (tmp_path / "generation_config.json").write_text(json.dumps(
         {"temperature": 1.0, "top_k": 64, "top_p": 0.95}))        # Gemma 4's

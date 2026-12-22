@@ -7,6 +7,14 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.6] - 2026-12-22
+
+### Fixed
+
+- DFlash drafters for llama.cpp (Unsloth's `dflash-*.gguf`, e.g. Muse Glimmer
+  1.5's): `llmctl download` offers them as drafters, not as quants, and `run`
+  attaches one found beside the model with `--spec-type draft-dflash`.
+
 ## [1.49.5] - 2026-12-22
 
 ### Fixed
