@@ -923,3 +923,6 @@ def test_an_endpoint_answers_to_its_models_roles(nodes):
     assert "roles" not in info["docling.ocr"]           # not a copy of the role for placing
     assert [c.launch for c in sm.copies([{"node": "ws", "models": [
         {"id": k, "llmctl": v} for k, v in info.items()]}]) if c.roles] == ["docling"]
+    # A model and its endpoint, on two APIs, aren't listed as a group "ocr".
+    assert sorted(e["id"] for e in ws.g.model_list(local_only=True)) == \
+        ["docling", "docling.ocr"]

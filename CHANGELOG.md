@@ -7,6 +7,14 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.5] - 2026-12-22
+
+### Fixed
+
+- `/v1/models` no longer lists a role's name (`ocr`, `decider`) as a model
+  of its own when its members are a model and its OCR or decision endpoint: a
+  group is listed once two members share an API.
+
 ## [1.49.4] - 2026-12-22
 
 ### Added

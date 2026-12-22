@@ -556,7 +556,7 @@ def _describe_limits(i: Instance) -> str:
 # What a request to a bare name can rely on (1.22): worked out with pick's own
 # rules, so clients needn't copy them.
 
-_API_ORDER = (OPENAI, SYSTEMONE, IMAGES, KSERVE, OCR)
+API_ORDER = (OPENAI, SYSTEMONE, IMAGES, KSERVE, OCR)
 
 
 def request_context(i: Instance) -> int | None:
@@ -600,7 +600,7 @@ def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None 
     for kind, all_names in names.items():
         for name in all_names:
             by_api = {}
-            for api in _API_ORDER:
+            for api in API_ORDER:
                 pool = [i for i in shared if i.api == api and
                         (name in i.groups if kind == "groups" else name in i.labels)]
                 if not pool:

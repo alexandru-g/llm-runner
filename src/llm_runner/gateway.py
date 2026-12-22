@@ -68,7 +68,7 @@ from llm_runner import backends as backends_mod
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LITERT, OMNI, SGLANG,
                                  STRATA, VLLM, health_path, hf_has_vision, is_decision_model,
                                  litert_has_vision, strata_has_vision)
-from llm_runner.cluster import (BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
+from llm_runner.cluster import (API_ORDER, BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
                                 MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
                                 SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
                                 Instance, RegistryTable, Route, parse_route, rank, reachable,
@@ -1010,13 +1010,17 @@ class Gateway:
             by_id.setdefault(i.id, []).append(i)
         # Shared copies first: the entry describes what the id reaches.
         out = [self.entry(sorted(order(c), key=lambda i: i.dedicated)) for c in by_id.values()]
-        # A group shows as a model of its own once it has two members (one
-        # member is reachable by its group name too, but needn't be listed twice).
+        # A group shows as a model of its own once it has two members on one
+        # API (one member is reachable by its group name too, but needn't be
+        # listed twice; a role's model and its OCR or decision endpoint aren't
+        # two models of one kind).
         by_group: dict[str, list[Instance]] = {}
         for i in insts:
             for g in i.groups if not i.dedicated else ():
                 by_group.setdefault(g, []).append(i)
-        for name, members in by_group.items():
+        for name, every in by_group.items():
+            per_api = ([i for i in every if i.api == api] for api in API_ORDER)
+            members = next((m for m in per_api if len({i.id for i in m}) > 1), [])
             ids = sorted({i.id for i in members})
             if len(ids) > 1 and name not in by_id:
                 e = self.entry(order(members))
