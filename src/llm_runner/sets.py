@@ -432,6 +432,9 @@ def copies(nodes: list[dict]) -> list[Copy]:
 
 _UP = ("ready", "loading", "starting", "evaluating", "restarting", "unknown")
 _LOADING = ("loading", "starting", "restarting")
+# Engines that size themselves to the memory they find free when they start
+# (Strata's expert cache): what loads beside one meanwhile takes its room.
+_FILLS = ("strata",)
 
 
 def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
@@ -441,7 +444,8 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
     A role is met by a launch on a live node that serves it, or that runs one
     of its pins (taken over: *adopt*). The rest go biggest first, each to the
     first node by priority that has its pin and room for it. Nothing is ever
-    stopped to make room.
+    stopped to make room. While a Strata model loads on a node, a role that
+    has room there waits for it: Strata sizes itself to the memory it finds.
 
     With ``memory`` (the registry's loop) it also waits for a node gone less
     than GRACE before moving its roles, moves a role back to a better node
@@ -459,17 +463,24 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
     # A model still loading hasn't taken all its memory yet: count what its
     # pin needs, or the next pass sees the room it is about to fill.
     reserved: dict[str, float] = {}
+    filling: dict[str, str] = {}    # node -> the model sizing itself to its free memory
+    partly: dict[str, float] = {}   # of reserved: what such a model may have taken already
     for c in every:
         if c.status in _LOADING and c.pin:
-            need = _pin_of(by_node.get(c.node), c.pin).get("vram_mib") or 0
+            pin = _pin_of(by_node.get(c.node), c.pin)
+            need = pin.get("vram_mib") or 0
             reserved[c.node] = reserved.get(c.node, 0) + need
+            if pin.get("backend") in _FILLS:
+                filling[c.node] = c.launch
+                partly[c.node] = partly.get(c.node, 0) + need
 
     def tried(role: str, node: str) -> bool:
         t = memory.failed.get((role, node)) if memory else None
         return t is not None and now - t < RETRY_AFTER
 
     def room(role: str, n: dict, pin_name: str, why: list[str]) -> dict | None:
-        """The pin, if ``role`` can start on node ``n`` now; else None, and why."""
+        """The pin, if ``role`` has room on node ``n``; else None, and why.
+        With a node in ``filling`` it must wait before it starts there."""
         node = n["node"]
         pin = _pin_of(n, pin_name)
         if node in drained:
@@ -490,12 +501,22 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
         need = (pin.get("vram_mib") or 0) + MARGIN_MIB
         free = (n.get("capacity") or {}).get("free_mib")
         if free is not None:
-            free -= reserved.get(node, 0)
+            # A model that is filling the node has taken part of its memory by
+            # now, how much isn't known: count none of it twice. Too much hope
+            # only costs the wait, this isn't started before it's ready.
+            free -= reserved.get(node, 0) - partly.get(node, 0)
             if free < need:
                 why.append(f"{node} has {_gib(max(free, 0))} free, needs {_gib(need)}")
                 return None
-        reserved[node] = reserved.get(node, 0) + need
+        if node not in partly:          # else a guess, and it only waits: it claims nothing
+            reserved[node] = reserved.get(node, 0) + need
         return pin
+
+    def start(role: str, node: str, sets: list[str], pin: dict) -> None:
+        out.actions.append(Action("start", node, role, list(sets), pin=pin["name"],
+                                  launch=pin["model"]))
+        if pin.get("backend") in _FILLS:
+            filling[node] = pin["model"]
 
     todo: list[str] = []
     back: list[tuple] = []          # roles that may move back, once the rest are placed
@@ -563,9 +584,11 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
             if n["node"] not in pins:
                 continue
             pin = room(role, n, pins[n["node"]], why)
+            if pin and n["node"] in filling:
+                out.waiting[role] = f"waiting for {filling[n['node']]} to load on {n['node']}"
+                break
             if pin:
-                out.actions.append(Action("start", n["node"], role, list(want[role]),
-                                          pin=pins[n["node"]], launch=pin["model"]))
+                start(role, n["node"], want[role], pin)
                 break
         else:
             why += [f"{nd} is not in the cluster" for nd in pins if nd not in by_node]
@@ -586,9 +609,9 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
             if now - memory.present_since.get(node, now) < SETTLE:
                 continue
             pin = room(role, n, pins[node], [])
-            if pin:
-                out.actions.append(Action("start", node, role, list(sets), pin=pins[node],
-                                          launch=pin["model"]))
+            if pin:                             # it runs elsewhere: it can wait there
+                if node not in filling:
+                    start(role, node, sets, pin)
                 break
     return out
 

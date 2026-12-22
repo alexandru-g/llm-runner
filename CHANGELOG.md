@@ -7,6 +7,15 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.50.1] - 2026-12-22
+
+### Fixed
+
+- Sets: a role that goes to a node where a Strata model is loading waits until
+  that model is ready. Strata sizes its expert cache to the memory it finds
+  free, so a small model that loaded faster made it keep more experts in RAM
+  than needed (32% instead of 7%, with 5 GB of the GPU left unused).
+
 ## [1.50.0] - 2026-12-22
 
 ### Changed

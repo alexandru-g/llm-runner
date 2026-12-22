@@ -96,6 +96,9 @@ Run when a set starts, and on every pass of the loop:
    pins. For each role, go through live nodes by priority (ws 0, orin 1, lab 9)
    and take the first that has a pin for it and enough free memory: free
    capacity minus what this pass already placed there, with a 512 MiB margin.
+   While a **Strata** model loads there, a role that has room waits until it's
+   ready: Strata sizes its expert cache to the memory it finds free, so what
+   loads beside it meanwhile would make it leave that room twice.
 4. **Nowhere fits:** the role stays unplaced and the set shows as degraded,
    saying which role and what is short. **Nothing is ever stopped to make
    room** for another set.

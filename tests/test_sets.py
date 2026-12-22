@@ -643,6 +643,62 @@ def test_a_model_still_loading_keeps_its_room():
     assert [(a.kind, a.node, a.role) for a in p.actions] == [("release", "orin", "chat")]
 
 
+def _strata_beside_ocr(free, chat=None, on_orin=True):
+    """ws can hold chat (Strata, leaving 5.4 GB) and ocr; orin runs what's in ``on_orin``."""
+    ws = _n("ws", 0, free, {"coding-ocr": ("qwen4-c", 19163), "small": ("docling-s", 4204),
+                            "bge": ("bge-m3", 1156), "dec": ("h2o-w", 6906)},
+            models=[_m("qwen4-c", chat, {"chat": ["notes"]})] if chat else [])
+    ws["pins"][0]["backend"] = "strata"
+    pins = {"aio": ("qwen4-s", 30000), "docling": ("docling-v2", 4830), "bge": ("bge-m3", 1156),
+            "h2o": ("h2o-4b", 6906)}
+    roles = {"qwen4-s": "chat", "docling-v2": "ocr", "bge-m3": "embed", "h2o-4b": "decider"}
+    return [ws, _n("orin", 1, 60000, pins, models=[_m(k, roles={r: ["notes"]})
+                                                   for k, r in roles.items() if on_orin])]
+
+
+STRATA_ROLES = (("chat", ["ws:coding-ocr", "orin:aio"]), ("ocr", ["ws:small", "orin:docling"]),
+                ("embed", ["ws:bge", "orin:bge"]), ("decider", ["ws:dec", "orin:h2o"]))
+
+
+def test_moving_back_waits_for_a_strata_model_to_load():
+    """Docling was up in 2 s and Qwen4 in 8, so Strata left its room twice."""
+    d = _defs(*STRATA_ROLES)
+
+    def passes(*a, **kw):
+        p = sm.plan(d, _strata_beside_ocr(*a, **kw), _mem(ws=1000, orin=1000), 1000)
+        assert p.waiting == {} and p.unplaced == {}          # they all run on orin meanwhile
+        return [(a.kind, a.role, a.node) for a in p.actions]
+
+    assert passes(24563) == [("start", "chat", "ws")]
+    assert passes(24000, "loading") == passes(9000, "loading") == passes(5400, "starting") == []
+    assert passes(5400, "ready") == [("release", "chat", "orin"), ("start", "ocr", "ws")]
+
+
+def test_a_set_that_starts_waits_for_strata_or_goes_elsewhere():
+    d = _defs(*STRATA_ROLES)
+    for mem in (None, _mem(ws=1000, orin=1000)):
+        p = sm.plan(d, _strata_beside_ocr(24563, on_orin=False), mem, 1000)
+        # ocr has room on ws beside chat and waits; the rest have none there.
+        assert [(a.role, a.node) for a in p.actions] == [
+            ("chat", "ws"), ("decider", "orin"), ("embed", "orin")]
+        assert p.waiting == {"ocr": "waiting for qwen4-c to load on ws"}
+        p = sm.plan(d, _strata_beside_ocr(12000, "loading", on_orin=False), mem, 1000)
+        # Loading, what it leaves isn't known yet: nobody's hope takes ocr's room.
+        assert "ocr" in p.waiting and p.actions == []
+        p = sm.plan(d, _strata_beside_ocr(5400, "ready", on_orin=False), mem, 1000)
+        assert [(a.role, a.node) for a in p.actions] == [
+            ("decider", "orin"), ("ocr", "ws"), ("embed", "orin")] and p.waiting == {}
+
+
+def test_other_engines_load_side_by_side():
+    d = _defs(*STRATA_ROLES)
+    nodes = _strata_beside_ocr(24563, on_orin=False)
+    nodes[0]["pins"][0]["backend"] = "llama"
+    p = sm.plan(d, nodes)
+    assert [(a.role, a.node) for a in p.actions][:3] == [
+        ("chat", "ws"), ("decider", "orin"), ("ocr", "ws")] and p.waiting == {}
+
+
 def test_two_copies_keep_the_better_one_once_ready():
     d = _defs(("chat", ["ws:aio", "orin:qs"]))
     nodes = [_n("ws", 0, 0, {}, models=[_m("qwen4-aio", "loading", {"chat": ["notes"]})]),
