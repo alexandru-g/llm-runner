@@ -606,7 +606,7 @@ def test_a_role_moves_back_once_the_better_node_has_settled():
     nodes = [_n("ws", 0, 24000, {"aio": ("qwen4-aio", 22000)}),
              _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)},
                 models=[_m("qwen4-s", roles={"chat": ["notes"]})])]
-    assert sm.plan(d, nodes, _mem(ws=60, orin=1000), 1000).actions == []
+    assert sm.plan(d, nodes, _mem(ws=sm.SETTLE - 1, orin=1000), 1000).actions == []
     p = sm.plan(d, nodes, _mem(ws=sm.SETTLE, orin=1000), 1000)
     assert [(a.kind, a.node, a.pin) for a in p.actions] == [("start", "ws", "aio")]
     assert sm.plan(d, nodes, None, 1000).actions == []                  # `set start` doesn't
@@ -775,6 +775,38 @@ def test_the_loop_waits_at_first_and_without_active_sets(nodes):
         lab.sets_store.save(d)
     assert lab.sets_tick(m, now=sm.WARM_UP - 1) == []
     assert lab.sets_tick(m, now=sm.WARM_UP) == ["chat: started aio on ws"]
+
+
+def _starts(d, nodes, m, now):
+    m.see(nodes, now)
+    return [(a.kind, a.node) for a in sm.plan(d, nodes, m, now).actions]
+
+
+def test_a_registry_restart_doesnt_make_nodes_settle_again():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    ws = _n("ws", 0, 24000, {"aio": ("qwen4-aio", 22000)})
+    orin = _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)},
+              models=[_m("qwen4-s", roles={"chat": ["notes"]})])
+    m = sm.Memory(started=1000.0)
+    m.see([ws, orin], 1005)                                  # there while it warms up
+    assert _starts(d, [ws, orin], m, 1000 + sm.WARM_UP) == [("start", "ws")]
+    m = sm.Memory(started=1000.0)
+    m.see([orin], 1005)
+    late = 1000 + sm.WARM_UP + 10                            # ws came back later: it settles
+    assert _starts(d, [ws, orin], m, late) == []
+    assert _starts(d, [ws, orin], m, late + sm.SETTLE - 1) == []
+    assert _starts(d, [ws, orin], m, late + sm.SETTLE) == [("start", "ws")]
+
+
+def test_an_undrained_node_gets_its_roles_back_at_once():
+    d = _defs(("chat", ["ws:aio", "orin:qs"]))
+    ws = {**_n("ws", 0, 24000, {"aio": ("qwen4-aio", 22000)}), "drained": {"since": 1}}
+    orin = _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)},
+              models=[_m("qwen4-s", roles={"chat": ["notes"]})])
+    m = _mem(orin=1000)                                      # ws just rebooted, still drained
+    assert _starts(d, [ws, orin], m, 1000) == []
+    assert _starts(d, [orin], m, 1002) == []                 # a heartbeat lost meanwhile
+    assert _starts(d, [{**ws, "drained": None}, orin], m, 1005) == [("start", "ws")]
 
 
 def test_a_model_stood_aside_by_hand_runs_elsewhere_then_comes_back(nodes, monkeypatch):

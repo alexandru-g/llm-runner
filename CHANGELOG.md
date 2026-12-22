@@ -7,6 +7,15 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.50.2] - 2026-12-22
+
+### Changed
+
+- Sets move roles back sooner: to a node that came back after 1 minute instead
+  of 5, and at once to a node just undrained or one that was up all along
+  while the registry restarted (a deploy made it wait the full time again).
+  The registry checks every 5 seconds instead of 15.
+
 ## [1.50.1] - 2026-12-22
 
 ### Fixed

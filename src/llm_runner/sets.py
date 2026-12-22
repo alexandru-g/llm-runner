@@ -34,12 +34,13 @@ MARGIN_MIB = 512
 # none in the first WARM_UP after the registry starts (until every node has
 # sent a heartbeat). A node gone less than GRACE (a gateway restart in a
 # deploy) keeps its roles; a node back less than SETTLE doesn't get them back
-# yet (no flapping through a reboot); a start that failed on a node isn't tried
-# there again for RETRY_AFTER.
-LOOP_EVERY = 15.0
+# yet (no flapping through a reboot), unless it was there when the registry
+# started or was just undrained; a start that failed on a node isn't tried there
+# again for RETRY_AFTER.
+LOOP_EVERY = 5.0
 WARM_UP = 30.0
 GRACE = 120.0
-SETTLE = 300.0
+SETTLE = 60.0
 RETRY_AFTER = 300.0
 # `llmctl node drain`: how long the other nodes get to take a drained node's
 # roles before it stops its set models anyway.
@@ -397,12 +398,18 @@ class Memory:
     home: dict[str, str] = field(default_factory=dict)
     failed: dict[tuple[str, str], float] = field(default_factory=dict)
     said: dict[str, str] = field(default_factory=dict)
+    drained: set[str] = field(default_factory=set)
 
     def see(self, nodes: list[dict], now: float) -> None:
         live = {n["node"] for n in nodes}
+        warming = now - self.started < WARM_UP      # it's the registry that is new, not they
+        drained = {n["node"] for n in nodes if n.get("drained")}
         for n in live:
-            self.present_since.setdefault(n, now)
+            self.present_since.setdefault(n, float("-inf") if warming else now)
             self.last_present[n] = now
+            if n in self.drained and n not in drained:
+                self.present_since[n] = float("-inf")   # given back by a person or a queue
+        self.drained = drained | (self.drained - live)
         for n in list(self.present_since):
             if n not in live:
                 del self.present_since[n]

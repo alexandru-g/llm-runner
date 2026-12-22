@@ -139,7 +139,7 @@ away; the mark clears when the pin is started there again (by anyone) or on
 
 ## The loop (registry only)
 
-Every 15 seconds the registry runs placement. It also:
+Every 5 seconds the registry runs placement. It also:
 
 - **Waits for a lost node.** A node is dropped from the table after 15 s
   without a heartbeat. Its roles move only after **2 minutes** gone, so a
@@ -151,7 +151,9 @@ Every 15 seconds the registry runs placement. It also:
   it gives up (`crashed`), the role counts as unmet on that node and moves.
 - **Moves roles back.** A role running on a node with a worse priority than a
   live node that has a pin for it and room: start it on the better node, once
-  that node has been back **5 minutes** (no flapping through a reboot). When the
+  that node has been back **1 minute** (no flapping through a reboot). It goes
+  at once to a node just undrained, and to one that was already there when the
+  registry itself restarted. When the
   new copy is ready the gateway prefers it already; the old copy's role is
   released and the old copy is stopped after its open requests finish.
 - **Removes duplicates.** Two copies of a role (a node came back from a network
