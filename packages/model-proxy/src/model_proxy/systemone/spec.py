@@ -82,7 +82,8 @@ COMMON = {
         "calibration": "present only when the request sent one: {name, model_key, applied: "
                        "number of calibrated answers}",
         "model_key": "present with debug or a calibration: the weights that answered "
-                     "(profile/mode/quant/size), the key calibrations are filed under",
+                     "(profile/mode/quant/size/GGUF fingerprint), the key "
+                     "calibrations are filed under",
         "usage": "{input_tokens, output_tokens: 0, backend_calls, images (only when present)}; "
                  "input_tokens includes image tokens",
         "warnings": "list of {code, ...}; codes: state_truncated, label_outside_top_n, "

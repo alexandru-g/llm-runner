@@ -55,14 +55,28 @@ def question_fingerprint(q: Question) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def model_key(model_id: str, mode: str, meta: dict | None) -> str:
+def model_key(model_id: str, mode: str, meta: dict | None, fingerprint: str | None = None) -> str:
     """Which weights a calibration belongs to: the profile, how it is served
-    (``profile`` or ``native``) and llama-server's quant type and size, so
-    another quant of the same model needs its own entry."""
+    (``profile`` or ``native``), llama-server's quant type and size, and the
+    GGUF's fingerprint, so another quant or another version of the same model
+    needs its own entry. Without the fingerprint (a file the proxy can't
+    read, or a key made before 1.50) versions of one quant look the same."""
     meta = meta or {}
     ftype = str(meta.get("ftype") or "unknown")
     size = meta.get("size")
-    return f"{model_id}/{mode}/{ftype}" + (f"/{size}" if isinstance(size, int) else "")
+    return (f"{model_id}/{mode}/{ftype}" + (f"/{size}" if isinstance(size, int) else "")
+            + (f"/{fingerprint}" if fingerprint else ""))
+
+
+def no_entry(models: dict, key: str) -> str:
+    """Why a calibration doesn't cover this model, for a warning or a 422."""
+    why = f"has no entry for this model ({key})"
+    kind = key.split("/")[:3]                    # profile, mode, quant
+    near = [k for k in models if k.split("/")[:3] == kind]
+    if near:
+        why += (f"; it was fitted on another version of it, or before the key told versions "
+                f"apart ({', '.join(near)}): run `calibrate` again")
+    return why
 
 
 # ----------------------------------------------------------- arithmetic --
@@ -124,8 +138,7 @@ def require(body: Any, key: str, questions: tuple[Question, ...]) -> None:
     entry = c["models"].get(key)
     fitted = entry.get("questions") if isinstance(entry, dict) else None
     if not isinstance(fitted, dict):
-        raise invalid(f"calibration_required, but the calibration has no entry for this "
-                      f"model ({key})")
+        raise invalid(f"calibration_required, but the calibration {no_entry(c['models'], key)}")
     missing = [q.qid for q in questions
                if (fitted.get(question_fingerprint(q)) or {}).get("type") != q.type]
     if missing:
@@ -144,7 +157,7 @@ def apply(cal: dict, key: str, questions: tuple[Question, ...], raws: dict[str, 
         for a in answers.values():
             a["calibrated"] = False
         return summary, [{"code": "uncalibrated", "message":
-                          f"the calibration {name!r} has no entry for this model ({key}); "
+                          f"the calibration {name!r} {no_entry(cal['models'], key)}; "
                           "the answers carry the vendor's probabilities"}]
     fitted = entry["questions"]
     known_ids = {v.get("question") for v in fitted.values() if isinstance(v, dict)}

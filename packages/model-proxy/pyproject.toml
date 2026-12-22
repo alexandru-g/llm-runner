@@ -1,6 +1,6 @@
 [project]
 name = "model-proxy"
-version = "0.6.0"
+version = "0.7.0"
 description = "One API per model kind in front of llama-server and vLLM: calibrated decision models (Quyet, Rune, Xor, Bobcat, h2o-lightning, Xevn, iota-decide, llama-server's native ones such as vllm-d3) behind /v1/systemone, and OCR models (GLM-OCR, Unlimited-OCR-2, Granite Docling) behind /v1/ocr."
 readme = "README.md"
 requires-python = ">=3.11"

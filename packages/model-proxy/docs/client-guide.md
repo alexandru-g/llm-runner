@@ -285,9 +285,13 @@ Each answer then has `"calibrated": true`, and the response has
   every model, so confidences compare across calibrated models too.
 
 A calibration is tied to the exact model (`model_key`: profile, how it's
-served, quant and size; another quant needs its own run) and to each
-question's type, instructions and options:
+served, quant, size and a fingerprint of the GGUF; another quant or another
+version of the model needs its own run) and to each question's type,
+instructions and options:
 
+- the same file has the same key on every machine. A calibration made before
+  llmctl 1.50 has keys without the fingerprint and covers no model now: run
+  `calibrate` again, and the message says so when one is sent;
 - a model it has no entry for answers with the vendor's numbers and an
   `uncalibrated` warning; through a gateway, endpoints the calibration
   covers are tried first;

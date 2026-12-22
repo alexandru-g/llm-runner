@@ -7,6 +7,19 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.50.0] - 2026-12-22
+
+### Changed
+
+- A calibration no longer applies to another version of the model it was
+  fitted on. A decision endpoint's `model_key` now ends with a fingerprint of
+  the GGUF, so two versions with the same name, quant and size (h2o-lightning
+  4B v1.4.1 and v2.0) have different keys; the same file has the same key on
+  every machine. **Calibration files made before this release cover no model
+  now**: such a request is answered with the vendor's numbers and an
+  `uncalibrated` warning that says why (or refused, with
+  `calibration_required`) until `llmctl decide calibrate` is run again.
+
 ## [1.49.6] - 2026-12-22
 
 ### Fixed

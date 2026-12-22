@@ -57,7 +57,8 @@ def cmd_serve(args) -> None:
         _log(f"{model.id}: served natively by llama-server (decision type "
              f"{model.decision_type}); the proxy adapts the responses")
         service = native.NativeService(model, backend, timeout=args.timeout)
-        _serve_keyed(service, build_spec(model, model), backend, model.id, NATIVE, args)
+        _serve_keyed(service, build_spec(model, model), backend, model.id, NATIVE,
+                     args.gguf or model_path, args)
         return
     if args.profile == NATIVE:
         raise SystemExit("llama-server doesn't answer /v1/systemone itself: this GGUF needs "
@@ -93,14 +94,21 @@ def cmd_serve(args) -> None:
              "requests with images get 503")
     service = DecisionService(profile, backend, n_ctx=n_ctx, n_probs=args.n_probs,
                               cache=args.cache, concurrency=args.concurrency, vision=vision)
-    _serve_keyed(service, build_spec(cls, profile), backend, cls.id, "profile", args)
+    _serve_keyed(service, build_spec(cls, profile), backend, cls.id, "profile",
+                 args.gguf or model_path, args)
 
 
-def _serve_keyed(service, spec: dict, backend, model_id: str, mode: str, args) -> None:
+def _serve_keyed(service, spec: dict, backend, model_id: str, mode: str, gguf, args) -> None:
     """Serve, with the model key calibrations are filed under (in the spec too)."""
+    from model_proxy.core.gguf import fingerprint
     from model_proxy.core.server import serve
     from model_proxy.systemone.calibration import model_key
-    service.model_key = model_key(model_id, mode, backend.meta())
+    version = fingerprint(gguf) if gguf else None
+    if version is None:
+        _log(f"can't read the GGUF ({str(gguf or 'path unknown')!r}): the model key doesn't tell "
+             "versions of the model apart, so a calibration made for another one would be "
+             "applied; pass --gguf PATH")
+    service.model_key = model_key(model_id, mode, backend.meta(), version)
     spec["model"]["model_key"] = service.model_key
     _log(f"model key {service.model_key}")
     serve(service, spec, args.host, args.port)

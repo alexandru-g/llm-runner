@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from conftest import FakeBackend
+from model_proxy.core import gguf
 from model_proxy.core.errors import ApiError
 from model_proxy.systemone import calibrate as calibrate_cmd
 from model_proxy.systemone import calibration as cal
@@ -105,6 +106,67 @@ def test_model_key():
     assert cal.model_key("h2o-lightning-4b", "native", {"ftype": "Q8_0", "size": 4471435264}) == \
         "h2o-lightning-4b/native/Q8_0/4471435264"
     assert cal.model_key("quyet", "profile", {}) == "quyet/profile/unknown"
+    assert cal.model_key("h2o", "native", {"ftype": "Q8_0", "size": 1}, "ab12") == \
+        "h2o/native/Q8_0/1/ab12"
+
+
+def test_two_versions_of_one_quant_have_different_fingerprints(tmp_path):
+    """v1.4.1 and v2.0 of a model: the same name, quant and size."""
+    size = (32 << 20) + 512 * (64 << 10) * 2             # past the head: sampled
+    old, new, copy = tmp_path / "a" / "m.gguf", tmp_path / "b" / "m.gguf", tmp_path / "c.gguf"
+    for p, fill in ((old, b"\1"), (new, b"\2"), (copy, b"\1")):
+        p.parent.mkdir(exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"GGUF" + bytes((32 << 20) - 4))     # the same metadata
+            f.write(fill * (size - (32 << 20)))
+    assert gguf.fingerprint(old) == gguf.fingerprint(copy) != gguf.fingerprint(new)
+    with open(copy, "r+b") as f:                         # the template changed, not the weights
+        f.seek(1000)
+        f.write(b"x")
+    assert gguf.fingerprint(old) != gguf.fingerprint(copy)
+    assert gguf.fingerprint(tmp_path / "gone.gguf") is None
+
+
+def test_a_split_gguf_is_fingerprinted_whole(tmp_path):
+    parts = [tmp_path / f"m-0000{i}-of-00002.gguf" for i in (1, 2)]
+    for p in parts:
+        p.write_bytes(b"GGUF" + bytes(100))
+    before = gguf.fingerprint(parts[0])
+    parts[1].write_bytes(b"GGUF" + bytes(99) + b"x")
+    assert before != gguf.fingerprint(parts[0])
+    parts[1].unlink()
+    assert gguf.fingerprint(parts[0]) is None
+
+
+@pytest.mark.parametrize("old", ["tiny/profile/Q8_0/1", "tiny/profile/Q8_0/1/aaaa"])
+def test_a_calibration_of_another_version_is_not_applied(old):
+    svc = _svc()
+    svc.model_key = "tiny/profile/Q8_0/1/bbbb"
+    out = svc.decide({**BODY, "calibration": _file(key=old)})
+    assert out["calibration"]["applied"] == 0 and out["answers"]["c"]["calibrated"] is False
+    [w] = out["warnings"]
+    assert w["code"] == "uncalibrated" and "another version" in w["message"] and old in w["message"]
+    with pytest.raises(ApiError, match="another version"):
+        svc.decide({**BODY, "calibration": _file(key=old), "calibration_required": True})
+
+
+def test_serving_puts_the_fingerprint_in_the_key(tmp_path, monkeypatch, capsys):
+    import types
+    from model_proxy.core import server
+    from model_proxy.systemone import cli
+    monkeypatch.setattr(server, "serve", lambda *a: None)
+    backend = types.SimpleNamespace(meta=lambda: {"ftype": "Q8_0", "size": 1})
+    args = types.SimpleNamespace(host="", port=0)
+    path = tmp_path / "m.gguf"
+    path.write_bytes(b"GGUF")
+    svc, spec = _svc(), {"model": {}}
+    cli._serve_keyed(svc, spec, backend, "tiny", "profile", str(path), args)
+    assert svc.model_key == f"tiny/profile/Q8_0/1/{gguf.fingerprint(path)}"
+    assert spec["model"]["model_key"] == svc.model_key
+    cli._serve_keyed(svc, spec, backend, "tiny", "profile", "/gone.gguf", args)
+    assert svc.model_key == "tiny/profile/Q8_0/1"
+    out = capsys.readouterr()
+    assert "can't read the GGUF" in out.out + out.err
 
 
 # ------------------------------------------------------- profiles' raw --
