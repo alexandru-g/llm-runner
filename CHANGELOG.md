@@ -7,6 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.2] - 2026-12-22
+
+### Fixed
+
+- Sets place roles biggest first when moving them back to a better node too,
+  so small roles no longer take the room a big one needs there.
+- A set's model that is still loading counts as using its pin's memory, so
+  the next pass doesn't start more on that node in the room it is about to
+  fill.
+
 ## [1.49.1] - 2026-12-21
 
 ### Fixed

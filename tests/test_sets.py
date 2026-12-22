@@ -586,6 +586,30 @@ def test_a_role_moves_back_once_the_better_node_has_settled():
     assert [(a.kind, a.node, a.launch) for a in p.actions] == [("adopt", "ws", "qwen4-aio")]
 
 
+def test_moving_back_puts_the_biggest_first():
+    d = _defs(("embed", ["orin:bge", "ws:bge"]), ("chat", ["ws:coding", "orin:aio"]))
+    nodes = [_n("ws", 0, 24000, {"coding": ("qwen4-c", 23000), "bge": ("bge-m3", 1100)}),
+             _n("orin", 1, 50000, {"aio": ("qwen4-s", None), "bge": ("bge-m3", None)},
+                models=[_m("qwen4-s", roles={"chat": ["notes"]}),
+                        _m("bge-m3", roles={"embed": ["notes"]})])]
+    p = sm.plan(d, nodes, _mem(ws=1000, orin=1000), 1000)
+    assert [(a.kind, a.node, a.role) for a in p.actions] == [("start", "ws", "chat")]
+
+
+def test_a_model_still_loading_keeps_its_room():
+    d = _defs(("chat", ["ws:coding", "orin:aio"]), ("embed", ["orin:bge", "ws:bge"]))
+    nodes = [_n("ws", 0, 20000, {"coding": ("qwen4-c", 23000), "bge": ("bge-m3", 1100)},
+                models=[_m("qwen4-c", "loading", {"chat": ["notes"]})]),
+             _n("orin", 1, 50000, {"aio": ("qwen4-s", None), "bge": ("bge-m3", None)},
+                models=[_m("qwen4-s", roles={"chat": ["notes"]}),
+                        _m("bge-m3", roles={"embed": ["notes"]})])]
+    assert sm.plan(d, nodes, _mem(ws=1000, orin=1000), 1000).actions == []
+    nodes[0]["models"][0]["llmctl"]["status"] = "ready"               # loaded: 20 GB was wrong,
+    nodes[0]["capacity"]["free_mib"] = 1000                           # 1 GB is what's left
+    p = sm.plan(d, nodes, _mem(ws=1000, orin=1000), 1000)
+    assert [(a.kind, a.node, a.role) for a in p.actions] == [("release", "orin", "chat")]
+
+
 def test_two_copies_keep_the_better_one_once_ready():
     d = _defs(("chat", ["ws:aio", "orin:qs"]))
     nodes = [_n("ws", 0, 0, {}, models=[_m("qwen4-aio", "loading", {"chat": ["notes"]})]),

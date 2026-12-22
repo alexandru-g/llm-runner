@@ -417,6 +417,7 @@ def copies(nodes: list[dict]) -> list[Copy]:
 
 
 _UP = ("ready", "loading", "starting", "evaluating", "restarting", "unknown")
+_LOADING = ("loading", "starting", "restarting")
 
 
 def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
@@ -441,7 +442,13 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
     by_node = {n["node"]: n for n in live}
     drained = {n["node"] for n in live if n.get("drained")}
     every = [c for c in copies(live) if c.status in _UP]
+    # A model still loading hasn't taken all its memory yet: count what its
+    # pin needs, or the next pass sees the room it is about to fill.
     reserved: dict[str, float] = {}
+    for c in every:
+        if c.status in _LOADING and c.pin:
+            need = _pin_of(by_node.get(c.node), c.pin).get("vram_mib") or 0
+            reserved[c.node] = reserved.get(c.node, 0) + need
 
     def tried(role: str, node: str) -> bool:
         t = memory.failed.get((role, node)) if memory else None
@@ -550,8 +557,9 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
             why += [f"{nd} is not in the cluster" for nd in pins if nd not in by_node]
             out.unplaced[role] = "; ".join(why) or "no node has a pin for it"
     # Back to a better node (its pin running there, or room to start it), after
-    # the roles that run nowhere: they come first to free memory.
-    for role, best, pins, running, sets in back:
+    # the roles that run nowhere: they come first to free memory. Biggest first,
+    # as when placing: the small ones mustn't take the room the big one needs.
+    for role, best, pins, running, sets in sorted(back, key=lambda b: (-size(b[0]), b[0])):
         for n in live:
             node = n["node"]
             if int(n.get("priority", 0)) >= best.priority or node not in pins:
