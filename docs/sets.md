@@ -60,6 +60,7 @@ role embed    orin: bge-m3
 llmctl set                         # menu, like `llmctl pin`
 llmctl set new NAME                # pick running launches across the cluster
 llmctl set start|stop NAME
+llmctl set own NAME [ROLE…]        # what it took over from you is the set's now
 llmctl set ls                      # running / degraded / stopped, per role
 llmctl set show NAME               # each role: where it runs, its fallbacks, why
 llmctl set add|rm NAME ROLE
@@ -106,7 +107,10 @@ from the registry's address.
 **`set stop NAME`** drops the set from the active list and releases its roles
 from their launches. A launch is stopped once no active set holds it, unless
 it's `manual` (a person started it; it keeps running, just without the role).
-It's stopped after its open requests finish (or 2 minutes).
+It's stopped after its open requests finish (or 2 minutes). **`set own NAME
+[ROLE…]`** clears `manual` on the set's launches, so a set adopted from what was
+already running stops and moves them like the ones it started; `set show`
+marks the launches still manual "by hand".
 
 **Stopping a set's launch by hand** (`llmctl stop` or `pause`) asks:
 

@@ -5422,6 +5422,7 @@ def _role_where(r: dict, drained: set[str] = frozenset()) -> str:
     if r["node"] is None:
         return "not running"
     return f"{r['node']} ({r['launch']}, {r['status']}" + \
+        (", by hand" if r.get("manual") else "") + \
         (", drained: moving)" if r["node"] in drained else ")")
 
 
@@ -5491,6 +5492,9 @@ def set_show(name: str) -> None:
     click.echo(f"  {'ROLE':<{w0}}  {'WHERE':<{w1}}  PINS")
     for role, where, pins in rows:
         click.echo(f"  {role:<{w0}}  {where:<{w1}}  {pins}")
+    if any(r.get("manual") for r in st["roles"]):
+        click.echo(f"\"by hand\": you started it, so it keeps running when the set lets it "
+                   f"go. `llmctl set own {name}` hands it to the set.")
 
 
 @set_group.command("new")
@@ -5606,8 +5610,19 @@ def set_start(name: str, wait: bool) -> None:
 @click.argument("name")
 def set_stop(name: str) -> None:
     """Stop set NAME: its roles are let go, and a model stops once no running
-    set needs it, after its open requests. Models started by hand keep running."""
+    set needs it, after its open requests. Models started by hand keep running,
+    unless handed to the set (`llmctl set own`)."""
     _echo_lines(_sets_call({"op": "stop", "set": name}, timeout=120))
+
+
+@set_group.command("own")
+@click.argument("name")
+@click.argument("roles", nargs=-1)
+def set_own(name: str, roles: tuple[str, ...]) -> None:
+    """Hand set NAME the models it took over from you (started by hand), for
+    ROLES or all its roles: from now on they stop when the set lets them go,
+    like the ones it started. `llmctl set show` marks the others "by hand"."""
+    _echo_lines(_sets_call({"op": "own", "set": name, "roles": list(roles)}, timeout=60))
 
 
 @set_group.command("add")

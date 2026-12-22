@@ -358,12 +358,39 @@ def test_a_model_started_by_hand_is_taken_over_and_kept(nodes):
     _sets(nodes, op="role-put", role="chat", pins=["ws:aio", "orin:qs"])
     _sets(nodes, op="set-new", set="notes", roles=["chat"])
     reply = _sets(nodes, op="start", set="notes")
-    assert "chat: qwen4-aio on ws serves it" in reply["message"] and ws.calls == []
+    assert "chat: qwen4-aio on ws serves it (started by hand: kept when let go)" in \
+        reply["message"] and ws.calls == []
     assert ws.g.local.serving.of("qwen4-aio")["manual"] is True
     reply = _sets(nodes, op="stop", set="notes")
     assert any("started by hand" in m for m in reply["message"])
     time.sleep(0.2)
     assert ws.running() == ["qwen4-aio"] and ws.g.local.serving.of("qwen4-aio") is None
+
+
+def test_own_hands_a_set_what_it_took_over(nodes):
+    ws = nodes["ws"]
+    ws._write(["qwen4-aio"])
+    ws.g.heartbeat_once()
+    _sets(nodes, op="role-put", role="chat", pins=["ws:aio", "orin:qs"])
+    _sets(nodes, op="set-new", set="notes", roles=["chat"])
+    reply = _sets(nodes, op="start", set="notes")
+    assert any("started by hand: kept when let go" in m for m in reply["message"])
+    assert reply["sets"]["notes"]["roles"][0]["manual"] is True
+    status, reply = _call(nodes["lab"].g, sm.REGISTRY_PATH, {"op": "own", "set": "nope"},
+                          {"X-Llmctl-Token": TOKEN})
+    assert status == 400 and "No set nope" in reply["error"]["message"]
+    reply = _sets(nodes, op="own", set="notes")
+    assert reply["message"] == ["chat: qwen4-aio on ws is the set's now"]
+    assert ws.g.local.serving.of("qwen4-aio")["manual"] is False
+    assert reply["sets"]["notes"]["roles"][0]["manual"] is False
+    assert _sets(nodes, op="own", set="notes")["message"] == \
+        ["notes: no model of it was started by hand."]
+    events = [json.loads(x) for x in (nodes["lab"].g.local.state_file.parent /
+                                      "events.jsonl").read_text().splitlines()]
+    assert [(e["model"], e["event"], e.get("launch")) for e in events[-1:]] == \
+        [("role:chat", "set_own", "qwen4-aio")]
+    _sets(nodes, op="stop", set="notes")
+    assert _until(lambda: ws.running() == [])                      # stopped like its own
 
 
 def test_no_room_goes_to_the_next_node_or_nowhere(nodes):
@@ -708,7 +735,8 @@ def test_a_model_stood_aside_by_hand_runs_elsewhere_then_comes_back(nodes, monke
     # gpuq starts aio again: taken over, then orin's copy goes.
     ws._write(["qwen4-aio"])
     ws.g.heartbeat_once()
-    assert lab.sets_tick(m, now=3000) == ["chat: qwen4-aio on ws serves it"]
+    assert lab.sets_tick(m, now=3000) == \
+        ["chat: qwen4-aio on ws serves it (started by hand: kept when let go)"]
     assert lab.sets_store.load()["aside"] == {}
     assert _until(lambda: _ready(ws, "qwen4-aio"))
     ws.g.heartbeat_once()

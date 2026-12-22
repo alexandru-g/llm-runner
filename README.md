@@ -2184,7 +2184,8 @@ llmctl set stop notes
   is used as it is.
 - **Stopping.** `set stop` lets the set's roles go. A model stops once no
   running set needs it, after its open requests finish; one you started by
-  hand keeps running.
+  hand keeps running (`set show` marks it "by hand"), until you hand it to
+  the set with `llmctl set own notes`.
 - **Keeping them running.** The registry checks the running sets every 15
   seconds:
   - a node that goes away keeps its roles for 2 minutes (a gateway restart

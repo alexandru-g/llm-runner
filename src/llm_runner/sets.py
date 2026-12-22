@@ -147,6 +147,18 @@ class Serving:
             self._save(launches)
             return freed
 
+    def own(self, launch: str) -> bool:
+        """``launch``, started by hand, belongs to its sets now: it stops when
+        they let it go. False if it serves no set here."""
+        with self._lock:
+            launches = self.load()
+            entry = launches.get(launch)
+            if entry is None:
+                return False
+            entry["manual"] = False
+            self._save(launches)
+            return True
+
     def forget(self, launch: str) -> dict | None:
         """``launch`` was stopped by hand: it serves nothing any more."""
         with self._lock:
@@ -353,6 +365,7 @@ class Copy:
     roles: dict[str, list[str]]         # role -> sets it serves it for
     pin: str | None                     # the pin it runs as, if any
     priority: int = 0
+    manual: bool = False                # started by hand: kept when let go
 
 
 @dataclass
@@ -412,7 +425,8 @@ def copies(nodes: list[dict]) -> list[Copy]:
             info = m.get("llmctl") or {}
             out.append(Copy(n["node"], m["id"], info.get("status", "unknown"),
                             {r: list(s) for r, s in (info.get("roles") or {}).items()},
-                            as_pin.get(m["id"]), int(n.get("priority", 0))))
+                            as_pin.get(m["id"]), int(n.get("priority", 0)),
+                            bool(info.get("manual"))))
     return out
 
 
@@ -597,6 +611,7 @@ def status(data: dict, nodes: list[dict]) -> dict:
                    "node": here[0].node if here else None,
                    "launch": here[0].launch if here else None,
                    "status": here[0].status if here else None,
+                   "manual": bool(here and here[0].manual),
                    "copies": len(here)}
             rows.append(row)
         if not v["active"]:

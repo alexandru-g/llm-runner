@@ -7,6 +7,20 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.49.3] - 2026-12-22
+
+### Added
+
+- `llmctl set own NAME [ROLES]` hands a set the models it took over from you
+  (started by hand), so they stop and move with the set like the ones it
+  started. `llmctl set show` marks the others "by hand", and `set start` says
+  when it takes one over.
+
+### Fixed
+
+- The registry's `llmctl events` lists a set's moves as `role:NAME` (the model
+  is in the line); they were listed under the model's name.
+
 ## [1.49.2] - 2026-12-22
 
 ### Fixed

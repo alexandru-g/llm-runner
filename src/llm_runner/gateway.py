@@ -1098,7 +1098,8 @@ class Gateway:
             logs.emit(f"sets: {launch} serves {role} ({', '.join(sets)})", event="sets",
                       action="adopt", model=launch, role=role, sets=sets)
             self._refresh()
-            return 200, {"launch": launch, "message": f"{launch} on {self.node} serves it"}
+            return 200, {"launch": launch, "manual": (serving.of(launch) or {}).get("manual"),
+                         "message": f"{launch} on {self.node} serves it"}
         if op == "release":
             freed = []
             drained = self.local.drain.get() is not None
@@ -1112,6 +1113,15 @@ class Gateway:
                           action="release", role=role, sets=sets, models=freed)
             self._refresh()
             return 200, {"stopping": freed}
+        if op == "own":
+            launch = str(req.get("launch") or "")
+            if not serving.own(launch):
+                return 404, {"error": {"code": "model_not_found",
+                                       "message": f"{launch} serves no set on {self.node}."}}
+            logs.emit(f"sets: {launch} belongs to its sets now", event="sets", action="own",
+                      model=launch)
+            self._refresh()
+            return 200, {"launch": launch}
         if op == "pin":
             launch, name = str(req.get("launch") or ""), str(req.get("name") or "")
             code, out = self.llmctl("pin", launch, name)
@@ -1168,6 +1178,8 @@ class Gateway:
                 if status != 200:
                     raise sets_mod.SetError(reply.get("error", {}).get("message", "failed"))
                 return 200, self.sets_view(store.load(), [reply.get("message") or ""])
+            if op == "own":
+                return 200, self.sets_view(store.load(), self.own(store.load(), req))
             with store.lock:
                 data = store.load()
                 if op != "status":
@@ -1192,6 +1204,34 @@ class Gateway:
             lines += self.place(data)
         return 200, self.sets_view(store.load(), lines)
 
+    def own(self, data: dict, req: dict) -> list[str]:
+        """Op ``own``: the models a set took over from a person (started by
+        hand) become the set's, so they stop when it lets them go."""
+        name = str(req.get("set") or "")
+        if name not in data["sets"]:
+            raise sets_mod.SetError(f"No set {name}.")
+        roles = list(req.get("roles") or data["sets"][name]["roles"])
+        for r in roles:
+            if r not in data["sets"][name]["roles"]:
+                raise sets_mod.SetError(f"{r} isn't in set {name}.")
+        lines = []
+        for node in self.table.snapshot():
+            for m in node.get("models") or []:
+                info = m.get("llmctl") or {}
+                mine = [r for r in roles if name in (info.get("roles") or {}).get(r, [])]
+                if not mine or not info.get("manual"):
+                    continue
+                status, reply = self._to_node(node, "own", {"launch": m["id"]})
+                for r in mine:
+                    if status == 200:
+                        what = f"{m['id']} on {node['node']} is the set's now"
+                        self._set_event(r, "own", what, [name], node=node["node"],
+                                        model=m["id"])
+                    else:
+                        what = reply.get("error", {}).get("message", status)
+                    lines.append(f"{r}: {what}")
+        return lines or [f"{name}: no model of it was started by hand."]
+
     def _node_row(self, name: str) -> dict:
         node = next((n for n in self.table.snapshot() if n["node"] == name), None)
         if node is None:
@@ -1215,7 +1255,10 @@ class Gateway:
                 status, reply = self._to_node(by_node[a.node], a.kind, body)
                 if status == 200:
                     what = (f"started {a.pin} on {a.node}" if a.kind == "start" else
-                            f"{a.launch} on {a.node} serves it" if a.kind == "adopt" else
+                            f"{a.launch} on {a.node} serves it"
+                            + (" (started by hand: kept when let go)"
+                               if reply.get("manual") else "")
+                            if a.kind == "adopt" else
                             f"let go of {a.launch} on {a.node}"
                             + (", stopping it once its requests are done"
                                if reply.get("stopping") else ""))
@@ -1255,9 +1298,11 @@ class Gateway:
     def _set_event(self, role: str, event: str, detail: str, sets: list[str] | None = None,
                    level: str = "info", **fields) -> None:
         """A line in the registry's `llmctl events` (as role:NAME) and its log."""
+        model = fields.get("model")
         proc.record_event(f"role:{role}", f"set_{event}", detail,
                           state_dir=self.local.state_file.parent,
-                          sets=",".join(sets) if sets else None, **fields)
+                          sets=",".join(sets) if sets else None, launch=model,
+                          **{k: v for k, v in fields.items() if k != "model"})
         logs.emit(f"sets: {role}: {detail}", event="sets", level=level, action=event,
                   role=role, **fields)
 
