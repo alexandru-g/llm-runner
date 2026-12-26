@@ -472,6 +472,9 @@ def _strata_cmd(ctx: click.Context, server: str, model_path: Path, *, name: str,
         draft = backends.strata_drafter(model_path)
         if draft is not None:
             click.echo(f"Drafter: DFlash2 at {draft} (--no-draft to leave it out).")
+        else:
+            click.echo(f"No DFlash2 drafter: none at {model_path.parent / '.dflash2'}. "
+                       "Strata drafts with the model's own MTP layer if it has one.")
     if backends.is_jetson() and not any(a.split("=")[0] == "--kv-resident" for a in extra):
         # Strata sizes itself like a graphics card with that much memory and keeps only the newest
         # 16k tokens of KV cache resident; with memory shared with the CPU that streaming only costs
@@ -3685,7 +3688,7 @@ def show(identifier: str | None) -> None:
     if target.env:
         click.echo("Env:     " + " ".join(f"{k}={v}" for k, v in target.env.items()))
     spec = [f for f in ("--model-draft", "--spec-type", "--spec-draft-n-max",
-                        "--speculative-config")
+                        "--speculative-config", "--draft-model")
             if f in target.cmd]
     click.echo("Spec:    " + ("yes (" + ", ".join(spec) + ")" if spec else "no"))
     click.echo("\nCommand:")
@@ -3878,7 +3881,7 @@ def speedtest(identifiers: tuple[str, ...], profile: str | None, menu: bool | No
 
     def as_dict(t, values, rows, header):
         return {"name": t.name, "backend": t.backend, "port": t.port, "kind": t.kind,
-                "drafter": t.drafter, "options": values, **header, "results": rows}
+                "drafter": st.has_drafter(t, header), "options": values, **header, "results": rows}
 
     done = [(kind, t, rows, header, values) for kind, _, values in plans
             for t, rows, header in results[kind]]
@@ -6273,8 +6276,8 @@ def _fetch_generation_config(info, repo_id: str, target_dir: Path) -> None:
         return
 
 
-# A model folder's subfolder per format (`download --into`): every variant of
-# one model under one folder, which is then their group.
+# A model folder's subfolder per format: every variant of one model under one
+# folder, which is then their group.
 _FORMAT_DIRS = {"gguf": "gguf", "checkpoint": "checkpoint", "cv": "cv"}
 
 
@@ -6288,10 +6291,35 @@ def _check_into(into: str) -> None:
                                  param_hint="--into")
 
 
+def _holds_format(folder: Path, kind: str) -> bool:
+    """``folder`` has a model of this format right in it, not in a subfolder."""
+    if kind == "gguf":
+        return any(folder.glob("*.gguf"))
+    checkpoint = backends.is_diffusers_dir(folder) or backends.is_hf_model_dir(folder)
+    return checkpoint if kind == "checkpoint" else not checkpoint and cv.is_cv_dir(folder)
+
+
 def _download_dir(repo_id: str, subdir: str | None, into: str | None, kind: str) -> Path:
-    if into:
-        return MODELS_DIR / into / _FORMAT_DIRS[kind]
-    return MODELS_DIR / (subdir or _derive_subdir(repo_id))
+    """Where a download goes: ``--subdir`` as given, else the format's subfolder
+    of the model folder (``--into``, or the repo's name).
+
+    Without either flag a model already lying right in its folder (the layout
+    before 1.51) keeps it: a new quant belongs beside the projector and drafter
+    it shares. So does a download of that time that was interrupted."""
+    if subdir:
+        return MODELS_DIR / subdir
+    folder = MODELS_DIR / (into or _derive_subdir(repo_id))
+    sub = folder / _FORMAT_DIRS[kind]
+    if into or not folder.is_dir():
+        return sub
+    flat = _holds_format(folder, kind)
+    if flat and _read_source(folder).get("repo_id") == repo_id:
+        return folder
+    if sub.is_dir():
+        return sub
+    unfinished = (folder / ".cache" / "huggingface").is_dir() and not any(
+        _holds_format(folder, k) for k in _FORMAT_DIRS)
+    return folder if flat or unfinished else sub
 
 
 def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
@@ -6511,7 +6539,8 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
 @click.option("--no-draft", is_flag=True,
               help="Don't download the speculative/MTP drafter alongside the quant.")
 @click.option("--subdir", default=None,
-              help=f"Override target subdir under {MODELS_DIR} (default: derived from repo name).")
+              help=f"Put the files right in this folder under {MODELS_DIR} (default: a "
+                   "folder named after the repo, with a subfolder for the format).")
 @click.option("--hf", is_flag=True,
               help="Fetch the repo as a Hugging Face checkpoint for vllm "
                    "(safetensors + config) even if it also has GGUFs. "
@@ -6520,9 +6549,10 @@ def _run_download(repo_id: str, filename: str | None, no_mmproj: bool,
               help="Give the model this label besides the detected ones, without the "
                    "checklist (repeatable).")
 @click.option("--into", "into", default=None, metavar="MODEL-FOLDER",
-              help="Put it in this model folder, in a subfolder for its format: gguf/, "
-                   "checkpoint/ (vllm, decider, diffusers) or cv/. Every variant in one "
-                   "model folder shares its group, e.g. --into inkling-2-mini.")
+              help="The model folder, instead of one named after the repo. The files go "
+                   "to its subfolder for their format: gguf/, checkpoint/ (vllm, decider, "
+                   "diffusers) or cv/. Every variant in one model folder shares its "
+                   "group, e.g. --into inkling-2-mini.")
 def download(repo_id: str, filename: str | None, no_mmproj: bool, no_draft: bool,
              subdir: str | None, hf: bool, with_labels: tuple[str, ...],
              into: str | None) -> None:
@@ -6532,6 +6562,10 @@ def download(repo_id: str, filename: str | None, no_mmproj: bool, no_draft: bool
     Checkpoint repos (safetensors): snapshot the whole repo (served by vllm).
     ONNX repos (e.g. onnx-community's): pick one graph, a CV model (served by
     ONNX Runtime, or Triton with `run --backend triton`).
+
+    The files go to a folder named after the repo, in a subfolder for their
+    format: gguf/, checkpoint/ or cv/. A model that already lies right in its
+    folder stays there, and new files of that format join it.
 
     Examples:
 
@@ -6581,8 +6615,9 @@ def _label_download(folder: Path, extra: list[str]) -> None:
         click.echo(f"Labels of {k}: {', '.join(labels_mod.of_spec(s)) or '(none)'}")
 
 
-def _resolve_update_target(target: str | None) -> tuple[str, Path, str | None]:
-    """Resolve an `update` TARGET to (repo_id, model_folder, known_filename).
+def _resolve_update_target(target: str | None) -> tuple[str, Path | None, str | None]:
+    """Resolve an `update` TARGET to (repo_id, model_folder, known_filename);
+    no folder for a repo that isn't on disk yet.
 
     TARGET may be a model key (repo read from its provenance sidecar), a repo id
     (owner/name), or None (pick from models that have a recorded source).
@@ -6621,7 +6656,12 @@ def _resolve_update_target(target: str | None) -> tuple[str, Path, str | None]:
             f"tracking, or placed manually). Run `llmctl update <repo_id>` to point "
             f"at its Hugging Face repo.")
     if "/" in target:
-        return target, MODELS_DIR / _derive_subdir(target), None
+        # Where this repo was downloaded to, else where a download would go.
+        folder = MODELS_DIR / _derive_subdir(target)
+        for d in (folder, *(folder / sub for sub in _FORMAT_DIRS.values())):
+            if _read_source(d).get("repo_id") == target:
+                return target, d, None
+        return target, None, None
     raise click.BadArgumentUsage(
         f"'{target}' is not a known model key or a repo id (owner/name).")
 
@@ -6646,7 +6686,7 @@ def update(target: str | None, filename: str | None, no_mmproj: bool,
     if filename is None:
         filename = known_file  # may be None for a repo-id target → show picker
     click.echo(f"Updating from {repo_id}")
-    hf = _read_source(target_dir).get("format") == "hf"
+    hf = target_dir is not None and _read_source(target_dir).get("format") == "hf"
     _run_download(repo_id, filename, no_mmproj, no_draft, subdir=None,
                   revalidate=True, target_dir=target_dir, hf=hf)
 

@@ -70,7 +70,8 @@ class Target:
     def drafter(self) -> bool:
         # --spec-type alone: the model's own MTP layers (`run --draft builtin`).
         return any(f in self.cmd for f in ("--model-draft", "-md", "--spec-type",
-                                           "--speculative-config", "--speculative-algorithm"))
+                                           "--speculative-config", "--speculative-algorithm",
+                                           "--draft-model"))
 
 
 def kind_of(backend: str, cmd: list[str]) -> str:
@@ -584,6 +585,32 @@ def context_size(t: Target) -> int | None:
     return None
 
 
+def strata_drafting(t: Target) -> str | None:
+    """What Strata drafts with, by its own account: ``dflash2``, ``mtp`` (the
+    model's own layer, which it uses without being asked) or ``off``."""
+    if t.backend != STRATA:
+        return None
+    try:
+        engine = _get_json(t, "/metrics", timeout=2).get("engine")
+    except (OSError, ValueError, AttributeError):
+        return None
+    drafting = engine.get("drafting") if isinstance(engine, dict) else None
+    return drafting if isinstance(drafting, str) and drafting else None
+
+
+def has_drafter(t: Target, header: dict) -> bool:
+    drafting = header.get("drafting")
+    return drafting != "off" if drafting else t.drafter
+
+
+def _drafter_text(t: Target, header: dict) -> str:
+    if not has_drafter(t, header):
+        return "no drafter"
+    kind = {"dflash2": "DFlash2", "mtp": "MTP"}.get(header.get("drafting") or "",
+                                                    header.get("drafting"))
+    return f"drafter {kind}" if kind else "drafter on"
+
+
 _SPEC_METRICS = ("vllm:spec_decode_num_accepted_tokens", "vllm:spec_decode_num_draft_tokens")
 
 
@@ -936,7 +963,7 @@ def _setup(t: Target, header: dict) -> str:
     if header.get("ctx"):
         bits.append(f"ctx {header['ctx']:,}")
     if t.kind == TEXT:
-        bits.append("drafter on" if t.drafter else "no drafter")
+        bits.append(_drafter_text(t, header))
         if t.completion:
             bits.append("raw completions")
     return " · ".join(bits)
@@ -1063,7 +1090,7 @@ def render(t: Target, values: dict, rows: list[dict], header: dict) -> str:
     if header.get("ctx"):
         bits.append(f"ctx {header['ctx']:,}")
     if kind == TEXT:
-        bits.append("drafter on" if t.drafter else "no drafter")
+        bits.append(_drafter_text(t, header))
         if t.completion:
             bits.append("raw completions")
     lines.append(f"speedtest  {t.name}  ({' · '.join(bits)})")
@@ -1168,6 +1195,8 @@ def run(t: Target, values: dict, *, echo: Callable[[str], None] = lambda _m: Non
 
     ctx = context_size(t) if t.kind in (TEXT, EMBED) else None
     header["ctx"] = ctx
+    if drafting := strata_drafting(t):
+        header["drafting"] = drafting
     cal = Calibration()
     measure: Callable[[int], int | None] = {
         TEXT: lambda w: text_tokens(t, model, w, rng),

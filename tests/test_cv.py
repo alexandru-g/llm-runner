@@ -666,7 +666,7 @@ def test_download_an_onnx_repo(tmp_path, models, monkeypatch):
     assert out.exit_code == 0, out.output
     assert sorted(got) == ["README.md", "config.json", "onnx/model_fp16.onnx",
                            "preprocessor_config.json"]
-    d = models / "rfdetr_small-onnx"
+    d = models / "rfdetr_small-onnx" / "cv"
     m = cv.load(d)
     assert m.onnx == d / "onnx" / "model_fp16.onnx" and m.license == "apache-2.0"
     assert m.meta["revision"] == "abc123" and m.meta["source"] == "onnx-community/rfdetr_small-ONNX"
@@ -674,5 +674,11 @@ def test_download_an_onnx_repo(tmp_path, models, monkeypatch):
                                   "max": "16x3x512x512"}
     assert json.loads((d / ".llmctl-source.json").read_text())["format"] == "onnx"
     listing = CliRunner().invoke(cli.cli, ["list"]).output
-    row = next(line for line in listing.splitlines() if line.startswith("rfdetr_small-onnx"))
+    row = next(line for line in listing.splitlines() if line.startswith("rfdetr_small-onnx-cv"))
     assert "onnx" in row and "abc123" in row and "apache-2.0" in row
+    # One downloaded before 1.51 lies right in its folder, and stays there.
+    d.rename(models / "tmp")
+    d.parent.rmdir()
+    (models / "tmp").rename(d.parent)
+    where = lambda kind: cli._download_dir("o/rfdetr_small-ONNX", None, None, kind)  # noqa: E731
+    assert where("cv") == d.parent and where("checkpoint") == d.parent / "checkpoint"

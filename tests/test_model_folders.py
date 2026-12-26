@@ -126,9 +126,64 @@ def test_download_into_puts_each_format_in_its_subfolder(folders):
     assert cli._download_dir("unsloth/X-GGUF", None, "x", "gguf") == m / "x" / "gguf"
     assert cli._download_dir("org/X", None, "x", "checkpoint") == m / "x" / "checkpoint"
     assert cli._download_dir("onnx-community/X", None, "x", "cv") == m / "x" / "cv"
-    assert cli._download_dir("unsloth/X-GGUF", None, None, "gguf") == m / "x"   # as before
+    assert cli._download_dir("unsloth/X-GGUF", "x", None, "gguf") == m / "x"    # --subdir: as given
     r = CliRunner().invoke(cli.cli, ["download", "a/b", "--into", "x", "--subdir", "y"])
     assert r.exit_code != 0
+
+
+def test_a_plain_download_picks_the_formats_subfolder(folders):
+    m = registry.MODELS_DIR
+    for repo, kind in (("unsloth/New-GGUF", "gguf"), ("org/New", "checkpoint"),
+                       ("onnx-community/New", "cv")):
+        assert cli._download_dir(repo, None, None, kind) == m / "new" / kind
+    # Another quant joins the first one, wherever it lies.
+    assert cli._download_dir("unsloth/Inkling-GGUF", None, None, "gguf") == m / "inkling" / "gguf"
+    assert cli._download_dir("unsloth/Gemma-GGUF", None, None, "gguf") == m / "gemma"
+    # A flat folder keeps its format; another format gets its subfolder.
+    assert cli._download_dir("google/Gemma", None, None, "checkpoint") == m / "gemma" / "checkpoint"
+    _checkpoint(m / "flat-hf")
+    assert cli._download_dir("org/Flat-HF", None, None, "checkpoint") == m / "flat-hf"
+    assert cli._download_dir("unsloth/Flat-HF-GGUF", None, None, "gguf") == m / "flat-hf" / "gguf"
+    _cv_folder(m, "flat-cv")
+    assert cli._download_dir("org/flat-cv", None, None, "cv") == m / "flat-cv"
+
+
+def test_a_download_with_both_layouts_goes_back_to_its_own(folders):
+    m = registry.MODELS_DIR
+    _gguf(m / "inkling" / "Inkling-Q2.gguf")
+    assert cli._download_dir("a/Inkling-GGUF", None, None, "gguf") == m / "inkling" / "gguf"
+    cli._write_source(m / "inkling", "b/Inkling-GGUF", ["Inkling-Q2.gguf"])
+    assert cli._download_dir("b/Inkling-GGUF", None, None, "gguf") == m / "inkling"
+    assert cli._download_dir("a/Inkling-GGUF", None, None, "gguf") == m / "inkling" / "gguf"
+
+
+def test_an_interrupted_flat_download_resumes_where_it_was(folders):
+    m = registry.MODELS_DIR
+    (m / "half" / ".cache" / "huggingface" / "download").mkdir(parents=True)
+    assert cli._download_dir("org/Half", None, None, "checkpoint") == m / "half"
+
+
+def test_update_by_repo_finds_the_folder(folders):
+    m = registry.MODELS_DIR
+    cli._write_source(m / "inkling" / "gguf", "u/Inkling-GGUF", ["Inkling-Q4_K_XL.gguf"])
+    cli._write_source(m / "gemma", "u/Gemma-GGUF", ["Gemma-Q4.gguf"])
+    assert cli._resolve_update_target("u/Inkling-GGUF")[1] == m / "inkling" / "gguf"
+    assert cli._resolve_update_target("u/Gemma-GGUF")[1] == m / "gemma"
+    assert cli._resolve_update_target("u/Absent-GGUF")[1] is None
+
+
+def test_a_new_checkpoint_answers_to_its_folders_name(folders):
+    """`download org/X` then `run x` works as it did when X lay right in x/."""
+    m = registry.MODELS_DIR
+    _checkpoint(m / "qwen3-8b" / "checkpoint")
+    specs = _specs()
+    assert registry.resolve_key("qwen3-8b", specs)[0] == "qwen3-8b-checkpoint"
+    assert registry.resolve_key("inkling", specs) == (None, None)      # two models: say which
+    assert registry.resolve_key("gemma", specs) == (None, None)        # a GGUF's name is its file's
+    res = CliRunner().invoke(cli.cli, ["run", "qwen3-8b", "--no-menu", "--port", "8174"])
+    assert res.exit_code == 0, res.output
+    running = {p.name: p.group for p in proc.list_running()}
+    assert running["qwen3-8b-checkpoint"] == "qwen3-8b"                # clients' name for it
 
 
 def test_import_into_a_model_folder(folders, tmp_path):

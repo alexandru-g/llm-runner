@@ -379,12 +379,19 @@ def strata_version(server_script: str | Path) -> str | None:
 def strata_drafter(model_path: Path) -> Path | None:
     """A DFlash2 drafter kept with a Qwen4 GGUF: ``.dflash2/`` beside it (a
     Hugging Face folder with model.safetensors and config.json, or a packed
-    ``*.pack``). Hidden, so model discovery doesn't list it as a model."""
-    d = model_path.parent / ".dflash2"
-    if (d / "model.safetensors").is_file() and (d / "config.json").is_file():
-        return d
-    packs = sorted(d.glob("*.pack")) if d.is_dir() else []
-    return packs[0] if packs else None
+    ``*.pack``). Hidden, so model discovery doesn't list it as a model.
+
+    Else the one elsewhere in the same model folder, as the GGUF can lie right
+    in it or in its ``gguf/``: ``<model>/.dflash2`` or ``<model>/gguf/.dflash2``."""
+    here = model_path.parent
+    other = here.parent if here.name == "gguf" else here / "gguf"
+    for d in (here / ".dflash2", other / ".dflash2"):
+        if (d / "model.safetensors").is_file() and (d / "config.json").is_file():
+            return d
+        packs = sorted(d.glob("*.pack")) if d.is_dir() else []
+        if packs:
+            return packs[0]
+    return None
 
 
 _STRATA_SHARD1 = re.compile(r"-00001-of-00002\.gguf$", re.IGNORECASE)

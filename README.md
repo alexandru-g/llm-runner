@@ -581,21 +581,27 @@ manifest.
 
 ### Layout convention
 
-`llmctl download` writes one folder per HF repo; multiple quants of the same
-base model share a folder along with a single shared mmproj:
+`llmctl download` writes one folder per HF repo, with a subfolder for the
+format: `gguf/`, `checkpoint/` or `cv/` (1.51). Multiple quants of the same base
+model share a folder along with a single shared mmproj:
 
 ```
 $MODELS_DIR/
-├── gemma-4-e4b-it/
+├── gemma-4-e4b-it/gguf/
 │   ├── gemma-4-E4B-it-Q4_K_M.gguf
 │   ├── gemma-4-E4B-it-Q8_0.gguf
 │   └── mmproj-F16.gguf                  ← shared by both quants
-├── gemma-4-31b-it/
+├── gemma-4-31b-it/gguf/
 │   ├── gemma-4-31B-it-Q4_K_M.gguf
 │   └── gemma-4-31B-it-Q8_0-MTP.gguf     ← MTP drafter, auto-attached on run
-└── qwen3-8b/
-    └── Qwen3-8B-Q5_K_M.gguf
+└── qwen3-8b/checkpoint/
+    └── config.json, *.safetensors       ← `llmctl run qwen3-8b`
 ```
+
+Files right in the model's folder, without the subfolder, work the same: that
+is where downloads went before 1.51. Nothing is moved, and a download of that
+format joins the files already there, beside their mmproj and drafter.
+`--subdir FOLDER` puts files right in a folder of your choice.
 
 If you place GGUFs manually, follow the same convention: each base model in
 its own folder, with its `mmproj` and/or drafter alongside. A GGUF whose name
@@ -612,12 +618,15 @@ $MODELS_DIR/inkling-2-mini/          ← group inkling-2-mini
 └── cv/            an ONNX model                                  (onnx/triton)
 ```
 
-`llmctl download REPO --into inkling-2-mini` (and `import`/`install --into`)
-puts a GGUF repo in `gguf/`, a checkpoint (vllm, decider, diffusers) in
-`checkpoint/` and an ONNX model in `cv/`. GGUFs keep their file names as ids
+`llmctl download` puts a GGUF repo in `gguf/`, a checkpoint (vllm, decider,
+diffusers) in `checkpoint/` and an ONNX model in `cv/`, in a folder named after
+the repo; `--into inkling-2-mini` names the folder (also for `import` and
+`install`, which make a subfolder only with it). GGUFs keep their file names as ids
 (`inkling-2-mini-ud-q4_k_xl`); a directory model inside a model folder is
 named by its path (`inkling-2-mini-checkpoint`), so every model's
-`checkpoint/` differs. The old layout (GGUFs right in the model folder) is
+`checkpoint/` differs. While it's the only model in its folder, the folder's
+name works too (`llmctl run qwen3-8b`), and clients can always ask for the
+folder's name, its group. The old layout (GGUFs right in the model folder) is
 the same group as before, and the two can mix. Each format keeps its own
 download record, labels, `generation_config.json` and caches; `llmctl rm`
 deletes one format's subfolder, then the model folder when it's empty, and
@@ -1049,7 +1058,8 @@ it on the GPU, and the engram streamed from disk). What llmctl passes:
 - `--ctx-size`, `--n-parallel`, `--no-reasoning`, `--no-vision`;
 - `--kv-quant` only when given (`q8_0` is Strata's int8, `f16`, `q4_0`);
 - the DFlash2 drafter: a `.dflash2` folder beside the GGUF (config.json +
-  model.safetensors of `incoai/Qwen4-35B-A3B-DFlash2`) is used by itself, or
+  model.safetensors of `incoai/Qwen4-35B-A3B-DFlash2`) is used by itself (also
+  one level up or down, when only one of the two is in the model's `gguf/`), or
   `--draft FOLDER|FILE.pack`; `--no-draft` turns drafting off;
 - anything else after `-X`, e.g. `-X "--kv-resident 16384 --kv-early-pf on"`
   (keep only the newest 16k tokens of KV on the GPU and stream the rest).

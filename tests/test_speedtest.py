@@ -453,3 +453,27 @@ def test_builtin_mtp_counts_as_a_drafter():
                     cmd=("llama-server", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2"))
     plain = st.Target("q", "llama", 8080, "text", cmd=("llama-server", "--ctx-size", "4096"))
     assert mtp.drafter and not plain.drafter
+
+
+def test_stratas_drafter_is_the_one_it_reports(monkeypatch):
+    """The header said "no drafter" while Strata drafted, with DFlash2 or its own MTP."""
+    df2 = st.Target("q", "strata", 8080, "text", cmd=("strata_server.py", "--draft-model", "d"))
+    bare = st.Target("q", "strata", 8080, "text", cmd=("strata_server.py",))
+    said = {}
+    monkeypatch.setattr(st, "_get_json", lambda t, path, timeout=5: said["reply"])
+
+    def head(t, reply):
+        said["reply"] = reply
+        d = st.strata_drafting(t)
+        header = {"drafting": d} if d else {}
+        return st.render(t, _values(st.TEXT), [], header).splitlines()[0], st.has_drafter(t, header)
+    line, on = head(df2, {"engine": {"drafting": "dflash2"}})
+    assert "drafter DFlash2" in line and on
+    line, on = head(bare, {"engine": {"drafting": "mtp"}})
+    assert "drafter MTP" in line and on
+    line, on = head(bare, {"engine": {"drafting": "off"}})
+    assert "no drafter" in line and not on
+    for reply in ({}, {"engine": None}, []):                    # an older server: by its command
+        assert "drafter on" in head(df2, reply)[0] and "no drafter" in head(bare, reply)[0]
+    llama = st.Target("q", "llama", 8080, "text", cmd=("llama-server",))
+    assert st.strata_drafting(llama) is None

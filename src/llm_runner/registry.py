@@ -436,13 +436,24 @@ def default_group(model_path: Path, models_dir: Path | None = None) -> str:
 
 
 def legacy_keys(specs: dict) -> dict[str, str]:
-    """``{bare folder name: key}`` for directory models inside a model folder,
-    whose key before 1.24 was their folder's own name (``hf-text`` is now
-    ``winnow-12b-hf-text``), so the old name keeps working."""
+    """``{old name: key}`` for directory models inside a model folder, so the
+    old names keep working: their folder's own name, the key before 1.24
+    (``hf-text`` is now ``winnow-12b-hf-text``), and the model folder's name,
+    the key of a download before 1.51 (``qwen3-8b`` is now
+    ``qwen3-8b-checkpoint``), when it's the only model in there."""
     out: dict[str, list[str]] = {}
+    folders: dict[str, list[str]] = {}
+    for key, spec in specs.items():
+        if top := default_group(spec.model_path):
+            folders.setdefault(top, []).append(key)
+    for top, keys in folders.items():
+        if len(keys) == 1 and specs[keys[0]].model_path.is_dir():
+            out[top] = keys
     for key, spec in specs.items():
         if spec.model_path.is_dir() and key != spec.model_path.name.lower():
-            out.setdefault(spec.model_path.name.lower(), []).append(key)
+            names = out.setdefault(spec.model_path.name.lower(), [])
+            if key not in names:
+                names.append(key)
     return {old: keys[0] for old, keys in out.items() if len(keys) == 1 and old not in specs}
 
 

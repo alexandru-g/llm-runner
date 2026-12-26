@@ -73,7 +73,8 @@ against it.
 - Model keys: a GGUF's is its file name; a directory model's is its folder's
   name, and (since 1.24) for one inside a model folder its path joined by '-'
   (`winnow-12b/hf-text` → `winnow-12b-hf-text`; the old name is still
-  accepted). The default group is (since 1.24) the top folder under
+  accepted, and since 1.51 the model folder's name while it holds one model).
+  The default group is (since 1.24) the top folder under
   MODELS_DIR.
 - (since 1.23) `llmctl run … --estimate --json` prints one object without
   starting anything: `name`, `backend`, `mib` (the estimate, or null),

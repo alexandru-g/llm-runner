@@ -71,6 +71,29 @@ def test_the_drafter_and_projector_beside_the_gguf(tmp_path, qwen4):
     assert backends.strata_drafter(lone) is None and not backends.strata_has_vision(lone, [])
 
 
+def _drafter_at(d):
+    d.mkdir(parents=True)
+    (d / "model.safetensors").write_bytes(b"x")
+    (d / "config.json").write_text("{}")
+    return d
+
+
+def test_the_drafter_elsewhere_in_the_model_folder(tmp_path):
+    """The GGUF right in the model folder and the drafter in gguf/, or the reverse."""
+    flat = write_gguf(tmp_path / "a" / "Qwen4-x.gguf", [("a", 1)], arch="qwen4")
+    below = _drafter_at(tmp_path / "a" / "gguf" / ".dflash2")
+    assert backends.strata_drafter(flat) == below
+    beside = _drafter_at(tmp_path / "a" / ".dflash2")
+    assert backends.strata_drafter(flat) == beside              # beside the GGUF wins
+    sub = write_gguf(tmp_path / "b" / "gguf" / "Qwen4-x.gguf", [("a", 1)], arch="qwen4")
+    above = _drafter_at(tmp_path / "b" / ".dflash2")
+    assert backends.strata_drafter(sub) == above
+    # Only gguf/ has a model folder above it: another model's drafter isn't this one's.
+    other = write_gguf(tmp_path / "c" / "Qwen4-x.gguf", [("a", 1)], arch="qwen4")
+    _drafter_at(tmp_path / ".dflash2")
+    assert backends.strata_drafter(other) is None
+
+
 def test_the_command(tmp_path, qwen4):
     server = _release(tmp_path / "rel")
     cmd = backends.build_strata_cmd(str(server), qwen4, name="q", port=8090, ctx_size=262144,
@@ -111,6 +134,17 @@ def run_env(tmp_path, monkeypatch):
         name=kw["name"], pid=1, port=kw["port"], started_at=0, model_path=kw["model_path"],
         log_file="/dev/null", cmd=kw["cmd"], backend=kw["backend"]))
     return started
+
+
+def test_run_says_when_there_is_no_drafter(tmp_path, run_env):
+    lone = write_gguf(tmp_path / "lone" / "Qwen4-x.gguf", [("a", 1)], arch="qwen4")
+    args = ["run", "--ft", str(lone), "--backend", "strata", "--name", "q", "--port", "8090"]
+    out = CliRunner().invoke(cli.cli, args)
+    assert out.exit_code == 0, out.output
+    assert f"No DFlash2 drafter: none at {lone.parent / '.dflash2'}" in out.output
+    assert "--draft-model" not in run_env["cmd"]
+    out = CliRunner().invoke(cli.cli, [*args, "--no-draft"])
+    assert out.exit_code == 0 and "No DFlash2 drafter" not in out.output
 
 
 def test_run_qwen4_on_strata(tmp_path, qwen4, run_env):

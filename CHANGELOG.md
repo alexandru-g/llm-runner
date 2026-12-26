@@ -7,6 +7,28 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.51.0] - 2026-12-26
+
+### Changed
+
+- **`llmctl download` puts a model in a subfolder for its format** (`gguf/`,
+  `checkpoint/` or `cv/`) of the folder named after the repo, as `--into`
+  does. Models on disk stay where they are, and new files of a format join the
+  ones already right in the folder. `--subdir` still names the exact folder.
+  A newly downloaded checkpoint or CV model is therefore listed as
+  `qwen3-8b-checkpoint` instead of `qwen3-8b`; `llmctl run qwen3-8b` still
+  works while it's the only model in its folder, and clients can keep asking
+  for `qwen3-8b`, its group. GGUFs keep their names.
+
+### Fixed
+
+- Strata: the DFlash2 drafter is found when it's one level off from the GGUF
+  (`<model>/.dflash2` and `<model>/gguf/`, or the reverse), and `run` says when
+  there is none. It was skipped without a word.
+- `llmctl speedtest` said "no drafter" for a Strata model that was drafting. It
+  now names the drafter Strata reports: DFlash2 or the model's own MTP layer.
+- `llmctl update REPO` finds a repo that was downloaded into a format subfolder.
+
 ## [1.50.2] - 2026-12-22
 
 ### Changed
