@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 PROTOCOL = 1
 HEARTBEAT_EVERY = 5.0        # s between heartbeats
 NODE_TIMEOUT = 15.0          # the registry drops a node silent this long
+PROBE_MISSES = 3             # failed probes in a row before a node that answered is unreachable
 VIEW_TTL = 120.0             # a node forgets remote models after this long without the registry
 
 TOKEN_HEADER = "X-Llmctl-Token"
@@ -70,6 +71,7 @@ class Instance:
     info: dict                      # the `llmctl` block of /v1/models
     url: str | None = None          # the remote node's gateway; None when local
     created: int = 0
+    reachable: bool = True          # False: the registry gets no answer from its node
 
     @property
     def api(self) -> str:
@@ -738,12 +740,22 @@ class NodeRecord:
     pins: list = field(default_factory=list)     # its pins, for sets (1.48)
     capacity: dict | None = None    # its free memory, for sets (1.48)
     drained: dict | None = None     # `llmctl node drain` (1.49)
+    # Where it may answer, best first; `url` is the one in use. The registry
+    # probes them (Gateway.probe_table) and says what it found with probed().
+    addresses: list[str] = field(default_factory=list)
+    answered: bool = False          # `url` has answered a probe
+    misses: int = 0                 # probes in a row that no address answered
+
+    @property
+    def reachable(self) -> bool:
+        """One missed probe is not an outage, unless it never answered."""
+        return self.misses < (PROBE_MISSES if self.answered else 1)
 
     def public(self, now: float) -> dict:
         return {"node": self.name, "url": self.url, "priority": self.priority,
                 "version": self.version, "age": round(now - self.last_seen, 1),
                 "models": self.models, "pins": self.pins, "capacity": self.capacity,
-                "drained": self.drained}
+                "drained": self.drained, "reachable": self.reachable}
 
 
 class RegistryTable:
@@ -775,8 +787,14 @@ class RegistryTable:
         except (KeyError, TypeError, ValueError):
             return 400, {"error": {"code": "invalid_heartbeat",
                                    "message": "node, port, priority and models are required"}}
-        url = payload.get("advertise") or (proxied and payload.get("lan")) \
-            or f"http://{peer_ip}:{port}"
+        if payload.get("advertise"):
+            addresses = [str(payload["advertise"])]
+        else:
+            seen = (proxied and payload.get("lan")) or f"http://{peer_ip}:{port}"
+            own = payload.get("addresses")
+            addresses = list(dict.fromkeys([str(seen), *(
+                a for a in (own if isinstance(own, list) else [])
+                if isinstance(a, str) and a.startswith("http://"))]))
         instance = str(payload["instance"]) if payload.get("instance") else None
         now = time.monotonic()
         with self._lock:
@@ -785,7 +803,10 @@ class RegistryTable:
             # A new address from the same gateway process is that machine
             # moving networks (a laptop), not another one under its name.
             moved = instance is not None and old is not None and old.instance == instance
-            if old is not None and old.url != url and not moved:
+            # The address in use stays until a probe finds a better one.
+            same = old is not None and old.url in addresses
+            url = old.url if same else addresses[0]
+            if old is not None and not same and not moved:
                 return 409, {"error": {"code": "node_name_taken", "message":
                              f"node name \"{name}\" is in use by {old.url}; "
                              "give this machine another name (`llmctl node set --name`)."}}
@@ -796,7 +817,9 @@ class RegistryTable:
                                            instance, pins if isinstance(pins, list) else [],
                                            capacity if isinstance(capacity, dict) else None,
                                            payload.get("drained") if isinstance(
-                                               payload.get("drained"), dict) else None)
+                                               payload.get("drained"), dict) else None,
+                                           addresses, same and old.answered,
+                                           old.misses if same else 0)
             others = [r.public(now) for r in self._nodes.values() if r.name != name]
             versions = {r.name: r.version for r in self._nodes.values()}
         warnings = []
@@ -805,6 +828,27 @@ class RegistryTable:
                             + ", ".join(f"{n} {v}" for n, v in sorted(versions.items())))
         return 200, {"protocol": PROTOCOL, "registry_version": self.version,
                      "node_url": url, "nodes": others, "warnings": warnings}
+
+    def targets(self) -> list[tuple[str, list[str]]]:
+        """Each node and the addresses to probe, best first."""
+        with self._lock:
+            self._expire(time.monotonic())
+            return [(r.name, list(r.addresses)) for r in self._nodes.values()]
+
+    def probed(self, name: str, url: str | None) -> tuple[NodeRecord, str, bool] | None:
+        """``name`` answered at ``url`` (None: at none of its addresses). The
+        record, with its address and ``reachable`` from before, or None when
+        the node left or changed addresses meanwhile."""
+        with self._lock:
+            r = self._nodes.get(name)
+            if r is None or (url is not None and url not in r.addresses):
+                return None
+            before = r.url, r.reachable
+            if url is None:
+                r.misses += 1
+            else:
+                r.url, r.answered, r.misses = url, True, 0
+            return r, *before
 
     def goodbye(self, name: str) -> None:
         with self._lock:
@@ -860,5 +904,6 @@ class ClusterView:
                 info = dict(m.get("llmctl", {}))
                 out.append(Instance(id=m["id"], node=n["node"], priority=int(n["priority"]),
                                     local=False, info=info, url=n["url"],
-                                    created=int(m.get("created", 0))))
+                                    created=int(m.get("created", 0)),
+                                    reachable=n.get("reachable") is not False))
         return out

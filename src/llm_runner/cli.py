@@ -5371,6 +5371,8 @@ def registry_status() -> None:
     for n in sorted(rows, key=lambda r: (r["priority"], r["node"])):
         if n.get("drained"):
             n = {**n, "node": n["node"] + " (drained)"}
+        if n.get("reachable") is False:
+            n = {**n, "url": n["url"] + " (no answer)"}
         click.echo(f"  {n['node']:<14} {n['priority']:<5} {n['version']:<9} "
                    f"{str(n['age']) + 's':<7} {n['url']:<28} {', '.join(n['models']) or '-'}")
 

@@ -45,6 +45,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -754,6 +755,21 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
+_TAILNET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def tailscale_ip() -> str | None:
+    """This machine's Tailscale address, None without Tailscale: the source
+    address of the route to Tailscale's own resolver (no packet is sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("100.100.100.100", 9))
+            ip = s.getsockname()[0]
+    except OSError:
+        return None
+    return ip if ipaddress.ip_address(ip) in _TAILNET else None
+
+
 def _is_loopback(ip: str) -> bool:
     try:
         return ipaddress.ip_address(ip).is_loopback
@@ -1426,6 +1442,11 @@ class Gateway:
                 "advertise": self.cluster.node_advertise if self.cluster else None,
                 # For a registry behind a reverse proxy, which sees the proxy's address.
                 "lan": f"http://{lan_ip()}:{self.port}", "instance": self.instance,
+                # Every address it may answer at, best first (1.52): the registry
+                # uses the first that does.
+                "addresses": [f"http://{ip}:{self.port}" for ip in
+                              dict.fromkeys((lan_ip(), tailscale_ip()))
+                              if ip and not _is_loopback(ip)],
                 "models": self.local_described(),
                 "pins": self.pins_report(), "capacity": self.capacity(),
                 "drained": self.local.drain.get()}
@@ -1476,6 +1497,37 @@ class Gateway:
                           level="info" if direct[n["url"]] else "warn", peer=n["node"])
         self._direct = direct
 
+    def probe_table(self) -> None:
+        """On the registry: find the address each node answers at, as itself.
+        A laptop away from home reports a LAN address nobody here can reach (or
+        that is some other machine's here); its Tailscale one may work."""
+        if self.table is None:
+            return
+        nodes = [(name, urls) for name, urls in self.table.targets() if name != self.node]
+        if not nodes:
+            return
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            asked = [(name, urls, [pool.submit(_answers_as, u, name, timeout=2.0) for u in urls])
+                     for name, urls in nodes]
+        for name, urls, answers in asked:
+            url = next((u for u, a in zip(urls, answers) if a.result()), None)
+            done = self.table.probed(name, url)
+            if done is None:
+                continue
+            node, old_url, was_reachable = done
+            if was_reachable and not node.reachable:
+                logs.emit(f"cluster: {name} does not answer at {' or '.join(urls)}; calls go to "
+                          "other copies of its models", event="cluster", level="warn", peer=name)
+            elif node.reachable and (node.url != old_url or not was_reachable):
+                logs.emit(f"cluster: {name} answers at {node.url}", event="cluster", peer=name)
+        self.sync_from_table()
+
+    def without_unreachable(self, cands: list[Instance]) -> list[Instance]:
+        """``cands`` less those on nodes neither the registry nor this machine
+        reaches; all of them when nothing else is left (the probe may be wrong)."""
+        return [c for c in cands if c.local or c.reachable
+                or self._direct.get(c.url, False)] or cands
+
     def relay_url(self, c: Instance) -> str | None:
         """The registry's URL when ``c``'s node didn't answer the last probe,
         else None (call it directly)."""
@@ -1510,6 +1562,7 @@ class Gateway:
                     or drain != last_drain:
                 last_sent, last_mtime = time.monotonic(), mtime
                 self.heartbeat_once()
+                self.probe_table()
                 self.probe_nodes()
                 if drain != last_drain:
                     last_drain = drain
@@ -1546,7 +1599,8 @@ class Gateway:
                 "local_models": [d["id"] for d in self.local_described()],
                 "nodes": [{k: n[k] for k in ("node", "url", "priority", "version", "age")}
                           | {"models": [m["id"] for m in n.get("models", [])],
-                             "drained": n.get("drained")}
+                             "drained": n.get("drained"),
+                             "reachable": n.get("reachable") is not False}
                           for n in self.view.nodes()]}
 
 
@@ -2179,6 +2233,8 @@ def make_handler(gw: Gateway):
             their evals' seconds per item) is passed over too. If every one is
             busy or passed over, the call queues on the best busy one, and the
             passed-over ones stay as fallbacks."""
+            cands = gw.without_unreachable(cands)
+
             def attempt(c: Instance, last: bool, spill: bool) -> str:
                 if "X-Model" in self.headers:
                     self.headers.replace_header("X-Model", c.id)

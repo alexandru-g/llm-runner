@@ -2150,8 +2150,16 @@ any$  llmctl ps --all                           # every model, and where calls g
   port 443. Behind a proxy the registry sees the proxy's address, not the
   node's, so for a heartbeat that came through one (see `gateway auth
   --proxy`) it uses the address the node reports on its default route
-  instead; a laptop's follows it from network to network. Set `node set
-  --advertise` when that address isn't the one others can reach.
+  instead; a laptop's follows it from network to network.
+- **Which address (1.52).** A node also reports its Tailscale address, if it
+  has one. After each of its own heartbeats the registry asks every node at
+  the address it sees, then at those the node reported (LAN, then Tailscale),
+  and uses the first where that node answers, by name. So a laptop is called
+  over the LAN at home and over Tailscale away from it, with nothing to set; the
+  registry needs Tailscale too. A node that answers nowhere shows `(no
+  answer)` in `llmctl registry status`, and calls go to other copies of its
+  models without trying it first. `node set --advertise URL` still wins: then
+  only that address is used.
 - **Away from home.** After each heartbeat a node checks that every other
   node answers, as itself, at the address the registry gave. One that
   doesn't (a laptop on another network can't reach LAN addresses) gets its

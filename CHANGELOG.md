@@ -7,6 +7,22 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.52.0] - 2026-12-27
+
+### Added
+
+- **A laptop away from home is reached over Tailscale**, with nothing to set.
+  Nodes report their Tailscale address beside the LAN one, and the registry
+  uses the first address where the node answers, checked at every heartbeat.
+  The registry and the node both need this version.
+
+### Fixed
+
+- The registry's gateway kept calling a node at an address it couldn't reach (a
+  laptop behind a reverse proxy, on another network) before failing over. It
+  now skips such a node while another copy of the model can answer, and
+  `llmctl registry status` marks it `(no answer)`.
+
 ## [1.51.0] - 2026-12-26
 
 ### Changed

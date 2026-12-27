@@ -241,6 +241,78 @@ def test_registry_behind_proxy():
     assert t.heartbeat(_hb("laptop", lan=lan), "172.20.0.45", proxied=True)[0] == 409
 
 
+LAN, TAILNET = "http://192.168.50.7:9000", "http://100.64.0.9:9000"
+
+
+def _laptop_hb(t, instance="a", lan=LAN, **kw):
+    return t.heartbeat(_hb("laptop", lan=lan, addresses=[lan, TAILNET], instance=instance, **kw),
+                       "172.20.0.45", proxied=True)
+
+
+def test_registry_keeps_the_address_that_answers():
+    t = RegistryTable("1.52.0")
+    assert _laptop_hb(t)[1]["node_url"] == LAN              # nothing probed yet
+    assert t.targets() == [("laptop", [LAN, TAILNET])]
+    assert t.probed("laptop", TAILNET)[1:] == (LAN, True)
+    assert _laptop_hb(t)[1]["node_url"] == TAILNET          # the next heartbeat keeps it
+    # Its gateway restarted: same machine, by an address both reported.
+    status, reply = _laptop_hb(t, instance="b")
+    assert status == 200 and reply["node_url"] == TAILNET
+    # Another network: Tailscale's address is still good.
+    assert _laptop_hb(t, instance="b", lan="http://10.0.0.7:9000")[1]["node_url"] == TAILNET
+    assert t.probed("laptop", LAN) is None                  # an address it has left
+    assert t.probed("gone", None) is None
+    # --advertise is the only address used.
+    _laptop_hb(t, instance="b", advertise="http://x.ts:9000")
+    assert t.targets() == [("laptop", ["http://x.ts:9000"])]
+    # A direct heartbeat: the address it came from first, and junk is ignored.
+    t.heartbeat(_hb("orin", addresses=["http://192.168.8.20:9000", 7, "file:///x"]), "192.168.8.20")
+    assert dict(t.targets())["orin"] == ["http://192.168.8.20:9000"]
+    t.heartbeat(_hb("old", addresses="nope"), "192.168.8.21")
+    assert dict(t.targets())["old"] == ["http://192.168.8.21:9000"]
+
+
+def test_a_node_is_unreachable_after_a_few_misses():
+    t = RegistryTable("1.52.0")
+
+    def reachable():
+        return t.snapshot()[0]["reachable"]
+    _laptop_hb(t)
+    assert reachable()
+    t.probed("laptop", None)
+    assert not reachable()                                  # it never answered
+    t.probed("laptop", TAILNET)
+    assert reachable()
+    for _ in range(cl.PROBE_MISSES - 1):
+        t.probed("laptop", None)
+        _laptop_hb(t)                                       # a heartbeat isn't an answer
+    assert reachable()                                      # a hiccup
+    t.probed("laptop", None)
+    assert not reachable()
+
+
+def test_tailscale_ip(monkeypatch):
+    class Sock:
+        def __init__(self, *a):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def connect(self, addr):
+            if ip is None:
+                raise OSError("no route")
+
+        def getsockname(self):
+            return ip, 1
+    monkeypatch.setattr(gw.socket, "socket", Sock)
+    for ip, expected in (("100.64.0.9", "100.64.0.9"), ("192.168.8.2", None), (None, None)):
+        assert gw.tailscale_ip() == expected
+
+
 # ------------------------------------------------------- three live gateways --
 
 class _Fake(BaseHTTPRequestHandler):
@@ -547,6 +619,55 @@ def test_a_node_it_cannot_reach_is_called_through_the_registry(cluster, monkeypa
         assert all(laptop._direct.values())
     finally:
         laptop_srv.shutdown()
+
+
+def test_the_registry_finds_a_laptop_away_from_home(cluster, monkeypatch, capsys):
+    """It reports a LAN address nobody here reaches, and one that works
+    (Tailscale's); its copy of quyet is tried only while it answers."""
+    lab, q = cluster["lab"], _serve(_Fake, "laptop")
+    laptop, srv = _node(cluster["tmp"], "laptop", -1, [_rec("quyet", q.server_address[1]),
+                                                       _rec("own", q.server_address[1])],
+                        registry_url=f"http://127.0.0.1:{lab.port}")
+    works, dead = f"http://127.0.0.1:{laptop.port}", "http://127.0.0.1:1"
+    payload = {**laptop.heartbeat_payload(), "advertise": None, "lan": dead,
+               "addresses": [dead, works]}
+
+    def beat():
+        assert lab.table.heartbeat(payload, "172.20.0.45", proxied=True)[0] == 200
+        lab.probe_table()
+
+    def ask(model):
+        return _call(lab, "POST", "/v1/chat/completions", {"model": model})
+    tried = []
+    connect = http.client.HTTPConnection.connect
+    monkeypatch.setattr(http.client.HTTPConnection, "connect",
+                        lambda self: (tried.append(self.port), connect(self))[1])
+    try:
+        beat()
+        assert f"laptop answers at {works}" in capsys.readouterr().out
+        assert ask("quyet")[1]["who"] == "laptop"
+        # Asleep, or its Tailscale is off, while heartbeats still land.
+        payload["addresses"] = [dead]
+        beat()
+        assert "laptop does not answer at" in capsys.readouterr().out
+        tried.clear()
+        assert ask("quyet")[1]["who"] == "rtx" and 1 not in tried
+        # Its only copy is still tried, and the error says where.
+        status, out = ask("own")
+        assert status == 502 and "laptop" in out["error"]["message"] and 1 in tried
+        # The other nodes hear of it, and one that reaches it itself may call it.
+        orin = cluster["orin"]
+        orin.heartbeat_once()
+        c = next(i for i in orin.instances() if i.id == "quyet" and i.node == "laptop")
+        rtx = next(i for i in orin.instances() if i.id == "quyet" and i.node == "rtx")
+        assert not c.reachable and orin.without_unreachable([c, rtx]) == [rtx]
+        orin._direct = {dead: True}
+        assert orin.without_unreachable([c, rtx]) == [c, rtx]
+        payload["addresses"] = [dead, works]
+        beat()
+        assert ask("quyet")[1]["who"] == "laptop"
+    finally:
+        srv.shutdown(); q.shutdown()
 
 
 class _Recorder(BaseHTTPRequestHandler):
