@@ -372,7 +372,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(llamacpp:spec_decode_num_accepted_tokens_total{node=~\"$node\", model=~\"$model\"}[5m])) / sum(rate(llamacpp:spec_decode_num_draft_tokens_total{node=~\"$node\", model=~\"$model\"}[5m]))",
+          "expr": "sum(rate({__name__=~\"llamacpp:spec_decode_num_accepted_tokens_total|strata:drafts_accepted_total\", node=~\"$node\", model=~\"$model\"}[5m])) / (sum(rate({__name__=~\"llamacpp:spec_decode_num_draft_tokens_total|strata:drafts_offered_total\", node=~\"$node\", model=~\"$model\"}[5m])) > 0)",
           "legendFormat": "",
           "refId": "A"
         }
@@ -866,7 +866,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (node, model) (rate(llamacpp:spec_decode_num_accepted_tokens_total{node=~\"$node\", model=~\"$model\"}[5m])) / sum by (node, model) (rate(llamacpp:spec_decode_num_draft_tokens_total{node=~\"$node\", model=~\"$model\"}[5m]))",
+          "expr": "sum by (node, model) (rate({__name__=~\"llamacpp:spec_decode_num_accepted_tokens_total|strata:drafts_accepted_total\", node=~\"$node\", model=~\"$model\"}[5m])) / (sum by (node, model) (rate({__name__=~\"llamacpp:spec_decode_num_draft_tokens_total|strata:drafts_offered_total\", node=~\"$node\", model=~\"$model\"}[5m])) > 0)",
           "legendFormat": "{{model}} @ {{node}}",
           "refId": "A"
         }

@@ -5,7 +5,8 @@
 It reads what the gateways serve (README, "Monitoring and operations"): the
 gateway's own llmctl_* metrics, and each engine's metrics re-exported under
 /metrics/backends/<model> with `model`, `node` and `backend` labels.
-llama-server (llamacpp:*) and vLLM (vllm:*) are both drawn; a panel shows
+llama-server (llamacpp:*, Strata's use the same names, plus strata:* for its
+drafts) and vLLM (vllm:*) are all drawn; a panel shows
 whichever the selected models have. The GPU section needs llmctl 1.43+
 (llmctl_gpu_*). The scrape config is in
 monitoring/prometheus/llmctl.yml.
@@ -107,9 +108,13 @@ def cache_hit(rng, labels=None):
 
 
 def accept(rng, labels=None):
+    # One selector for both engines: a model that never drafts exports zeros on
+    # llama.cpp, and 0/0 would hide Strata's numbers behind an `or`.
     s = (lambda e: f"sum by ({labels}) ({e})") if labels else (lambda e: f"sum({e})")
-    return (f"{s(f'rate(llamacpp:spec_decode_num_accepted_tokens_total{F}{rng})')}"
-            f" / {s(f'rate(llamacpp:spec_decode_num_draft_tokens_total{F}{rng})')}")
+    f = '{__name__=~"%s|%s", ' + F[1:]
+    took = f % ("llamacpp:spec_decode_num_accepted_tokens_total", "strata:drafts_accepted_total")
+    offered = f % ("llamacpp:spec_decode_num_draft_tokens_total", "strata:drafts_offered_total")
+    return f"{s(f'rate({took}{rng})')} / ({s(f'rate({offered}{rng})')} > 0)"
 
 
 def per_request(tokens, seconds):

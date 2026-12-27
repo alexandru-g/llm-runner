@@ -7,6 +7,11 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Grafana dashboard: the draft acceptance panels show Strata models too; they
+  only asked for llama.cpp's metrics.
+
 ## [1.52.0] - 2026-12-27
 
 ### Added
