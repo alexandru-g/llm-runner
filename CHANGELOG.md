@@ -7,6 +7,8 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.53.0] - 2026-12-30
+
 ### Added
 
 - Machines with several GPUs. `run --gpu auto` (the new default) gives a model

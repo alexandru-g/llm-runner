@@ -1,6 +1,6 @@
 # More than one copy: instances of a set, and which copy gets a call
 
-Status (2026-12-30): all three are built, in `[Unreleased]`. Nothing has been
+Status (2026-12-30): all three are released in 1.53.0. Nothing has been
 tried on a machine with two GPUs, or between two real copies of a model, yet.
 Three features that build on each other:
 
