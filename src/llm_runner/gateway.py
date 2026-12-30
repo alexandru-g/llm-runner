@@ -128,13 +128,14 @@ def _flag(cmd: tuple[str, ...], *names: str) -> str | None:
     return None
 
 
-# Prometheus gauge of requests waiting for a free slot, per engine.
+# Prometheus gauge that says a new request would wait, per engine without slots.
 # llmctl's LiteRT-LM server runs one request at a time: one running means busy.
 _QUEUE_METRIC = {VLLM: "vllm:num_requests_waiting", SGLANG: "sglang:num_queue_reqs",
-                 LITERT: "litert_requests_running", STRATA: "llamacpp:requests_deferred"}
-# Requests waiting for a slot, per engine, for llmctl_requests_queued.
+                 LITERT: "litert_requests_running"}
+# Requests waiting for a slot, per engine, for llmctl_requests_queued. Not for
+# "busy" with slots: it is 0 until a request already waits behind another.
 _WAITING_METRIC = {**_QUEUE_METRIC, "llama": "llamacpp:requests_deferred",
-                   LITERT: "litert_requests_waiting"}
+                   STRATA: "llamacpp:requests_deferred", LITERT: "litert_requests_waiting"}
 # Engines with a Prometheus /metrics on their own port.
 _METRICS_BACKENDS = (VLLM, SGLANG, "llama", LITERT, STRATA)
 # Where an engine serves Prometheus text when /metrics isn't it: Strata's
@@ -447,7 +448,7 @@ class LocalModels:
                         if line.startswith(_QUEUE_METRIC[m.backend]):
                             return float(line.rsplit(" ", 1)[1]) > 0
                 return False
-            if m.backend != "llama":
+            if m.backend not in ("llama", STRATA):      # Strata answers /slots as llama-server
                 return False
             with urllib.request.urlopen(config_mod.local_url(m.port, "/slots"), timeout=0.5) as r:
                 slots = json.loads(r.read())

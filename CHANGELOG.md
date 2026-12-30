@@ -7,6 +7,12 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Spill-over: a Strata model counts as busy as soon as all its slots work, like
+  llama.cpp's. It only did once a call was already waiting, so the next call
+  joined the line even with another copy free.
+
 ## [1.52.1] - 2026-12-30
 
 ### Fixed

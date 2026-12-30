@@ -549,6 +549,20 @@ def test_spill_to_a_free_instance(cluster):
     assert _who(rtx, "quyet") == "rtx"
 
 
+def test_a_working_strata_is_busy_before_a_call_waits(tmp_path):
+    """It has a queue counter too, but that is 0 until a second call is already
+    waiting: the slots say it is working."""
+    srv = _serve(_Fake, "ws")
+    rec = _rec("qwen", srv.server_address[1]) | {"backend": "strata"}
+    state = tmp_path / "ws.json"
+    state.write_text(json.dumps([rec]))
+    local = gw.LocalModels(state)
+    assert not local.busy("qwen")
+    srv.busy = True
+    assert local.busy("qwen")
+    srv.shutdown()
+
+
 def test_no_spill_to_a_far_slower_copy(cluster, monkeypatch):
     lab, rtx, orin = cluster["lab"], cluster["rtx"], cluster["orin"]
     secs = {"rtx": 3.0, "orin": 15.0}

@@ -2106,8 +2106,8 @@ any$  llmctl ps --all                           # every model, and where calls g
   the gateway that receives a request does the routing, and an older one
   doesn't know the flag.
 - **Spill-over.** Priority decides who gets a call, unless that instance is
-  full. When every slot of the preferred instance is busy (llama-server's
-  `/slots`; waiting requests on vLLM and SGLang; a decision endpoint counts as busy as
+  full. When every slot of the preferred instance is busy (llama-server's and
+  Strata's `/slots`; waiting requests on vLLM and SGLang; a decision endpoint counts as busy as
   the llama-server behind it), the call goes to the next instance that has a
   free slot right now. If every instance is busy, it queues on the
   preferred one as before, so work only moves to a slower machine when that
