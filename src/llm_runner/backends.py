@@ -337,6 +337,9 @@ def find_proxy(backend: str) -> str | None:
 # A Strata release, unpacked: the server script and the Python it brings.
 STRATA_SERVER = "server/strata_server.py"
 STRATA_PYTHON = "python/bin/python3"
+# Engines that size themselves to the memory they find free when they start
+# (Strata's expert cache): what loads beside one meanwhile takes its room.
+FILLS_MEMORY = (STRATA,)
 # The GGUF architectures Strata's server serves.
 STRATA_ARCHS = {"qwen4": ("qwen4", "qwen4exp", "qwen4_moe", "qwen4exp_q4_lite"),
                 "inkling": ("inkling2", "inkling2_loop")}

@@ -7,10 +7,16 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.52.1] - 2026-12-30
+
 ### Fixed
 
 - Grafana dashboard: the draft acceptance panels show Strata models too; they
   only asked for llama.cpp's metrics.
+- `llmctl restore` (also at boot) starts a Strata model before the others and
+  waits until it's ready. Started together, Strata sized itself beside a model
+  still loading and left GPU memory unused, which a set could then fill with
+  roles from another node.
 
 ## [1.52.0] - 2026-12-27
 

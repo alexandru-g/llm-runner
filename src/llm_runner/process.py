@@ -17,12 +17,14 @@ import signal
 import socket
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from llm_runner import config as config_mod
 from llm_runner import llama_builds
-from llm_runner.backends import GATEWAY, launch_env, with_bind_host, with_installed_proxy
+from llm_runner.backends import (FILLS_MEMORY, GATEWAY, PROXIES, launch_env, with_bind_host,
+                                  with_installed_proxy)
 
 
 def _resolve_state_dir() -> Path:
@@ -292,13 +294,20 @@ def autostart_sync() -> tuple[list[LaunchSpec], list[LaunchSpec]]:
 
 
 def restore(names: list[str] | None = None,
-            host: str | None = None) -> list[tuple[LaunchSpec, str]]:
+            host: str | None = None,
+            wait: Callable[[RunningProcess], object] | None = None
+            ) -> list[tuple[LaunchSpec, str]]:
     """Relaunch manifest models that aren't already running.
 
     ``names`` restricts the set (default: everything in the manifest).
     ``host``, when given, replaces the listen address each entry recorded.
     Idempotent: a model whose name is already live is left alone. Ports are
-    pinned — an entry whose port is taken is reported, not moved. Returns
+    pinned — an entry whose port is taken is reported, not moved.
+
+    The gateway starts first, so calls can go to other nodes meanwhile, then
+    the engines that size themselves to the free memory (Strata). ``wait`` is
+    called with each of those before the next model starts, and returns once it
+    is up (or won't be): a model loading beside it would take its room. Returns
     ``(spec, status)`` pairs for reporting, where status is ``"started …"``,
     ``"already running"``, ``"paused"`` (left down: ``llmctl resume`` starts
     it), or ``"error: …"``.
@@ -313,7 +322,10 @@ def restore(names: list[str] | None = None,
                 specs.append(by_name[n])
             else:
                 specs.append(LaunchSpec(name=n, cmd=[], port=0, model_path=""))
+    specs.sort(key=lambda s: 0 if s.backend == GATEWAY else
+               1 if s.backend in FILLS_MEMORY else 2)
     results: list[tuple[LaunchSpec, str]] = []
+    filling: RunningProcess | None = None
     # A server launched earlier in this loop may not have bound its port yet,
     # so port_in_use() alone can't stop two entries racing for the same port.
     claimed: set[int] = set()
@@ -327,6 +339,14 @@ def restore(names: list[str] | None = None,
         if spec.paused:
             results.append((spec, "paused"))
             continue
+        if filling is not None and wait is not None and spec.backend not in PROXIES:
+            wait(filling)
+            filling = None
+            # That took a while: the cluster's sets may have started some of these.
+            live = {p.name for p in list_running()}
+            if spec.name in live:
+                results.append((spec, "already running"))
+                continue
         if spec.port in claimed or port_in_use(spec.port):
             results.append((spec, f"error: port {spec.port} is in use"))
             continue
@@ -342,6 +362,8 @@ def restore(names: list[str] | None = None,
                         dedicated=spec.dedicated, llama_bin=spec.llama_bin,
                         tool_schemas=spec.tool_schemas)
             results.append((spec, f"started pid={rec.pid} port={rec.port}"))
+            if spec.backend in FILLS_MEMORY:
+                filling = rec
         except Exception as e:  # never let one bad spec abort the rest
             results.append((spec, f"error: {e}"))
     return results

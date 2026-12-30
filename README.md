@@ -1471,6 +1471,10 @@ llmctl autostart list     # show what restore would bring back
 llmctl autostart sync     # reset the manifest to exactly what's running now
 ```
 
+The gateway starts first, then a Strata model, and the others once that one is
+ready (or after 5 minutes): Strata sizes its expert cache to the memory it
+finds free, so a model loading beside it would leave it a smaller one.
+
 `restore` is idempotent — anything already running is left alone. To run it
 automatically at boot, install a **systemd user service**:
 

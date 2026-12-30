@@ -4101,6 +4101,7 @@ def logs(identifier: str | None, lines: int, follow: bool) -> None:
 
 
 SERVICE_NAME = "llmctl-restore.service"
+_RESTORE_WAIT = 300.0       # s the other models wait for a Strata one to load at boot
 
 
 def _systemd_user_dir() -> Path:
@@ -4155,6 +4156,9 @@ def restore(names: tuple[str, ...]) -> None:
 
     Pass NAMES to restore only those manifest entries. Ports are pinned: an
     entry whose port is taken is reported as an error, never moved.
+
+    A Strata model starts before the others and they wait until it's ready: it
+    sizes itself to the memory it finds free.
     """
     # Only demand the binaries the manifest actually needs. A vllm/sglang
     # entry records an absolute binary path, so it doesn't depend on PATH.
@@ -4170,7 +4174,8 @@ def restore(names: tuple[str, ...]) -> None:
     if in_docker and not containers.wait_for_docker(60):
         click.echo("warning: the docker daemon isn't answering; container models will "
                    "fail to start.", err=True)
-    results = proc.restore(list(names) or None, host=config_mod.get_bind_host())
+    results = proc.restore(list(names) or None, host=config_mod.get_bind_host(),
+                           wait=lambda rec: _wait_healthy(rec, _RESTORE_WAIT))
     if not results:
         click.echo("Nothing to restore (autostart manifest is empty).")
         return

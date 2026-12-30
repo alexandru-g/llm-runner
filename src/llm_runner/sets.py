@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from llm_runner.backends import FILLS_MEMORY
+
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Free memory a node keeps after a placement (MiB): a start never fills it to the byte.
 MARGIN_MIB = 512
@@ -439,9 +441,6 @@ def copies(nodes: list[dict]) -> list[Copy]:
 
 _UP = ("ready", "loading", "starting", "evaluating", "restarting", "unknown")
 _LOADING = ("loading", "starting", "restarting")
-# Engines that size themselves to the memory they find free when they start
-# (Strata's expert cache): what loads beside one meanwhile takes its room.
-_FILLS = ("strata",)
 
 
 def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
@@ -477,7 +476,7 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
             pin = _pin_of(by_node.get(c.node), c.pin)
             need = pin.get("vram_mib") or 0
             reserved[c.node] = reserved.get(c.node, 0) + need
-            if pin.get("backend") in _FILLS:
+            if pin.get("backend") in FILLS_MEMORY:
                 filling[c.node] = c.launch
                 partly[c.node] = partly.get(c.node, 0) + need
 
@@ -522,7 +521,7 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
     def start(role: str, node: str, sets: list[str], pin: dict) -> None:
         out.actions.append(Action("start", node, role, list(sets), pin=pin["name"],
                                   launch=pin["model"]))
-        if pin.get("backend") in _FILLS:
+        if pin.get("backend") in FILLS_MEMORY:
             filling[node] = pin["model"]
 
     todo: list[str] = []
