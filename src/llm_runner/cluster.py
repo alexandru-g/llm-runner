@@ -136,7 +136,10 @@ def order(cands: list[Instance]) -> list[Instance]:
 ROUTE_HEADER = "X-Llmctl-Route"
 SUITES_HEADER = "X-Llmctl-Suites"
 MIN_SCORE_HEADER = "X-Llmctl-Min-Score"
-ROUTES = ("balanced", "best", "fastest", "priority")
+# (1.53) The copy that finishes first, by its line, its cache and its speed
+# (llm_runner.soonest); it orders the copies as if no route had been asked.
+SOONEST = "soonest"
+ROUTES = ("balanced", "best", "fastest", "priority", SOONEST)
 
 
 @dataclass(frozen=True)
@@ -304,7 +307,8 @@ def rank(cands: list[Instance], route: Route | None = None, by_label: bool = Fal
                              f"No instance meets {MIN_SCORE_HEADER}: "
                              + "; ".join(_floor_view(c, route) for c in base) + ".")
         base = kept
-    mode = route.mode or ("balanced" if by_label else "priority")
+    mode = route.mode if route.mode not in (None, SOONEST) else \
+        "balanced" if by_label else "priority"
     keys = [()] * len(base) if mode == "priority" else _route_keys(base, mode, route.suites)
     at = {id(c): n for n, c in enumerate(base)}
     return sorted(base, key=lambda c: (_STATUS_RANK.get(c.status, 2),

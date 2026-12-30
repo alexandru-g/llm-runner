@@ -134,6 +134,7 @@ says which copy served it, after any failover:
 | `X-Llmctl-Model` | The copy's model id (for a group, label or prefix, the member that answered). |
 | `X-Llmctl-Context` | That copy's context for one request. |
 | `X-Llmctl-Context-Shared` | `1` when that copy's slots share its context pool. |
+| `X-Llmctl-Why` | On calls routed `soonest` (1.53+): what decided it. `cached` (it has your chat), `free`, `shortest-line`, or `only` (one copy). |
 
 ## Naming the model
 
@@ -153,8 +154,8 @@ Recommendations:
 - Use the **group name** when any quant will do. It keeps working when quants
   change or a machine is down.
 - Use the **exact id** when the quant matters.
-- Use **`@node`** only when the machine matters, for example to reuse
-  llama-server's prompt cache across calls with a long shared prefix.
+- Use **`@node`** only when the machine matters. To reuse the prompt cache in a
+  long chat, ask for [`soonest`](#long-chats-and-several-copies) instead (1.53+).
 - Always use **`id@node`** for a `dedicated` copy of your own (one you serve
   through gpuq is). With the plain id, your calls go to another machine's
   shared copy whenever there is one, and yours sits idle.
@@ -291,7 +292,7 @@ Three optional request headers say what matters to you:
 
 | Header | Values | Effect |
 |---|---|---|
-| `X-Llmctl-Route` | `balanced`, `best`, `fastest`, `priority` | How the copies are ordered (below). |
+| `X-Llmctl-Route` | `balanced`, `best`, `fastest`, `priority`, `soonest` (1.53+) | How the copies are ordered (below). |
 | `X-Llmctl-Suites` | `helpdesk,tools` | Score on these suites (their mean) instead of the overall score. A copy that didn't run all of them counts as not evaluated. |
 | `X-Llmctl-Min-Score` | `0.7` or `70%`, or per suite: `helpdesk=0.8,tools=0.9` | Only copies at or above it. A copy never evaluated never meets a floor. |
 
@@ -302,6 +303,8 @@ Three optional request headers say what matters to you:
   light eval has about 80 items, so a few points apart is a tie and speed
   decides; a large gap isn't.
 - **`priority`**: as before 1.32: ready first, then the node priority.
+- **`soonest`**: the copy that should finish this call first
+  ([below](#long-chats-and-several-copies)).
 
 A label (`chat`, `tools`, ...) is `balanced` by default; an id or a group is
 `priority` by default. In `balanced`, `best` and `fastest`, copies never
@@ -319,6 +322,27 @@ The response says which copy answered (see [Which copy answered](#which-copy-ans
 If a floor leaves nothing, the answer is 404 `no_model_meets_floor`, with each
 copy's scores in the message. Floors and `X-Llmctl-Route` work on `/m/<name>/`
 paths too.
+
+## Long chats and several copies
+
+When a model runs more than once, `X-Llmctl-Route: soonest` (1.53+) sends each
+call to the copy that should finish it first. It weighs the line at each copy,
+how much of your prompt that copy still has cached, and its speed. A set's role
+with several copies is routed this way without the header.
+
+A chat keeps its cache by itself: send the whole conversation each time, as
+usual, and it goes back to the copy that answered it, unless the line there
+takes longer than reading it again elsewhere. To help:
+
+- Keep the start of the conversation the same from call to call. A clock or a
+  random id in the system prompt makes every call a new chat, for the engine's
+  cache too.
+- If your client rewrites its history (summaries, trimmed tool results), send
+  the same `X-Llmctl-Session: ID` with each call of a chat. Any string will do.
+- Don't pin a `@node` for the cache's sake: a pinned call waits there however
+  long the line is.
+
+`X-Llmctl-Why` in the reply says what decided it.
 
 ## Streaming and cancelling
 
@@ -513,7 +537,8 @@ which copy answered, which matters when results differ.
 
 ## Don'ts
 
-- Don't send `X-Llmctl-Hop`, `X-Llmctl-Token` or `X-Llmctl-Spill`. They are for
+- Don't send `X-Llmctl-Hop`, `X-Llmctl-Token`, `X-Llmctl-Spill` or
+  `X-Llmctl-Ahead`. They are for
   gateway-to-gateway calls only: a request with `X-Llmctl-Hop` is rejected
   (401) without the cluster token.
 - Don't hardcode per-model ports or machine names. Use `/v1/models` and

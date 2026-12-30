@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -230,9 +231,35 @@ def get_cluster() -> Cluster:
     )
 
 
+def route_from(cfg: dict) -> str | None:
+    """`llmctl config route`: how the gateway routes calls that don't say."""
+    return "soonest" if cfg.get("gateway_route") == "soonest" else None
+
+
 def gateway_node() -> str:
     """What this machine's gateway calls itself: the NODE of ``model@NODE``."""
     return get_cluster().node_name
+
+
+class Live:
+    """A value worked out from the config file, again whenever that changes."""
+
+    def __init__(self, work_out):
+        self._lock = threading.Lock()
+        self._stamp: object = self              # never equal to a file's
+        self._work_out, self._value = work_out, None
+
+    def __call__(self):
+        try:
+            st = CONFIG_FILE.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        with self._lock:
+            if stamp != self._stamp:
+                self._value = self._work_out(load())
+                self._stamp = stamp
+            return self._value
 
 
 def update(**values) -> None:

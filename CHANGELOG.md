@@ -15,10 +15,20 @@ All notable changes to llm-runner (`llmctl`). The format follows
   card's free memory, and sets place roles card by card. Not yet tried on a
   machine with two GPUs.
 - `llmctl set scale NAME N [ROLE=N…]`: several copies of each of a set's roles,
-  each on a GPU of its own, on one machine or several. Calls for a role go to a
-  copy that is free. An extra copy that finds no room doesn't degrade the set,
-  and gives way when another role runs nowhere. `set ls` and `set show` list
-  every copy and say what is missing.
+  each on a GPU of its own, on one machine or several. An extra copy that finds
+  no room doesn't degrade the set, and gives way when another role runs nowhere.
+  `set ls` and `set show` list every copy and say what is missing.
+- **Soonest routing.** Between copies of a model, a call goes to the one that
+  should finish it first, by its line, how much of the prompt it has cached and
+  its speed. A long chat stays where its cache is unless the line there takes
+  longer than reading it again. Automatic for a role with several copies; for
+  other calls with `X-Llmctl-Route: soonest` or `llmctl config route soonest`.
+  Replies say why in `X-Llmctl-Why`, and `X-Llmctl-Session` names a chat whose
+  client rewrites its history. New metrics `llmctl_soonest_*`; the request log
+  has `why` and `tokens_cached`. Every node should run this version: an older
+  one is judged by what its heartbeat says.
+- `llmctl ps --all` shows each copy's GPUs and its calls, running and waiting;
+  `/v1/models` has them as `load` and `gpus` in `nodes`.
 - `run MODEL --again`: another copy of a model that is already up, as `MODEL~2`.
   Calls for `MODEL` reach either one, and `/v1/models` lists it once.
 - Sets also check free system RAM, for models that keep part of themselves

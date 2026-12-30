@@ -90,10 +90,16 @@ handle 404 `model_not_found` and 503s as the guide's retry table says.
   `llmctl.tool_schemas` in /v1/models says which), so the model may send a mix the
   schema forbids: check calls against the full schema. Talking to a model's port
   directly skips this; keep schemas flat there.
-- Don't send `X-Llmctl-Hop`, `X-Llmctl-Token` or `X-Llmctl-Spill`; they're for
-  gateway-to-gateway calls. The routing headers `X-Llmctl-Route`, `X-Llmctl-Suites`
-  and `X-Llmctl-Min-Score` are for clients: they pick a copy by eval scores (the
-  guide's "Choosing by eval scores"). A plain label like `chat` is already balanced.
+- Don't send `X-Llmctl-Hop`, `X-Llmctl-Token`, `X-Llmctl-Spill` or
+  `X-Llmctl-Ahead`; they're for gateway-to-gateway calls. The routing headers
+  `X-Llmctl-Route`, `X-Llmctl-Suites` and `X-Llmctl-Min-Score` are for clients:
+  they pick a copy by eval scores (the guide's "Choosing by eval scores"). A
+  plain label like `chat` is already balanced.
+- Long chats: send the whole history each time and keep its start the same (no
+  clock in the system prompt), so the engine's cache is used. A set's role with
+  several copies sends a chat back to the copy that has it cached (llmctl
+  1.53+); for other names add `X-Llmctl-Route: soonest`. Don't pin `@node` for
+  the cache's sake. If you rewrite the history, send `X-Llmctl-Session: ID`.
 - Don't run `llmctl eval` on models you didn't start: it takes a chat model out of
   routing for up to 30 minutes, and it adds load to a decision endpoint, which keeps
   serving. Ask the user. To score decision models on your own labelled data, give

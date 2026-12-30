@@ -1,8 +1,8 @@
 # More than one copy: instances of a set, and which copy gets a call
 
-Status (2026-12-30): sections 1 and 2 are built, in `[Unreleased]`, and not yet
-tried on a machine with two GPUs. Section 3 is design. Three features that build
-on each other:
+Status (2026-12-30): all three are built, in `[Unreleased]`. Nothing has been
+tried on a machine with two GPUs, or between two real copies of a model, yet.
+Three features that build on each other:
 
 1. **GPUs:** llmctl places models on GPUs, not on machines, so a machine with
    several GPUs is used fully.
@@ -157,8 +157,15 @@ finish = waiting in line
        + the network round trip
 ```
 
-The lowest wins. Within 10% or half a second of each other, priority decides, so
-calls don't bounce between equal copies for nothing.
+The lowest wins, once two things are added:
+
+- **What it costs the calls behind it.** They wait while it's served, so its own
+  time on that copy counts once more for each call there now. Without this, every
+  call queues on the fastest copy because each, taken alone, is right to.
+- **Near enough.** Among free copies within 10% or half a second of the best, the
+  one with the chat goes first, then priority decides, so calls don't bounce
+  between equal copies for nothing. When every copy has a line, the best simply
+  wins: for a crowd of short calls, half a second is a lot.
 
 Examples, for two equally fast machines reading 10,000 tokens/s:
 
@@ -167,6 +174,11 @@ Examples, for two equally fast machines reading 10,000 tokens/s:
 | 180,000-token chat, 5 s line at its copy | 5 s wait | 18 s of reading | its copy |
 | the same, 40 s line | 40 s wait | 18 s of reading | the other |
 | 3,000 tokens, new | 5 s line | free | the other |
+
+How long a running call still needs isn't "the average minus what it has had":
+in 54,882 logged calls, one that had been running for 10 s took 9 s more on
+average, and after 40 s, 41 s more. So it's taken to need an average answer plus
+0.6 of the time it has been writing, up to its `max_tokens`.
 
 A slower machine needs no special rule: its reading and writing times are longer,
 so it only wins when the line is long enough. This replaces the "twice as slow"
@@ -209,14 +221,20 @@ version, is judged by its heartbeat and counted as having no cache.
 
 **It checks itself.** Replies say how many tokens came from cache (`cache_n`,
 `cached_tokens`). If a copy was expected to have a chat and read it again, its
-entry is dropped. The list keeps as many chats as the engine can (Strata's
-`conversation_cache_slots`, llama-server's slots and `--cache-ram`), and is
-emptied when the launch restarts. A gateway or node restart costs one re-read
+entry is dropped, and the list gets shorter: the engine keeps only the chats more
+recent than that one. The list starts with as many as the engine says it can
+(Strata's `conversation_cache`, llama-server's slots and `--cache-ram`), grows
+back when the oldest is found after all, and is emptied when the launch restarts. A gateway or node restart costs one re-read
 per chat, no more.
 
 **Two calls at once** can both pick the same free copy. The node counts a call
-from the moment it is asked to take it, and the one that comes second is
-answered `busy`, as in spill-over now, and chooses again.
+from the moment it is asked to take it. A call says how many it expects ahead of
+it (`X-Llmctl-Ahead`); if there are more by then and it would have to wait, it's
+answered `busy`, as in spill-over now, and chooses again, up to ten times, a few
+milliseconds apart.
+
+The call goes to exactly the copy chosen: on a machine that runs a model twice,
+`ID` arriving from another gateway means that copy, not `ID~2`.
 
 ### Which copies compete
 
@@ -225,7 +243,8 @@ answered `busy`, as in spill-over now, and chooses again.
   answering it as long as a copy of that model is ready.
 - **An id:** copies of that id.
 - **A group or label:** the ranking by eval picks the model, as now; then the
-  copies of that model compete.
+  copies of that model compete. With one copy of it, the call is routed as
+  without soonest, spill-over included.
 - `id@node`: the copies on that node. `--dedicated` and images behave as now.
 
 ### Turning it on
@@ -247,6 +266,31 @@ routed by priority, so this can't simply become the default:
   waiting time. The last two show whether the estimate is any good.
 - `llmctl ps --all`: running and waiting per copy, and the cards it's on.
 
+### What a replay says
+
+`scripts/replay_routing.py` runs the gateway's own code over the arrival times
+and token counts of a real log. 12,000 Qwen4 calls on ws, 26 to 30 December
+(mean time per call, seconds; p90 in brackets). Replayed with one copy they
+take 4.5 (9.5); they really took 4.3 (8.1).
+
+| Copies | Load | One copy | Spill-over | Soonest |
+|---|---|---|---|---|
+| two equal | as it was | 4.5 (9.5) | 3.4 (7.5) | 3.4 (7.4) |
+| two equal | three times | 15.6 (37.5) | 4.5 (9.7) | 4.4 (10.2) |
+| fast + slow | as it was | 4.5 (9.5) | 4.5 (9.5) | 4.1 (8.9) |
+| fast + slow | three times | 15.6 (37.5) | 15.6 (37.5) | 10.8 (28.6) |
+
+These are for an engine that keeps one chat; with four, soonest is 1 to 2% ahead
+of spill-over on equal copies and 5 to 25% on unequal ones. The slow copy reads
+at a fifth and writes at a quarter of the fast one's speed, so today's rule never
+spills to it. What a second equal copy brings comes nearly all from having it:
+most of these chats are short, and reading them again is cheap. Which calls
+belong to one chat isn't in the log, so that part is a guess.
+
+Spilling to any free copy, however slow, had better means than soonest at triple
+load with one chat kept (7.8 against 10.8) and about the same otherwise, but
+mostly a worse longest wait.
+
 ## Order of work
 
 | Step | What | Useful by itself |
@@ -254,7 +298,7 @@ routed by priority, so this can't simply become the default:
 | 0 | A working Strata model counts as busy (done, in `[Unreleased]`) | yes |
 | 1 | (built) GPUs: `--gpu auto`, card numbers and memory, reports per card, the same model twice | yes: a machine with several GPUs works |
 | 2 | (built) `set scale`, placement of N copies on cards | yes: calls spill to the second copy |
-| 3 | Soonest routing: load and speeds, then chats | yes |
+| 3 | (built) Soonest routing: load and speeds, chats | yes |
 
 After step 2 another machine can join and take a share of the calls. Without
 step 3 a long chat may be read again now and then.

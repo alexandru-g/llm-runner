@@ -1286,6 +1286,27 @@ def config_bind(host: str | None, reset: bool) -> None:
                    "(`llmctl restart`).", err=True)
 
 
+@config.command("route")
+@click.argument("how", required=False, type=click.Choice(["soonest", "default"]))
+def config_route(how: str | None) -> None:
+    """Set how this machine's gateway chooses between copies of a model.
+
+    \b
+    soonest  the copy that will finish the call first, by its line, the part of
+             the chat it still has cached and its speed
+    default  by node priority, moving on when a copy is busy. A set's role with
+             several copies (`llmctl set scale`) is routed soonest all the same.
+
+    Applies at once, to calls that reach this machine's gateway. One call can
+    ask for something else with the X-Llmctl-Route header. With no argument,
+    print the current setting."""
+    if how is None:
+        click.echo(config_mod.route_from(config_mod.load()) or "default")
+        return
+    config_mod.update(gateway_route=None if how == "default" else how)
+    click.echo(f"calls to a model with several copies: {how}")
+
+
 @config.command("offline")
 @click.argument("state", required=False, type=click.Choice(["on", "off"]))
 def config_offline(state: str | None) -> None:
@@ -3619,8 +3640,9 @@ def _ps_cluster() -> None:
 
         gw_ = max([len(groups(m)) for m in models] + [5])
         click.echo(f"  {'MODEL':<{w}}  {'GROUP':<{gw_}}  {'NODE':<12} {'PRIO':<5} "
-                   f"{'STATUS':<8} {'PORT':<6} {'CTX':<7} {'BUILD':<15} LABELS")
-        click.echo("-" * (w + gw_ + 82))
+                   f"{'STATUS':<8} {'PORT':<6} {'CTX':<7} {'GPU':<5} {'CALLS':<6} "
+                   f"{'BUILD':<15} LABELS")
+        click.echo("-" * (w + gw_ + 95))
         for m in sorted(models, key=lambda m: (m["llmctl"].get("group") or m["id"], m["id"])):
             group = groups(m)
             for n, inst in enumerate(m["llmctl"]["nodes"]):
@@ -3629,13 +3651,24 @@ def _ps_cluster() -> None:
                 click.echo(f"{'→' if first else ' '} {m['id'] if first else '':<{w}}  "
                            f"{group if first else '':<{gw_}}  {node:<12} "
                            f"{inst['priority']:<5} {inst['status']:<8} {inst['port'] or '':<6} "
-                           f"{inst['context'] or '':<7} {inst.get('build') or '':<15} "
+                           f"{inst['context'] or '':<7} "
+                           f"{','.join(map(str, inst.get('gpus') or [])):<5} "
+                           f"{_calls_text(inst.get('load')):<6} {inst.get('build') or '':<15} "
                            f"{','.join(m['llmctl'].get('labels') or []) if first else ''}"
                            .rstrip())
         click.echo("\n→ = where calls go (ready first, then lowest priority, then this machine)."
                    "\nA GROUP name reaches its best member on any node; so does a label "
-                   "when no model or group has its name.")
+                   "when no model or group has its name."
+                   "\nCALLS = being answered now, + waiting in line.")
     _echo_cluster_line(status)
+
+
+def _calls_text(load: dict | None) -> str:
+    """``2+1``: two calls being answered, one waiting. Empty before 1.53."""
+    if not isinstance(load, dict):
+        return ""
+    waiting = load.get("waiting") or 0
+    return f"{load.get('running') or 0}" + (f"+{waiting}" if waiting else "")
 
 
 def _echo_cluster_line(status: dict) -> None:

@@ -2163,6 +2163,30 @@ any$  llmctl ps --all                           # every model, and where calls g
   instance without a current eval speed is spilled to as before. The log
   says `spill: … too slow; queueing on …`, and
   `llmctl_spill_waits_total` counts these.
+- **Soonest** (1.53). Instead of priority and spill-over, a call can go to the
+  copy that should finish it first: its line, the part of the prompt its engine
+  doesn't have cached, the answer, all at the speeds seen in recent replies. A
+  long chat then stays on the copy that has it cached, unless the line there
+  takes longer than reading it again elsewhere. Copies within half a second or
+  10% of each other, both free, keep the priority order.
+  - A role with several copies (`llmctl set scale`) is routed this way by
+    itself. For other calls: `X-Llmctl-Route: soonest`, or `llmctl config route
+    soonest` for all that reach this machine's gateway. `X-Llmctl-Route:
+    priority` is the way back for one call, `llmctl node set --spill off` for a
+    machine's scaled roles.
+  - The copies of one model compete. For a role that's all its copies, and a
+    chat stays with the model that has been answering it. For a group or label
+    the usual order picks the model first. Images and CV models are routed as
+    before.
+  - A chat is recognised by fingerprints of its messages, made with the cluster
+    token; no text is kept or sent. A client that rewrites its history can send
+    `X-Llmctl-Session: ID` instead.
+  - Replies say why in `X-Llmctl-Why`: `cached`, `free`, `shortest-line` or
+    `only` (one copy). `llmctl ps --all` shows each copy's calls (`1+2`: one
+    being answered, two waiting), and the `llmctl_soonest_*` metrics compare
+    what was expected with what happened.
+  - `scripts/replay_routing.py` replays a gateway's JSON log against made-up
+    copies, to see what a second one would bring.
 - **Images** go only to instances that read them (a llama-server with its
   mmproj, or a decision endpoint in front of one); otherwise
   `400 vision_unavailable`.
@@ -2255,9 +2279,8 @@ llmctl set stop notes
   - Each copy gets a GPU of its own, on the pins the role has: the best node by
     priority first, spread out over nodes of equal priority. A second copy on
     one machine needs a second GPU there.
-  - Clients still call `chat`. A call goes to the best copy, or to a free one
-    when that one is busy (a copy whose eval says it's over twice as slow is
-    left out).
+  - Clients still call `chat`. A call goes to the copy that should finish it
+    first, so a chat stays where it's cached (see "Soonest" under routing).
   - Extra copies come after every role's first, where there's room. With too
     little, the set still runs: `set ls` shows `chat 1/2`, `set show` says why.
     When a role runs nowhere and an extra copy of another takes its room, that
@@ -2680,6 +2703,8 @@ Gateway metrics, labelled `model`, `node` (where the model ran) and
 | `llmctl_tokens_total{…,direction="in"\|"out"}` | counter, from the replies' `usage` (streams only with `stream_options.include_usage`; the engines' own counters are under `/metrics/backends`) |
 | `llmctl_requests_in_flight`, `llmctl_requests_queued` | gauges: being relayed; waiting for an engine slot |
 | `llmctl_spills_total{model,from_node,to_node}`, `llmctl_spill_waits_total{model,node}`, `llmctl_failovers_total{model,from_node,reason}` | counters |
+| `llmctl_soonest_calls_total{model,node,why}` | counter, calls routed `soonest` (1.53) by what decided it |
+| `llmctl_soonest_cached_tokens_total{model,node,kind}`, `llmctl_soonest_wait_seconds_total{model,node,kind}` | counters, `kind` `expected` or `real`: prompt tokens found cached, time in line |
 | `llmctl_node_up{node}` | 1 for nodes in the cluster view, 0 for ones that left |
 | `llmctl_instance_state{…,state}` | 1 for each local model's state: `starting`, `ready`, `restarting`, `crashed`, `down` |
 | `llmctl_instance_restarts_total{model,node}` | supervisor restarts |
@@ -2833,7 +2858,8 @@ helpdesk`), even from the LAN where the gateway doesn't ask for one.
 - JSON lines have `ts`, `level`, `node`, `event` and `msg`. Each call
   logs `event: "request"` with `request_id`, `trace_id`, `method`, `path`,
   `model`, `backend`, `served_by`, `status`, `code`, `duration_ms`,
-  `ttft_ms`, `tokens_in`, `tokens_out`, `bytes_out` and `client`.
+  `ttft_ms`, `tokens_in`, `tokens_out`, `bytes_out` and `client`; since 1.53
+  also `tokens_cached` and `why` (for calls routed `soonest`).
   Supervisor, failover, spill, relay and cluster events have their own
   `event`. Health checks and scrapes aren't logged.
 - No prompt or reply text is logged, in any mode. The engines don't log
@@ -2902,6 +2928,7 @@ Other persisted settings:
 | `llmctl config sglang-bin <path>` (`--clear`) | The `sglang` CLI; `$LLM_RUNNER_SGLANG_BIN` overrides it. |
 | `llmctl config gateway PORT` (`--off`) | The gateway port, default 9000. |
 | `llmctl config bind HOST` (`--reset`) | The address the gateway and models listen on, default `0.0.0.0`. |
+| `llmctl config route soonest\|default` | How this machine's gateway chooses between copies of a model (1.53). |
 | `llmctl config offline on\|off` | Offline mode (below); `$LLM_RUNNER_OFFLINE` overrides it. |
 | `llmctl gateway auth`, `gateway key` | API keys (see the gateway section). |
 | `llmctl node set`, `registry set` | Cluster membership (see the registry section). |

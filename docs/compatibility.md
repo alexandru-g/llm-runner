@@ -204,6 +204,12 @@ against it.
   a model running twice on one machine (`run --again`) is one entry under its
   id: `nodes` then has a `model` with each copy's own name (`ID~2`), which
   reaches only that copy. Replies carry the copy's name in `X-Llmctl-Model`.
+  Also since 1.53 `X-Llmctl-Route: soonest`, `X-Llmctl-Session` and, on calls
+  routed that way, `X-Llmctl-Why` (`cached`, `free`, `shortest-line`, `only`;
+  more may come); `load` (`running`, `waiting`) in `llmctl` and each of
+  `nodes`. A set's role with several copies is routed `soonest` unless the
+  request says otherwise; ids, groups and labels only when asked, by the header
+  or `llmctl config route`. How the finish is estimated is not covered.
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
   gateway auth`.
 - Since 1.17: remote control, `POST /control/v1/exec` and `GET

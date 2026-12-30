@@ -35,6 +35,7 @@ import http.client
 import ipaddress
 import json
 import os
+import random
 import re
 import uuid
 import secrets
@@ -63,14 +64,15 @@ from llm_runner import usage as usage_mod
 from llm_runner import process as proc
 from llm_runner import sets as sets_mod
 from llm_runner import supervisor as sup_mod
-from llm_runner import tool_schemas, tracing
+from llm_runner import soonest, tool_schemas, tracing
 from llm_runner.evals.published import Published
 from llm_runner import backends as backends_mod
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LITERT, OMNI, SGLANG,
                                  STRATA, VLLM, health_path, hf_has_vision, is_decision_model,
                                  litert_has_vision, strata_has_vision)
 from llm_runner.cluster import (API_ORDER, BUSY_HEADER, HEARTBEAT_EVERY, HOP_HEADER, IMAGES, KSERVE,
-                                MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROUTE_HEADER, SPILL_HEADER,
+                                MIN_SCORE_HEADER, OCR, OPENAI, PROTOCOL, ROLE_PREFIX,
+                                ROUTE_HEADER, SOONEST, SPILL_HEADER,
                                 SUITES_HEADER, SYSTEMONE, TOKEN_HEADER, ClusterView,
                                 Instance, RegistryTable, Route, parse_route, rank, reachable,
                                 Unroutable, calibration_wanted, decision_needs, has_images, is_context_error, limits,
@@ -294,6 +296,8 @@ class LocalModels:
         self.usage = usage_mod.Tracker(state_file.parent)
         # The eval results that hold for each running model (`llmctl eval`).
         self.evals = Published()
+        # The calls each model is working on, its cached chats and speeds.
+        self.ledger = soonest.Ledger()
 
     def note_used(self, name: str) -> None:
         """A request reached ``name`` on this machine (directly, or forwarded
@@ -432,8 +436,53 @@ class LocalModels:
                           event="model", model=m.name, backend=m.backend, port=m.port,
                           runtime=kind, image=image, image_digest=digest, image_id=image_id)
         self._seen = now
+        self.ledger.forget({m.name for m in records})
 
-    def busy(self, name: str) -> bool:
+    def _behind(self, m: Model) -> Model | None:
+        """The model an endpoint (.decide, .ocr) stands in front of."""
+        port = urlsplit(_flag(m.cmd, "--backend") or "").port
+        return next((x for x in self.models() if x.port == port), None)
+
+    def _capacity(self, m: Model) -> tuple[int | None, int]:
+        """``(slots, chats)``: the calls ``m`` works on at once (None: it takes
+        what comes) and the chats its engine can keep cached."""
+        if m.backend in backends.PROXIES:
+            behind = self._behind(m)
+            return (self._capacity(behind)[0] if behind else None), 1
+        flag = _flag(m.cmd, "--parallel", "-np", "--max-num-seqs", "--max-running-requests")
+        slots = int(flag) if flag and flag.isdigit() else None
+        if m.backend in (VLLM, SGLANG):
+            return slots, soonest.PAGED_CHATS
+        if m.backend not in ("llama", STRATA, LITERT):
+            return None, 1
+        slots = self._slots(m, None, slots).get("parallel") or slots or 1
+        if m.backend == STRATA:
+            return slots, slots + ((self._props.get(m.pid) or {}).get("parked") or 0)
+        ram = _flag(m.cmd, "--cache-ram", "-cram")
+        return slots, slots + (soonest.PAGED_CHATS if ram and ram != "0" else 0)
+
+    def take(self, name: str, pid: int | None, ask: soonest.Ask,
+             ahead: int | None = None) -> soonest.Call | None:
+        """Count a call to a local model from now on (:meth:`soonest.Ledger.begin`)."""
+        m = next((x for x in self.models() if x.name == name and x.pid == pid), None)
+        if m is None:
+            return None
+        return self.ledger.begin(name, pid, m.backend, *self._capacity(m), ask, ahead)
+
+    def loads(self, names: list[str], ask: soonest.Ask) -> dict[str, dict]:
+        """What each of these local models has to do before and for ``ask``."""
+        out = {}
+        for m in self.models():
+            if m.name not in names:
+                continue
+            slots, chats = self._capacity(m)
+            n = sum(self.ledger.counts(m.name, m.pid).values())
+            # Work that reached the engine some other way (its own port).
+            outside = (slots is None or n < slots) and self.busy(m.name, timeout=0.1)
+            out[m.name] = self.ledger.load(m.name, m.pid, m.backend, slots, chats, ask, outside)
+        return out
+
+    def busy(self, name: str, timeout: float = 0.5) -> bool:
         """Every slot of this local model is working, so a new request would
         queue. Unknown (no /slots, an error) counts as free."""
         models = self.models()
@@ -442,22 +491,22 @@ class LocalModels:
             return False
         if m.backend in backends.PROXIES:
             # A decision or OCR endpoint is as busy as the model behind it.
-            port = urlsplit(_flag(m.cmd, "--backend") or "").port
-            m = next((x for x in models if x.port == port), None)
+            m = self._behind(m)
             if m is None:
                 return False
         try:
             if m.backend in _QUEUE_METRIC:
                 with urllib.request.urlopen(
                         config_mod.local_url(m.port, _METRICS_PATH.get(m.backend, "/metrics")),
-                        timeout=0.5) as r:
+                        timeout=timeout) as r:
                     for line in r.read().decode().splitlines():
                         if line.startswith(_QUEUE_METRIC[m.backend]):
                             return float(line.rsplit(" ", 1)[1]) > 0
                 return False
             if m.backend not in ("llama", STRATA):      # Strata answers /slots as llama-server
                 return False
-            with urllib.request.urlopen(config_mod.local_url(m.port, "/slots"), timeout=0.5) as r:
+            with urllib.request.urlopen(config_mod.local_url(m.port, "/slots"),
+                                        timeout=timeout) as r:
                 slots = json.loads(r.read())
             if not isinstance(slots, list) or not slots:
                 return False
@@ -565,7 +614,8 @@ class LocalModels:
             gen = d.get("default_generation_settings") or {}
             slots, slot_ctx = d.get("total_slots"), gen.get("n_ctx")
             if isinstance(slots, int) and isinstance(slot_ctx, int):
-                self._props[m.pid] = {"slots": slots, "slot_ctx": slot_ctx}
+                self._props[m.pid] = {"slots": slots, "slot_ctx": slot_ctx,
+                                      "parked": parked_chats(m) if m.backend == STRATA else 0}
         threading.Thread(target=ask, name=f"props-{m.pid}", daemon=True).start()
         return None
 
@@ -663,7 +713,8 @@ class LocalModels:
                       "model_path": m.model_path,
                       "runtime": m.runtime[0], "image": m.runtime[1],
                       "image_digest": m.runtime[2], "image_id": m.runtime[3],
-                      "gpus": None if m.gpus is None else list(m.gpus)}
+                      "gpus": None if m.gpus is None else list(m.gpus),
+                      "load": self.ledger.counts(m.name, m.pid)}
         if copy:
             info["copy_of"] = copy
         if len(groups) > 1:
@@ -731,6 +782,17 @@ def _mtime(path: Path) -> float | None:
         return path.stat().st_mtime
     except OSError:
         return None
+
+
+def parked_chats(m: Model) -> int:
+    """How many conversations Strata can set aside in RAM besides the ones in
+    its slots."""
+    try:
+        with urllib.request.urlopen(config_mod.local_url(m.port, "/metrics"), timeout=3) as r:
+            cache = json.loads(r.read()).get("conversation_cache") or {}
+        return int(cache.get("slots") or 0) if cache.get("enabled") else 0
+    except (OSError, ValueError, AttributeError, TypeError):
+        return 0
 
 
 def _capacity(gpus: list[gpu_mod.GPU] | None = None) -> dict | None:
@@ -849,6 +911,19 @@ class GatewayMetrics:
             "llmctl_spill_waits_total",
             "Calls queued on a busy instance because the free ones were far slower.",
             ("model", "node"))
+        copy = ("model", "node")
+        self.soonest = r.counter(
+            "llmctl_soonest_calls_total",
+            "Calls sent to the copy expected to finish first, by what decided it.",
+            copy + ("why",))
+        self.soonest_cached = r.counter(
+            "llmctl_soonest_cached_tokens_total",
+            "Prompt tokens those calls were expected to find cached, and really did.",
+            copy + ("kind",))
+        self.soonest_wait = r.counter(
+            "llmctl_soonest_wait_seconds_total",
+            "Time those calls were expected to wait in line, and really did.",
+            copy + ("kind",))
         self.failovers = r.counter("llmctl_failovers_total",
                                    "Instances that refused a call before answering.",
                                    ("model", "from_node", "reason"))
@@ -933,6 +1008,10 @@ class Gateway:
         self.node = cluster.node_name if cluster else socket.gethostname()
         self.priority = cluster.node_priority if cluster else 0
         self.spill = cluster.spill if cluster else True
+        # `llmctl config route`: how calls that don't say are routed.
+        self.default_route: Callable[[], str | None] = config_mod.Live(
+            config_mod.route_from)
+        self._own_key = secrets.token_bytes(32)
         self.port = port
         # Lets the registry tell this machine changing networks from another
         # machine using its name.
@@ -970,6 +1049,52 @@ class Gateway:
         return self.cluster.token if self.cluster else None
 
     # -------------------------------------------------------------- models --
+    @property
+    def mark_key(self) -> bytes:
+        """What conversations are fingerprinted with: the same on every node."""
+        return self.token.encode() if self.token else self._own_key
+
+    def loads(self, copies: list[Instance], ask: soonest.Ask,
+              refused: set[int] = frozenset()) -> dict[int, dict]:
+        """Each copy's load for ``ask``, by its ``id()``: from its own node,
+        all asked at once, :data:`soonest.ASK_WITHIN` at most; else as its last
+        heartbeat has it. ``refused``: copies that just turned the call away."""
+        out: dict[int, dict] = {}
+        remote: dict[str, list[Instance]] = {}
+        for c in copies:
+            if not c.local and c.url and self.relay_url(c) is None:
+                remote.setdefault(c.url, []).append(c)
+        answers: dict[str, tuple[dict, float]] = {}
+
+        def ask_node(url: str, names: list[str]) -> None:
+            t0 = time.monotonic()
+            req = urllib.request.Request(
+                url.rstrip("/") + soonest.LOAD_PATH,
+                data=json.dumps({"models": names, "ask": ask.wire()}).encode(),
+                headers={"Content-Type": "application/json", TOKEN_HEADER: self.token or ""})
+            try:
+                with urllib.request.urlopen(req, timeout=soonest.ASK_WITHIN) as r:
+                    loads = json.loads(r.read()).get("loads")
+            except (OSError, ValueError, AttributeError, http.client.HTTPException):
+                return
+            if isinstance(loads, dict):
+                answers[url] = loads, time.monotonic() - t0
+        asking = [threading.Thread(target=ask_node, args=(url, [c.id for c in cs]), daemon=True)
+                  for url, cs in remote.items()]
+        until = time.monotonic() + soonest.ASK_WITHIN
+        for t in asking:
+            t.start()
+        here = [c.id for c in copies if c.local]
+        own = self.local.loads(here, ask) if here else {}
+        for t in asking:
+            t.join(max(0.0, until - time.monotonic()))
+        for c in copies:
+            loads, rtt = (own, 0.0) if c.local else answers.get(c.url or "", ({}, 0.0))
+            at = soonest.valid(loads.get(c.id))
+            out[id(c)] = {**at, "rtt": rtt} if at else \
+                soonest.guess(c.info, ask, busy=id(c) in refused)
+        return out
+
     def local_described(self) -> list[dict]:
         """The live local models, plus supervised ones that are down
         (``restarting`` or ``crashed``): routable, so a call gets a 503."""
@@ -1032,7 +1157,9 @@ class Gateway:
                                       "image": c.info.get("image"),
                                       "image_digest": c.info.get("image_digest"),
                                       "image_id": c.info.get("image_id"),
-                                      "eval": c.info.get("eval")}
+                                      "eval": c.info.get("eval"),
+                                      "gpus": c.info.get("gpus"),
+                                      "load": c.info.get("load")}
                                      for c in cands]}}
 
     def model_list(self, local_only: bool = False) -> list[dict]:
@@ -1713,6 +1840,13 @@ def _reply_meta(body: bytes, stream: bool) -> tuple[dict | None, str | None, dic
     return usage, code, timings or None
 
 
+def _exactly(cands: list[Instance], name: object) -> list[Instance]:
+    """On a hop: the copy it names. The gateway that sent it has chosen between
+    ``ID`` and ``ID~2`` (which answers to ``ID`` too), and tries the other
+    itself if this one can't take the call."""
+    return [c for c in cands if c.id == name] or cands
+
+
 def make_handler(gw: Gateway):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1833,12 +1967,15 @@ def make_handler(gw: Gateway):
         # ---------------------------------------------------------- routing --
         def _handle(self) -> None:
             self._replied = False
+            self._raw, self._payload, self._asked = b"", None, None     # see _ask
+            self._call: soonest.Call | None = None
             sent_id = self.headers.get("X-Request-Id") or ""
             # What /metrics and the request log learn about this call (_record).
             self._obs = {"t0": time.monotonic(), "count": False, "inst": None,
                          "status": None, "code": None, "ttft": None, "usage": None,
                          "rid": sent_id if _REQUEST_ID.fullmatch(sent_id) else uuid.uuid4().hex,
-                         "failovers": 0, "bytes": 0, "trace": None, "timings": None}
+                         "failovers": 0, "bytes": 0, "trace": None, "timings": None,
+                         "why": None, "choice": None, "sent": None}
             self._trace = tracing.Context.from_headers(self.headers)
             path = self.path.partition("?")[0]
             key = None
@@ -1892,11 +2029,28 @@ def make_handler(gw: Gateway):
                 for direction, key in (("in", "prompt_tokens"), ("out", "completion_tokens")):
                     if isinstance(usage.get(key), int):
                         m.tokens.inc(usage[key], **lbl, direction=direction)
+                if o["why"]:
+                    self._record_choice(c, o)
+
+        def _record_choice(self, c: Instance, o: dict) -> None:
+            """How a call routed `soonest` turned out, next to what was expected."""
+            m, copy, choice = gw.metrics, {"model": c.id, "node": c.node}, o["choice"]
+            m.soonest.inc(**copy, why=o["why"])
+            if choice is None or o["status"] != 200:
+                return
+            cached = soonest.cached_tokens(o["usage"], o["timings"])
+            if cached is not None:
+                m.soonest_cached.inc(choice.cached, **copy, kind="expected")
+                m.soonest_cached.inc(cached, **copy, kind="real")
+            waited = soonest.waited(time.monotonic() - o["sent"], o["timings"])
+            if waited is not None:
+                m.soonest_wait.inc(choice.line, **copy, kind="expected")
+                m.soonest_wait.inc(waited, **copy, kind="real")
 
         def _export_span(self) -> None:
             path = self.path.partition("?")[0]
             if gw.exporter is None or not self._trace.exported or path in OPEN_PATHS \
-                    or path.startswith("/metrics"):
+                    or path.startswith("/metrics") or path == soonest.LOAD_PATH:
                 return
             o, c = self._obs, self._obs["inst"]
             usage = o["usage"] or {}
@@ -1919,7 +2073,7 @@ def make_handler(gw: Gateway):
             if not logs.is_json():
                 return
             path = self.path.partition("?")[0]
-            if path in OPEN_PATHS or path.startswith("/metrics"):
+            if path in OPEN_PATHS or path.startswith("/metrics") or path == soonest.LOAD_PATH:
                 return
             o, c = self._obs, self._obs["inst"]
             usage = o["usage"] or {}
@@ -1932,6 +2086,8 @@ def make_handler(gw: Gateway):
                 "ttft_ms": None if o["ttft"] is None else round(o["ttft"] * 1000, 1),
                 "tokens_in": usage.get("prompt_tokens"),
                 "tokens_out": usage.get("completion_tokens"),
+                "tokens_cached": soonest.cached_tokens(o["usage"], o["timings"]),
+                "why": o["why"],
                 "bytes_out": o["bytes"], "failovers": o["failovers"] or None,
                 "client": self.address_string()}, f"{self.command} {path} {o['status']}")
 
@@ -1998,10 +2154,13 @@ def make_handler(gw: Gateway):
                 return self._node_roles(path, body)
             if path.startswith("/control/v1/"):
                 return self._control(path, body)
+            if path == soonest.LOAD_PATH:
+                return self._node_load(body)
             # A request from another gateway: authenticated, and never sent on.
             hop = HOP_HEADER in self.headers
             if hop and not self._authorized():
                 return
+            self._raw = body
             is_metrics = path in METRICS_PATHS or path.startswith("/metrics/backends/")
             if not hop and path not in OPEN_PATHS and not is_metrics and not self._key_ok():
                 return
@@ -2026,9 +2185,13 @@ def make_handler(gw: Gateway):
                                        f"No running model named \"{name}\"{where}. Running: "
                                        + (", ".join(sorted({i.id for i in insts})) or "(none)"))
                 try:
-                    cands = rank(cands, None if hop else self._route_wanted())
+                    route = None if hop else self._route_wanted()
+                    cands = rank(cands, route)
                 except Unroutable as e:
                     return self._error(e.status, e.code, e.message)
+                if hop:
+                    cands = _exactly(cands, name)
+                rivals = None if hop else self._rivals(cands, name, route)
                 local_path = "/" + rest + ("?" + query if query else "")
                 fixed: list[bytes] = []
 
@@ -2043,7 +2206,7 @@ def make_handler(gw: Gateway):
                         fixed.append(json.dumps(doc).encode() if doc is not None else body)
                     return fixed[0]
                 return self._forward(cands, lambda c: local_path if c.local
-                                     else f"/m/{c.id}{local_path}", raw_body_for)
+                                     else f"/m/{c.id}{local_path}", raw_body_for, rivals)
 
             if path.startswith("/v2/models/"):
                 return self._kserve(path, query, body, hop)
@@ -2079,28 +2242,32 @@ def make_handler(gw: Gateway):
                 except ValueError:
                     if "json" in ctype:
                         return self._error(400, "invalid_json", "Body is not valid JSON.")
+            self._payload = payload
             by_header = not isinstance(payload, dict)
             requested = self.headers.get("X-Model") if by_header else payload.get("model")
             if api == OCR and by_header and requested is None and \
                     (field := _form_model(ctype, body)):
                 # An uploaded document can't name its model in JSON.
                 self.headers["X-Model"] = requested = field
+            covers = calibration_wanted(payload) if api == SYSTEMONE else None
             try:
+                route = None if hop else self._route_wanted()
                 # An image pipeline takes its input images itself (edits), as
                 # an OCR endpoint does its documents.
                 cands = pick(gw.instances(local_only=hop), requested, api,
                              needs_vision=api not in (IMAGES, OCR) and has_images(payload),
                              prefer=labels_mod.preferences(),
-                             route=None if hop else self._route_wanted(),
+                             route=route,
                              needs=decision_needs(payload) if api == SYSTEMONE else None,
-                             calibration=calibration_wanted(payload) if api == SYSTEMONE
-                             else None)
+                             calibration=covers)
             except Unroutable as e:
                 name, pin = split_pin(requested) if isinstance(requested, str) else (None, None)
                 if e.code == "model_not_found" and pin is None and \
                         (down := self._configured_down(name)):
                     return self._unavailable(name, down)
                 return self._error(e.status, e.code, e.message)
+            if hop:
+                cands = _exactly(cands, requested)
             if hop and self.headers.get(SPILL_HEADER) == "1":
                 cands = [c for c in cands if not gw.local.busy(c.id)]
                 if not cands:
@@ -2121,7 +2288,49 @@ def make_handler(gw: Gateway):
                 return bodies[key]
             if by_header and requested is not None:
                 self.headers.replace_header("X-Model", cands[0].id)
-            return self._forward(cands, lambda c: self.path, body_for)
+            rivals = None if hop else self._rivals(cands, requested, route,
+                                                   covers[0] if covers else frozenset())
+            return self._forward(cands, lambda c: self.path, body_for, rivals)
+
+        def _rivals(self, cands: list[Instance], requested: object, route: Route | None,
+                    calibrated: frozenset[str] = frozenset()) -> list[Instance] | None:
+            """The copies that compete for this call, when it goes to the one
+            that finishes first; None when it is routed some other way.
+
+            A set's role: all its copies. Anything else: the copies of the
+            model that comes first. It is asked for by the route header, else
+            by `llmctl config route`, else by a role having several copies."""
+            first = cands[0]
+            if self.command != "POST" or not soonest.works(self.path) \
+                    or first.api in (IMAGES, KSERVE) or first.status != "ready":
+                return None
+            name = split_pin(requested)[0] if isinstance(requested, str) else ""
+            role = name[len(ROLE_PREFIX):] if name.startswith(ROLE_PREFIX) else name
+            by_role = role in first.roles and (
+                role != name or not any(name in (c.id, c.base) for c in cands))
+
+            def covered(c: Instance) -> bool:
+                return c.info.get("model_key") in calibrated
+            out = [c for c in cands if c.status == "ready" and covered(c) == covered(first)
+                   and (role in c.roles if by_role else c.base == first.base)]
+            mode = (route.mode if route else None) or gw.default_route()
+            if mode is None and by_role and len(out) > 1 and gw.spill:
+                mode = SOONEST
+            return out if mode == SOONEST else None
+
+        def _ask(self) -> soonest.Ask:
+            """This call as :mod:`soonest` sees it, worked out once."""
+            if self._asked is None:
+                doc = self._payload
+                try:
+                    if doc is None and self._raw[:1] in (b"{", b" ", b"\n"):
+                        doc = json.loads(self._raw)
+                    self._asked = soonest.ask_of(doc, self.path, gw.mark_key,
+                                                 self.headers.get(soonest.SESSION_HEADER))
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    # Whatever is wrong with it, the engine will say.
+                    self._asked = soonest.Ask(size=len(self._raw))
+            return self._asked
 
         def _reshape_tools(self, c: Instance) -> bool:
             """Whether a request to ``c`` gets its tool schemas reshaped: a model
@@ -2231,6 +2440,21 @@ def make_handler(gw: Gateway):
             status, reply = gw.node_roles(path[len(sets_mod.NODE_PATH):], req)
             return self._json(status, reply)
 
+        def _node_load(self, body: bytes) -> None:
+            """Another gateway choosing between copies: what the ones here
+            have to do before and for its call."""
+            if not self._authorized():
+                return
+            try:
+                req = json.loads(body or b"{}")
+            except ValueError:
+                req = None
+            if not isinstance(req, dict) or not isinstance(req.get("models"), list):
+                return self._error(400, "invalid_json", "Send {models, ask}.")
+            names = [n for n in req["models"] if isinstance(n, str)]
+            return self._json(200, {"node": gw.node, "loads": gw.local.loads(
+                names, soonest.from_wire(req.get("ask")))})
+
         # ------------------------------------------------------------ control --
         def _control(self, path: str, body: bytes) -> None:
             """`llmctl … --node THIS`: run an llmctl command here and relay its
@@ -2289,7 +2513,8 @@ def make_handler(gw: Gateway):
                     shutil.rmtree(work, ignore_errors=True)
 
         # --------------------------------------------------------- forwarding --
-        def _forward(self, cands: list[Instance], path_for, body_for) -> None:
+        def _forward(self, cands: list[Instance], path_for, body_for,
+                     rivals: list[Instance] | None = None) -> None:
             """Send to the best instance; on refusal before anything was relayed
             (unreachable, 502/503, gone, prompt too long) try the next one.
 
@@ -2298,13 +2523,28 @@ def make_handler(gw: Gateway):
             the call. A free one far slower than a busy one ahead of it (by
             their evals' seconds per item) is passed over too. If every one is
             busy or passed over, the call queues on the best busy one, and the
-            passed-over ones stay as fallbacks."""
-            cands = gw.without_unreachable(cands)
+            passed-over ones stay as fallbacks.
 
-            def attempt(c: Instance, last: bool, spill: bool) -> str:
+            With ``rivals`` (the call is routed `soonest`), those compete
+            first; the others are fallbacks."""
+            cands = gw.without_unreachable(cands)
+            rivals = [c for c in rivals or [] if c in cands]
+
+            def attempt(c: Instance, last: bool, spill: bool, ahead: int | None = None,
+                        choice: soonest.Choice | None = None) -> str:
                 if "X-Model" in self.headers:
                     self.headers.replace_header("X-Model", c.id)
-                return self._try(c, path_for(c), body_for(c), last=last, spill=spill)
+                self._obs.update(choice=choice, sent=time.monotonic(),
+                                 why=choice.why if choice else
+                                 soonest.ONLY if rivals == [c] else None)
+                return self._try(c, path_for(c), body_for(c), last=last, spill=spill,
+                                 ahead=ahead)
+
+            if len(rivals) > 1:
+                others = [c for c in cands if c not in rivals]
+                if self._compete(rivals, attempt, bool(others)):
+                    return
+                cands = others
 
             busy: list[Instance] = []
             slow: list[Instance] = []
@@ -2340,10 +2580,42 @@ def make_handler(gw: Gateway):
                 if attempt(c, n == len(cands) - 1, spill=False) == "done":
                     return
 
+        def _compete(self, rivals: list[Instance], attempt, more: bool) -> bool:
+            """Send the call to the copy that finishes it first; False when
+            none took it (``more``: there are other instances to try)."""
+            ask, left = self._ask(), list(rivals)
+            refused: set[int] = set()
+            loads, rounds = gw.loads(left, ask), 0
+            while left:
+                choice = soonest.choose(left, loads, ask)
+                c, at = choice.copy, loads[id(choice.copy)]
+                # A copy whose line grew since it was asked, or whose node
+                # couldn't say, may turn the call away: then choose again.
+                # After a few times, wait wherever is best.
+                again = rounds < soonest.ROUNDS and len(left) > 1
+                guessed = bool(at.get("guessed"))
+                result = attempt(c, len(left) == 1 and not more,
+                                 spill=again and guessed and not c.local,
+                                 ahead=at["calls"] if again and not guessed else None,
+                                 choice=choice)
+                if result == "done":
+                    return True
+                if result == "busy":
+                    rounds += 1
+                    refused.add(id(c))
+                    # Many calls at once choose alike: each round lets one more
+                    # into every line, sooner when they don't all ask together.
+                    time.sleep(random.uniform(0, 0.003 * rounds))
+                    loads = gw.loads(left, ask, refused)
+                else:
+                    left.remove(c)
+            return False
+
         def _try(self, c: Instance, path: str, body: bytes, last: bool,
-                 spill: bool = False) -> str:
+                 spill: bool = False, ahead: int | None = None) -> str:
             """"done" (a reply was relayed), "failed" (try the next instance) or
-            "busy" (a remote instance with every slot taken; only with spill)."""
+            "busy": a remote instance with every slot taken (only with spill), or
+            one with more than ``ahead`` calls in line by now."""
             self._obs["inst"] = c
             lbl = {"model": c.id, "node": c.node, "backend": c.info.get("backend") or ""}
             tls, relay = False, None
@@ -2378,6 +2650,9 @@ def make_handler(gw: Gateway):
                 path = u.path.rstrip("/") + path
                 key = config_mod.get_upstream_key()
                 extra = {"Authorization": f"Bearer {key}"} if key else {}
+                if (self.headers.get(ROUTE_HEADER) or "").strip().lower() == SOONEST:
+                    # Chosen already, and a registry before 1.53 refuses it.
+                    extra[ROUTE_HEADER] = "priority"
                 # This machine chose the node (and fails over itself): pin it,
                 # or the registry would choose again.
                 pinned = f"{c.id}@{c.node}"
@@ -2398,6 +2673,21 @@ def make_handler(gw: Gateway):
                 extra = {HOP_HEADER: gw.node, TOKEN_HEADER: gw.token or ""}
                 if spill:
                     extra[SPILL_HEADER] = "1"
+                if ahead is not None:
+                    extra[soonest.AHEAD_HEADER] = str(ahead)
+            self._call = None
+            if c.local and self.command == "POST" and soonest.works(self.path):
+                hop = HOP_HEADER in self.headers
+                if hop:
+                    sent = self.headers.get(soonest.AHEAD_HEADER) or ""
+                    ahead = int(sent) if sent.isdecimal() else None
+                try:
+                    self._call = gw.local.take(c.id, pid, self._ask(), ahead)
+                except soonest.Behind:
+                    if not hop:
+                        return "busy"
+                    self._busy()
+                    return "done"
             attempt = self._trace.span(f"upstream {c.id}", tracing.CLIENT,
                                        parent=self._span.span_id, **{
                                            "llmctl.model": c.id, "llmctl.node": c.node,
@@ -2411,13 +2701,15 @@ def make_handler(gw: Gateway):
             counted.__enter__()
             outcome = "error"
             watch = None
+            answered = False
             try:
                 replaced = {k.lower() for k in extra}
                 if "authorization" in replaced:
                     replaced.add("x-api-key")
                 headers = {k: v for k, v in self.headers.items()
                            if k.lower() not in _HOP and k.lower() not in replaced
-                           and k not in (HOP_HEADER, TOKEN_HEADER, SPILL_HEADER)}
+                           and k not in (HOP_HEADER, TOKEN_HEADER, SPILL_HEADER,
+                                         soonest.AHEAD_HEADER)}
                 headers.update(extra)
                 if body or self.command in ("POST", "PUT", "PATCH"):
                     headers["Content-Length"] = str(len(body))
@@ -2454,7 +2746,8 @@ def make_handler(gw: Gateway):
                         self._error(502, "upstream_unavailable",
                                     f"{c.id} ({where}) is not answering: {e}")
                     return "done"
-                if spill and resp.status == 503 and resp.getheader(BUSY_HEADER):
+                if (spill or ahead is not None) and resp.status == 503 \
+                        and resp.getheader(BUSY_HEADER):
                     resp.read()
                     return "busy"
                 if last and c.local and resp.status == 503 and (down := self._held(c.id) or (
@@ -2486,6 +2779,7 @@ def make_handler(gw: Gateway):
                         return "failed"
                     self._relay(resp, data, served=c)
                     return "done"
+                answered = resp.status == 200
                 self._relay(resp, watch=watch, served=c)
                 if watch is not None and watch.cut:
                     gw.local.count_cut(c.id, pid)
@@ -2510,6 +2804,7 @@ def make_handler(gw: Gateway):
                 if watch is not None:
                     watch.stop()
                 counted.__exit__(None, None, None)
+                self._settle(answered)
                 gw.metrics.in_flight.add(-1, **lbl)
                 conn.close()
                 if gw.exporter is not None and self._trace.exported:
@@ -2517,6 +2812,12 @@ def make_handler(gw: Gateway):
                     attempt.error = outcome != "done" or status >= 500
                     attempt.end()
                     gw.exporter.submit(attempt)
+
+        def _settle(self, answered: bool) -> None:
+            """The engine is done with this call: note what its reply said."""
+            call, self._call = self._call, None
+            if call is not None:
+                gw.local.ledger.end(call, answered, self._obs["usage"], self._obs["timings"])
 
         def _relay(self, resp: http.client.HTTPResponse, data: bytes | None = None,
                    watch: _ClientWatch | None = None, served: Instance | None = None) -> None:
@@ -2557,6 +2858,8 @@ def make_handler(gw: Gateway):
                     self.send_header("X-Llmctl-Context", str(n_ctx))
                 if served.info.get("context_shared"):
                     self.send_header("X-Llmctl-Context-Shared", "1")
+                if self._obs["why"]:
+                    self.send_header(soonest.WHY_HEADER, self._obs["why"])
             chunked = length is None and self.command != "HEAD" and resp.status not in (204, 304)
             if chunked:
                 self.send_header("Transfer-Encoding", "chunked")
@@ -2587,6 +2890,8 @@ def make_handler(gw: Gateway):
                         break
                     if stream and self._obs["ttft"] is None:
                         self._obs["ttft"] = time.monotonic() - self._obs["t0"]
+                        if self._call is not None:
+                            self._call.first = time.monotonic()
                     if stream:
                         if chunked:
                             chunk = rewrite_context_events(chunk, n_ctx)
@@ -2596,6 +2901,13 @@ def make_handler(gw: Gateway):
                         del keep[:-32768]
                     elif keep_json and len(keep) < 4 << 20:
                         keep += chunk
+                    if self._call is not None and (resp.length == 0 or (
+                            stream and b"[DONE]" in chunk)):
+                        # Before the client has it all: its next call may come
+                        # at once, and should find this one done.
+                        self._obs["usage"], _, self._obs["timings"] = _reply_meta(
+                            bytes(keep), stream)
+                        self._settle(status == 200)
                     if chunked:
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     else:
