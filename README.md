@@ -2228,6 +2228,7 @@ llmctl set new notes chat embed                    # or `llmctl set new notes` t
 llmctl set start notes                             #   from what runs in the cluster
 llmctl set                                      # every set: running, degraded, stopped
 llmctl set show notes                              # where each role runs
+llmctl set scale notes 2                           # two copies of each role
 llmctl set stop notes
 ```
 
@@ -2237,8 +2238,8 @@ llmctl set stop notes
   memory, or a Jetson's, minus 512 MiB. With several GPUs each is counted on
   its own, and the pin's `--gpu` is kept to. A model that holds much system RAM
   (Qwen4 on Strata) also needs that free, if its pin was made since 1.53
-  (`llmctl pin MODEL NAME --replace` records it). It never stops anything to make
-  room: a role that fits nowhere leaves the set *degraded*, and `set start`
+  (`llmctl pin MODEL NAME --replace` records it). It never stops a role's only
+  copy to make room: a role that fits nowhere leaves the set *degraded*, and `set start`
   says why (`ws has 3.9 GiB free, needs 22.6 GiB; orin has no pin qs`).
 - **Calling a role.** A model that serves a role answers to the role's name
   as one more group, from any node's gateway: clients ask for `chat`,
@@ -2249,16 +2250,30 @@ llmctl set stop notes
   `chat` share one running copy; a role that needs other settings is another
   role. A role's pin that already runs (started by hand, or for another set)
   is used as it is.
+- **Several copies.** `llmctl set scale notes 2` keeps two copies of each of the
+  set's roles running, `… 2 ocr=1` two of each but one `ocr`, `… 1` goes back.
+  - Each copy gets a GPU of its own, on the pins the role has: the best node by
+    priority first, spread out over nodes of equal priority. A second copy on
+    one machine needs a second GPU there.
+  - Clients still call `chat`. A call goes to the best copy, or to a free one
+    when that one is busy (a copy whose eval says it's over twice as slow is
+    left out).
+  - Extra copies come after every role's first, where there's room. With too
+    little, the set still runs: `set ls` shows `chat 1/2`, `set show` says why.
+    When a role runs nowhere and an extra copy of another takes its room, that
+    copy is let go.
+  - Sets that share a role share its copies: with `notes` at 2 and `research` at
+    1, `chat` runs twice.
 - **Stopping.** `set stop` lets the set's roles go. A model stops once no
   running set needs it, after its open requests finish; one you started by
   hand keeps running (`set show` marks it "by hand"), until you hand it to
   the set with `llmctl set own notes`.
-- **Keeping them running.** The registry checks the running sets every 15
+- **Keeping them running.** The registry checks the running sets every 5
   seconds:
   - a node that goes away keeps its roles for 2 minutes (a gateway restart
     moves nothing), then they start elsewhere;
   - a role on a worse node goes back to a better one once that node has been
-    back 5 minutes and has room, or at once if its pin runs there again. The
+    back a minute and has room, or at once if its pin runs there again. The
     old copy is let go when the new one is ready, after its open requests;
   - a role that fits nowhere is retried every pass; a start that failed on a
     node isn't tried there again for 5 minutes;

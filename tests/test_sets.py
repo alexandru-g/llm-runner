@@ -598,7 +598,7 @@ def test_a_lost_node_keeps_its_roles_for_a_while():
     d = _defs(("chat", ["ws:aio", "orin:qs"]))
     orin = _n("orin", 1, 50000, {"qs": ("qwen4-s", 30000)})
     m = _mem(orin=1000)
-    m.home["chat"], m.last_present["ws"] = "ws", 1000 - 60
+    m.home["chat"], m.last_present["ws"] = ["ws"], 1000 - 60
     p = sm.plan(d, [orin], m, 1000)
     assert p.actions == [] and "waiting for ws to come back (gone 60 s)" in p.waiting["chat"]
     p = sm.plan(d, [orin], m, 1000 + sm.GRACE)
@@ -748,7 +748,7 @@ def test_the_loop_moves_a_role_off_a_lost_node_and_back(nodes):
     _sets(nodes, op="start", set="notes")
     m = sm.Memory(started=0.0)
     assert lab.sets_tick(m, now=100) == []                     # all well: nothing to do
-    assert m.home == {"chat": "ws"}
+    assert m.home == {"chat": ["ws"]}
     # ws goes away (its model with it, as in a power cut).
     lab.table.goodbye("ws")
     ws._write([])

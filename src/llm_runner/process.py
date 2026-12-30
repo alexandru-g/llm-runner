@@ -16,6 +16,7 @@ import re
 import signal
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -144,9 +145,10 @@ def base_name(name: str) -> str:
     return copy_of(name) or name
 
 
-def next_copy_name(name: str) -> str:
-    """``name``, or the first ``name~N`` nothing here has when it is up."""
-    taken = {p.name for p in list_running()}
+def next_copy_name(name: str, up: set[str] | None = None) -> str:
+    """``name``, or the first ``name~N`` nothing here has when it is up.
+    ``up``: the launches that are, when the caller knows."""
+    taken = {p.name for p in list_running()} if up is None else set(up)
     if name not in taken:
         return name
     taken |= {s.name for s in _load_autostart()}
@@ -191,9 +193,17 @@ def _record(obj) -> dict:
     return d
 
 
+def _write_list(path: Path, records: list) -> None:
+    """Replace ``path`` whole: the gateway and other commands read it at any
+    moment, and a half-written list reads as "nothing runs"."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps([_record(r) for r in records], indent=2))
+    os.replace(tmp, path)
+
+
 def _save(procs: list[RunningProcess]) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps([_record(p) for p in procs], indent=2))
+    _write_list(STATE_FILE, procs)
 
 
 def _alive(pid: int) -> bool:
@@ -225,8 +235,7 @@ def _load_autostart() -> list[LaunchSpec]:
 
 
 def _save_autostart(specs: list[LaunchSpec]) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    AUTOSTART_FILE.write_text(json.dumps([_record(s) for s in specs], indent=2))
+    _write_list(AUTOSTART_FILE, specs)
 
 
 def autostart_list() -> list[LaunchSpec]:

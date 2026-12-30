@@ -14,6 +14,11 @@ All notable changes to llm-runner (`llmctl`). The format follows
   two. vLLM and SGLang get their parallel flag to match. Nodes report each
   card's free memory, and sets place roles card by card. Not yet tried on a
   machine with two GPUs.
+- `llmctl set scale NAME N [ROLE=N…]`: several copies of each of a set's roles,
+  each on a GPU of its own, on one machine or several. Calls for a role go to a
+  copy that is free. An extra copy that finds no room doesn't degrade the set,
+  and gives way when another role runs nowhere. `set ls` and `set show` list
+  every copy and say what is missing.
 - `run MODEL --again`: another copy of a model that is already up, as `MODEL~2`.
   Calls for `MODEL` reach either one, and `/v1/models` lists it once.
 - Sets also check free system RAM, for models that keep part of themselves
@@ -32,7 +37,10 @@ All notable changes to llm-runner (`llmctl`). The format follows
   model could start on another card than the one checked. Launches now set
   `CUDA_DEVICE_ORDER=PCI_BUS_ID`, nvidia-smi's order.
 - vLLM, SGLang and Omni on `--gpu N` sized themselves by GPU 0's free memory.
-
+- The lists of running and remembered models are replaced whole. They were
+  rewritten in place, so another command or the gateway could read half a list
+  and take it for "nothing runs".
+- Sets count the RAM a loading model will need, not only what it has taken.
 - Spill-over: a Strata model counts as busy as soon as all its slots work, like
   llama.cpp's. It only did once a call was already waiting, so the next call
   joined the line even with another copy free.

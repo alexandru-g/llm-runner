@@ -1,8 +1,8 @@
 # More than one copy: instances of a set, and which copy gets a call
 
-Status (2026-12-30): section 1 is built, in `[Unreleased]`, and not yet tried on a
-machine with two GPUs. Sections 2 and 3 are design. Three features that build on
-each other:
+Status (2026-12-30): sections 1 and 2 are built, in `[Unreleased]`, and not yet
+tried on a machine with two GPUs. Section 3 is design. Three features that build
+on each other:
 
 1. **GPUs:** llmctl places models on GPUs, not on machines, so a machine with
    several GPUs is used fully.
@@ -17,8 +17,8 @@ same way, has a priority, and gets the calls the others would get.
 
 ## What there is today
 
-- A role runs once. The loop treats a second copy as a duplicate and lets it go
-  ([sets.md](sets.md)).
+- A role ran once. The loop treated a second copy as a duplicate and let it go
+  ([sets.md](sets.md), section 2).
 - A call goes to the ready copy with the best priority. If all its slots are
   busy it spills to a free one, unless that one's eval says it's over twice as
   slow. Many evals are marked stale, and then the check does nothing.
@@ -123,7 +123,8 @@ set. Missing means 1, so today's files keep working.
 - **An extra copy gives way.** When a role has no copy and fits nowhere (its node
   was drained, say), the loop may let go of an extra copy of another role to
   make room, after its open requests. A role's only copy is never stopped for
-  another role, as now.
+  another role, as now. A copy gives way once: if the role then doesn't start,
+  no other copy is spent on that node until the role has run somewhere.
 
 **The loop**, for a role that wants N copies:
 
@@ -134,12 +135,16 @@ set. Missing means 1, so today's files keep working.
   new one is ready. That's today's move back, for N instead of 1.
 - A drained or lost node: its copy is replaced elsewhere if possible; the others
   keep serving. The 2-minute grace only delays the replacement.
+- In order: first copies, then moves to a better node, then extra copies. So an
+  extra copy doesn't take the place a role's own copy would move back to, and
+  none starts on a node that came back less than a minute ago.
+- While a model loads, its card and the machine's RAM are counted as if it had
+  all it needs. A model that llama.cpp splits over cards waits for models still
+  loading on them: it is divided by the memory that is free when it starts.
 
-`plan()` changes from one copy per role to a list, and counts memory per card
-instead of per node; so does the wait for a Strata model that is still loading.
-`Memory.home` becomes the copies' last places. `met`, `unplaced` and `waiting`
-stay per role. The registry decides all of it, but only a node with this version
-can run a model twice or start it on a chosen card.
+The registry decides all of it, but only a node with this version can run a model
+twice or start it on a chosen card. A node that already runs the pin's model with
+other settings isn't given a second copy.
 
 ## 3. Soonest routing
 
@@ -248,7 +253,7 @@ routed by priority, so this can't simply become the default:
 |---|---|---|
 | 0 | A working Strata model counts as busy (done, in `[Unreleased]`) | yes |
 | 1 | (built) GPUs: `--gpu auto`, card numbers and memory, reports per card, the same model twice | yes: a machine with several GPUs works |
-| 2 | `set scale`, placement of N copies on cards | yes: calls spill to the second copy |
+| 2 | (built) `set scale`, placement of N copies on cards | yes: calls spill to the second copy |
 | 3 | Soonest routing: load and speeds, then chats | yes |
 
 After step 2 another machine can join and take a share of the calls. Without

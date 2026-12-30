@@ -64,6 +64,7 @@ role embed    orin: bge-m3
 llmctl set                         # menu, like `llmctl pin`
 llmctl set new NAME                # pick running launches across the cluster
 llmctl set start|stop NAME
+llmctl set scale NAME N [ROLE=N…]  # copies of each role (since 1.53, scaling.md)
 llmctl set own NAME [ROLE…]        # what it took over from you is the set's now
 llmctl set ls                      # running / degraded / stopped, per role
 llmctl set show NAME               # each role: where it runs, its fallbacks, why
@@ -102,8 +103,11 @@ Run when a set starts, and on every pass of the loop:
    ready: Strata sizes its expert cache to the memory it finds free, so what
    loads beside it meanwhile would make it leave that room twice.
 4. **Nowhere fits:** the role stays unplaced and the set shows as degraded,
-   saying which role and what is short. **Nothing is ever stopped to make
-   room** for another set.
+   saying which role and what is short. **A role's only copy is never stopped
+   to make room**; an extra copy of a scaled set is (since 1.53).
+5. **Extra copies** (`set scale`): after every role has its first and copies have
+   moved back to better nodes, each on a card without a copy of that role. What
+   can't be placed is said, but doesn't make the set degraded.
 
 Starting goes through a narrow node endpoint, not `--node` remote control (so
 `gateway control on` isn't needed): `POST /node/v1/roles/start {pin, role, set}`
@@ -159,14 +163,15 @@ Every 5 seconds the registry runs placement. It also:
   new copy is ready the gateway prefers it already; the old copy's role is
   released and the old copy is stopped after its open requests finish.
 - **Removes duplicates.** Two copies of a role (a node came back from a network
-  blip, or restored its launches after a reboot): keep the better node's,
-  release the other the same way.
+  blip, or restored its launches after a reboot), or more than the set is scaled
+  to: keep the better node's, release the other the same way.
 - **Doesn't hammer a failing node.** A start that failed on a node isn't tried
   there for 5 minutes; a role that fits nowhere is tried every pass, and said
   once until its reason changes.
 - **Says what it did.** Every start, take-over, let-go, wait and failure is an
   `llmctl events` entry on the registry, as `role:NAME` (`set_start`,
-  `set_adopt`, `set_release`, `set_waiting`, `set_unplaced`, `…_failed`), and a
+  `set_adopt`, `set_release`, `set_waiting`, `set_unplaced`, `set_short` (fewer
+  copies than asked), `…_failed`), and a
   `sets` line in its log. A Grafana panel is still to do.
 
 If lab is down, sets keep running where they are, but nothing moves. That's

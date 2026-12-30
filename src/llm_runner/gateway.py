@@ -1129,14 +1129,18 @@ class Gateway:
                 return 404, {"error": {"code": "pin_not_found",
                                        "message": f"{self.node} has no pin {pin}."}}
             launch = found["model"]
+            if req.get("again"):        # another copy of what is up here: ID~2
+                launch = proc.next_copy_name(launch, {
+                    m.name for m in self.local.models() if m.pid and proc._alive(m.pid)})
             new = serving.of(launch) is None
             for s in sets:
                 serving.add(launch, role, s)
             # On a node with several GPUs the registry says which: it knows
             # what else it is about to start here.
             cards = [str(c) for c in req.get("cards") or [] if isinstance(c, int)]
-            code, out = self.llmctl("run", pin, *(["--on-cards", ",".join(cards)]
-                                                  if cards else []))
+            code, out = self.llmctl("run", pin,
+                                    *(["--again"] if req.get("again") else []),
+                                    *(["--on-cards", ",".join(cards)] if cards else []))
             if code != 0:
                 if new:
                     serving.forget(launch)
@@ -1163,7 +1167,8 @@ class Gateway:
             freed = []
             drained = self.local.drain.get() is not None
             for s in sets:
-                freed += serving.release(role, s, manual_too=drained)
+                freed += serving.release(role, s, manual_too=drained,
+                                         launch=req.get("launch"))
             for launch in freed:
                 threading.Thread(target=self._stop_after_requests, args=(launch,),
                                  daemon=True).start()
@@ -1198,6 +1203,8 @@ class Gateway:
         while time.monotonic() < end and any(
                 k[0] == launch and n for k, n in list(self.local._relaying.items())):
             time.sleep(1)
+        if self.local.serving.of(launch):
+            return                      # a set took it on again meanwhile
         code, out = self.llmctl("stop", launch)
         logs.emit(f"sets: stopped {launch}" if code == 0 else
                   f"sets: can't stop {launch}: {_tail(out)}", event="sets",
@@ -1259,14 +1266,15 @@ class Gateway:
             return 400, {"error": {"code": "invalid_set", "message": str(e)}}
         if gone:
             lines += self.release(req.get("set"), gone)
-        if op in ("start", "set-add", "set-new", "role-put") and sets_mod.wanted(data):
+        if op in ("start", "scale", "set-add", "set-new", "role-put") and sets_mod.wanted(data):
             # Placed for every running set; said only for the roles asked about.
             if op == "role-put":
                 only = {str(req.get("role"))}
             else:
                 st = data["sets"].get(str(req.get("set")), {})
                 only = set(st.get("roles") or []) if st.get("active") else set()
-            lines += self.place(data, only=only)
+            lines += self.place(data, only=only, trim=op == "scale")
+            self.sets_wake.set()        # what has to wait for something is the loop's
         return 200, self.sets_view(store.load(), lines)
 
     def own(self, data: dict, req: dict) -> list[str]:
@@ -1304,25 +1312,34 @@ class Gateway:
         return node
 
     def place(self, data: dict, memory: sets_mod.Memory | None = None,
-              now: float | None = None, only: set[str] | None = None) -> list[str]:
+              now: float | None = None, only: set[str] | None = None,
+              trim: bool = False) -> list[str]:
         """Start, take over or let go what the active sets need (sets.plan).
         ``memory``: a pass of the loop (it also moves roles); None: `set start`.
         ``only``: the roles to say where they run or why they can't (what was
-        done is said for every role)."""
+        done is said for every role). ``trim``: let go of copies above what's
+        wanted too (the loop always does)."""
         lines = []
         with self._placing:
             nodes = self.table.snapshot()
             now = time.monotonic() if now is None else now
             if memory is not None:
                 memory.see(nodes, now)
-            plan = sets_mod.plan(data, nodes, memory, now)
+            plan = sets_mod.plan(data, nodes, memory, now, trim=trim)
             by_node = {n["node"]: n for n in nodes}
+            broken: set[tuple[str, str | None]] = set()     # (node, pin) that didn't start
             for a in plan.actions:
+                if a.kind != "release" and (a.node, a.pin) in broken:
+                    continue            # its other copies, and roles that would share it
                 body = {"role": a.role, "sets": a.sets, "pin": a.pin, "launch": a.launch,
-                        **({"cards": a.cards} if a.cards else {})}
+                        **({"cards": a.cards} if a.cards else {}),
+                        **({"again": True} if a.again else {})}
                 status, reply = self._to_node(by_node[a.node], a.kind, body)
                 if status == 200:
-                    what = (f"started {a.pin} on {a.node}" if a.kind == "start" else
+                    launch = reply.get("launch") or a.launch
+                    what = (f"started {a.pin} on {a.node}"
+                            + (f" as {launch}, another copy" if a.again else "")
+                            if a.kind == "start" else
                             f"{a.launch} on {a.node} serves it"
                             + (" (started by hand: kept when let go)"
                                if reply.get("manual") else "")
@@ -1331,21 +1348,24 @@ class Gateway:
                             + (", stopping it once its requests are done"
                                if reply.get("stopping") else ""))
                     lines.append(f"{a.role}: {what}")
-                    self._set_event(a.role, a.kind, what, a.sets, node=a.node, model=a.launch)
+                    self._set_event(a.role, a.kind, what, a.sets, node=a.node, model=launch)
                     if a.kind == "adopt":
                         self._clear_aside(a.role, a.node)
                 else:
                     msg = reply.get("error", {}).get("message", status)
                     lines.append(f"{a.role}: {msg}")
-                    if memory is not None and a.kind == "start":
-                        memory.failed[(a.role, a.node)] = now
+                    if a.kind == "start":
+                        broken.add((a.node, a.pin))
+                        if memory is not None:
+                            memory.failed[(a.role, a.node)] = now
                     self._set_event(a.role, f"{a.kind}_failed", str(msg), a.sets, node=a.node,
                                     level="warn")
             if memory is None:
                 for role, copy in plan.met.items():
                     if not any(a.role == role for a in plan.actions) and \
                             (only is None or role in only):
-                        lines.append(f"{role}: runs on {copy.node} ({copy.launch})")
+                        lines.append(f"{role}: runs on " + ", ".join(
+                            f"{c.node} ({c.launch})" for c in plan.copies[role] or [copy]))
             for role, why in [*plan.unplaced.items(), *plan.waiting.items()]:
                 text = why if role in plan.waiting else f"nowhere to run it: {why}"
                 if only is None or role in only:
@@ -1354,10 +1374,21 @@ class Gateway:
                 if memory is None or memory.said.get(role) != text:
                     self._set_event(role, "waiting" if role in plan.waiting else "unplaced",
                                     text, level="warn")
+            for role, why in plan.short.items():
+                have, n = len(plan.copies[role]), sets_mod.instances(data)[role]
+                if only is None or role in only:
+                    lines.append(f"{role}: {have} of {n} copies: {why}")
+                # Said again only when the numbers change: it can stay so for
+                # days, while the free memory in the reason moves all the time.
+                if memory is None or memory.said.get(role) != f"{have}/{n}":
+                    self._set_event(role, "short", f"{have} of {n} copies: {why}")
             if memory is not None:
                 for role in list(memory.said):
-                    if role not in plan.unplaced and role not in plan.waiting:
+                    if role not in plan.why():
                         del memory.said[role]
+                for role in plan.short:
+                    memory.said[role] = \
+                        f"{len(plan.copies[role])}/{sets_mod.instances(data)[role]}"
                 for role, why in plan.unplaced.items():
                     memory.said[role] = f"nowhere to run it: {why}"
                 for role, why in plan.waiting.items():
@@ -1464,8 +1495,9 @@ class Gateway:
 
     def sets_view(self, data: dict, lines: list[str] | None = None) -> dict:
         nodes = self.table.snapshot()
+        why = sets_mod.plan(data, nodes, self.sets_memory).why()
         return {"message": [x for x in lines or [] if x], "roles": data["roles"],
-                "sets": sets_mod.status(data, nodes), "nodes": nodes}
+                "sets": sets_mod.status(data, nodes, why), "nodes": nodes}
 
     # ---------------------------------------------------------- heartbeats --
     def heartbeat_payload(self) -> dict:

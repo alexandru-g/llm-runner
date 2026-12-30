@@ -5593,14 +5593,32 @@ def _echo_lines(view: dict) -> None:
         click.echo(line)
 
 
-def _role_where(r: dict, drained: set[str] = frozenset()) -> str:
+def _role_where(r: dict, drained: set[str] = frozenset()) -> list[str]:
+    """Where a role runs, a line per copy."""
     if r["off"]:
-        return "held off"
+        return ["held off"]
     if r["node"] is None:
-        return "not running"
-    return f"{r['node']} ({r['launch']}, {r['status']}" + \
-        (", by hand" if r.get("manual") else "") + \
-        (", drained: moving)" if r["node"] in drained else ")")
+        return ["not running"]
+    return [f"{_copy_at(c)} ({c['launch']}, {c['status']}"
+            + (", by hand" if c.get("manual") else "")
+            + (", drained: moving)" if c["node"] in drained else ")")
+            for c in r.get("where") or [r]]     # a registry before 1.53 gives the first only
+
+
+def _copy_at(c: dict) -> str:
+    """``ws``, or ``big:1`` for a model on some of a machine's GPUs."""
+    return c["node"] + (":" + "+".join(map(str, c["gpus"])) if c.get("gpus") else "")
+
+
+def _role_brief(r: dict) -> str:
+    n = r.get("instances", 1)
+    if r["off"] or not r["node"]:
+        return f"{r['role']} ({'off' if r['off'] else '-'})"
+    if n < 2:
+        return f"{r['role']}@{r['node']}"
+    where = r["where"]
+    ready = sum(c["status"] == "ready" for c in where)
+    return f"{r['role']} {ready}/{n} ({', '.join(_copy_at(c) for c in where)})"
 
 
 def _print_sets(view: dict) -> None:
@@ -5611,8 +5629,7 @@ def _print_sets(view: dict) -> None:
     w = max(4, max(len(n) for n in sets))
     click.echo(f"{'SET':<{w}}  {'STATE':<9} ROLES")
     for name, st in sets.items():
-        roles = ", ".join(f"{r['role']}@{r['node']}" if r["node"] else
-                          f"{r['role']} ({'off' if r['off'] else '-'})" for r in st["roles"])
+        roles = ", ".join(map(_role_brief, st["roles"]))
         click.echo(f"{name:<{w}}  {st['state']:<9} {roles}")
 
 
@@ -5626,6 +5643,7 @@ def set_group(ctx: click.Context) -> None:
       llmctl set start notes                # start what notes needs where it fits
       llmctl set stop notes                 # stop what no other set needs
       llmctl set ls | show notes
+      llmctl set scale notes 2              # two copies of each role, on a GPU each
       llmctl set add notes ocr | rm notes ocr | delete notes
 
     A set is a list of roles. A role is the name clients call, with the pin
@@ -5662,13 +5680,22 @@ def set_show(name: str) -> None:
     drained = {n["node"] for n in view.get("nodes") or [] if n.get("drained")}
     if drained:
         click.echo(f"drained: {', '.join(sorted(drained))} (no set models there)")
-    rows = [(r["role"], _role_where(r, drained), ", ".join(f"{p['node']}:{p['pin']}" for p in r["pins"]))
-            for r in st["roles"]]
+    rows = []
+    for r in st["roles"]:
+        n = r.get("instances", 1)
+        name_n = r["role"] + (f" x{n}" if n > 1 else "")
+        pins = ", ".join(f"{p['node']}:{p['pin']}" for p in r["pins"])
+        for i, where in enumerate(_role_where(r, drained)):
+            rows.append(("" if i else name_n, where, "" if i else pins))
     w0 = max(4, max(len(r[0]) for r in rows))
     w1 = max(5, max(len(r[1]) for r in rows))
     click.echo(f"  {'ROLE':<{w0}}  {'WHERE':<{w1}}  PINS")
     for role, where, pins in rows:
-        click.echo(f"  {role:<{w0}}  {where:<{w1}}  {pins}")
+        click.echo(f"  {role:<{w0}}  {where:<{w1}}  {pins}".rstrip())
+    for r in st["roles"]:
+        if r.get("why"):
+            have = f"{r['copies']} of {r['instances']} copies: " if r["node"] else ""
+            click.echo(f"{r['role']}: {have}{r['why']}")
     if any(r.get("manual") for r in st["roles"]):
         click.echo(f"\"by hand\": you started it, so it keeps running when the set lets it "
                    f"go. `llmctl set own {name}` hands it to the set.")
@@ -5781,6 +5808,36 @@ def set_start(name: str, wait: bool) -> None:
     click.echo(f"{name}: {st['state']}")
     if st["state"] == "degraded":
         raise SystemExit(1)
+
+
+@set_group.command("scale")
+@click.argument("name")
+@click.argument("copies", type=click.IntRange(1, sets_mod.MAX_INSTANCES))
+@click.argument("per_role", nargs=-1, metavar="[ROLE=N]...")
+def set_scale(name: str, copies: int, per_role: tuple[str, ...]) -> None:
+    """Run COPIES of each of set NAME's roles (ROLE=N: another number of that
+    one), each on a GPU of its own, on the pins the role has.
+
+    \b
+      llmctl set scale notes 2          # two of each
+      llmctl set scale notes 2 ocr=1    # but one ocr
+      llmctl set scale notes 1          # back to one
+
+    Clients keep calling the role: a call goes to a copy that is free. Extra
+    copies start where there's room, after every role has its first; with too
+    little room the set runs with fewer, and one gives way when another role
+    runs nowhere. Sets that share a role share its copies: the largest number
+    counts. Kept until changed, through `set stop` too.
+    """
+    per = {}
+    for item in per_role:
+        role, sep, n = item.partition("=")
+        if not sep or not role or not n.isdigit():
+            raise click.UsageError(f"{item!r}: give ROLE=N, e.g. ocr=1.")
+        per[role] = int(n)
+    view = _sets_call({"op": "scale", "set": name, "instances": copies, "per_role": per},
+                      timeout=1800)
+    _echo_lines(view)
 
 
 @set_group.command("stop")
