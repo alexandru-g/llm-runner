@@ -1,7 +1,8 @@
 # More than one copy: instances of a set, and which copy gets a call
 
-Status: design, nothing built (2026-12-30). Three features that build on each
-other:
+Status (2026-12-30): section 1 is built, in `[Unreleased]`, and not yet tried on a
+machine with two GPUs. Sections 2 and 3 are design. Three features that build on
+each other:
 
 1. **GPUs:** llmctl places models on GPUs, not on machines, so a machine with
    several GPUs is used fully.
@@ -21,7 +22,7 @@ same way, has a priority, and gets the calls the others would get.
 - A call goes to the ready copy with the best priority. If all its slots are
   busy it spills to a free one, unless that one's eval says it's over twice as
   slow. Many evals are marked stale, and then the check does nothing.
-- Several GPUs in one machine mostly don't work as they should (section 1).
+- Several GPUs in one machine mostly didn't work as they should (section 1).
 - Nothing knows about chats. A follow-up can spill to a copy that has to read
   the whole chat again.
 
@@ -40,8 +41,8 @@ the copy that knows them.
 
 ## 1. Machines with several GPUs
 
-What happens today, read from the code (every machine in the cluster has one GPU,
-so none of it has shown up):
+What happened before, read from the code (every machine in the cluster has one
+GPU, so none of it had shown up):
 
 | | On a machine with several GPUs |
 |---|---|
@@ -49,7 +50,7 @@ so none of it has shown up):
 | `--gpu 1` with unequal cards | may start on another card: llmctl counts as nvidia-smi does, CUDA puts the fastest first |
 | `--gpu 1` with vLLM, SGLang or Omni | the memory share is worked out from card 0 |
 | Sets | a node reports only its freest card, so two roles that fit on two cards are refused, and so is a model that needs two |
-| The same model twice | refused: a launch is known by its model id |
+| The same model twice | two launches under one name, which `stop` and `restart` can't tell apart; a pin refuses |
 
 **Choosing cards.** `--gpu` gets a new default and one new form:
 
@@ -66,18 +67,21 @@ so none of it has shown up):
 - With more than one card, llmctl passes what the engine needs:
   `--tensor-parallel-size` for vLLM, `--tp-size` for SGLang; llama.cpp splits by
   itself. Whether Strata can split Qwen4 is to be tried; until then it gets one.
-- `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set on every launch, so numbers mean the same
-  card everywhere, and memory is read from the cards the launch will use.
+- Two starts in a row don't pick the same card: for three minutes a new launch
+  counts for all the memory it was estimated to need.
+- `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set on every host launch, so numbers mean the
+  same card everywhere, and memory is read from the cards the launch will use.
 - On a machine with one card nothing changes. On one with several, a llama.cpp
   model that fits on one card no longer spreads over all; `--gpu all` does that.
 
 **Pins** keep the `--gpu` they were made with. A pin without one means `auto`, so
 the same pin can start on any card, and twice on one machine.
 
-**The same model twice on a node.** The second launch is called `ID#2`. That's
-only its name in `ps`, `logs` and `stop`: clients still call the id or the role,
-and the gateway picks between the two. `/v1/models` lists the id once.
-By hand, `run` still refuses a model that is already up, so nobody starts a
+**The same model twice on a node.** The second launch is called `ID~2`. That's
+its name in `ps`, `logs`, `stop` and `X-Llmctl-Model`: clients still call the id
+or the role, and the gateway picks between the two. It has the id as one more
+group, so gateways on an older version route to it too. `/v1/models` lists the id
+once. By hand, `run` refuses a model that is already up, so nobody starts a
 second copy by accident; `run --again` starts one.
 
 **What nodes report.** The heartbeat gets `gpus` (free and total memory per card),
@@ -85,7 +89,7 @@ second copy by accident; `run --again` starts one.
 for older registries, and an older node counts as a machine with one card.
 
 **System memory counts too.** Qwen4 on Strata keeps its engrams in RAM, and
-experts can live there as well. Placement never looks at RAM now, which was fine
+experts can live there as well. Placement never looked at RAM, which was fine
 with one big model per machine. Two copies on one machine can run out of it, so
 pins record their RAM like their VRAM, and placement checks both.
 
@@ -243,7 +247,7 @@ routed by priority, so this can't simply become the default:
 | Step | What | Useful by itself |
 |---|---|---|
 | 0 | A working Strata model counts as busy (done, in `[Unreleased]`) | yes |
-| 1 | GPUs: `--gpu auto`, card numbers and memory, reports per card, the same model twice | yes: a machine with several GPUs works |
+| 1 | (built) GPUs: `--gpu auto`, card numbers and memory, reports per card, the same model twice | yes: a machine with several GPUs works |
 | 2 | `set scale`, placement of N copies on cards | yes: calls spill to the second copy |
 | 3 | Soonest routing: load and speeds, then chats | yes |
 

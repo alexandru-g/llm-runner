@@ -27,11 +27,14 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from llm_runner.backends import FILLS_MEMORY
+from llm_runner import gpu
+from llm_runner.backends import FILLS_MEMORY, LLAMA, SGLANG, VLLM
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 # Free memory a node keeps after a placement (MiB): a start never fills it to the byte.
 MARGIN_MIB = 512
+# The same for system memory, where a model keeps part of itself there.
+RAM_MARGIN_MIB = 2048
 # The registry's loop (Gateway.run_sets_loop): a pass every LOOP_EVERY seconds,
 # none in the first WARM_UP after the registry starts (until every node has
 # sent a heartbeat). A node gone less than GRACE (a gateway restart in a
@@ -369,6 +372,7 @@ class Copy:
     pin: str | None                     # the pin it runs as, if any
     priority: int = 0
     manual: bool = False                # started by hand: kept when let go
+    gpus: list[int] | None = None       # the cards it's on; None: all of them
 
 
 @dataclass
@@ -379,6 +383,7 @@ class Action:
     sets: list[str]
     pin: str | None = None
     launch: str | None = None
+    cards: list[int] | None = None      # start: on these, on a node with several GPUs
 
 
 @dataclass
@@ -429,14 +434,32 @@ def copies(nodes: list[dict]) -> list[Copy]:
     """Every launch in the cluster (``RegistryTable.snapshot()`` rows)."""
     out = []
     for n in nodes:
-        as_pin = {p.get("launch"): p["name"] for p in n.get("pins") or [] if p.get("launch")}
+        as_pin = {launch: p["name"] for p in n.get("pins") or []
+                  for launch in p.get("launches") or [p.get("launch")] if launch}
         for m in n.get("models") or []:
             info = m.get("llmctl") or {}
             out.append(Copy(n["node"], m["id"], info.get("status", "unknown"),
                             {r: list(s) for r, s in (info.get("roles") or {}).items()},
                             as_pin.get(m["id"]), int(n.get("priority", 0)),
-                            bool(info.get("manual"))))
+                            bool(info.get("manual")), info.get("gpus")))
     return out
+
+
+def cards_of(node: dict) -> dict[int, float | None]:
+    """``{card: MiB free}`` of a node: what it reports per GPU (1.53), else one
+    card with its ``capacity``. ``None``: it can't tell, so anything fits."""
+    out = {int(g["index"]): g.get("free_mib") for g in node.get("gpus") or []
+           if isinstance(g.get("index"), int)}
+    return out or {0: (node.get("capacity") or {}).get("free_mib")}
+
+
+@dataclass
+class _Spot:
+    """Where a role fits on a node. ``wait``: a model there that must finish
+    loading first."""
+    pin: dict
+    cards: list[int]
+    wait: str | None = None
 
 
 _UP = ("ready", "loading", "starting", "evaluating", "restarting", "unknown")
@@ -468,25 +491,34 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
     every = [c for c in copies(live) if c.status in _UP]
     # A model still loading hasn't taken all its memory yet: count what its
     # pin needs, or the next pass sees the room it is about to fill.
-    reserved: dict[str, float] = {}
-    filling: dict[str, str] = {}    # node -> the model sizing itself to its free memory
-    partly: dict[str, float] = {}   # of reserved: what such a model may have taken already
+    # All of it per card: (node, GPU number).
+    Card = tuple[str, int]
+    cards = {n["node"]: cards_of(n) for n in live}
+    reserved: dict[Card, float] = {}
+    filling: dict[Card, str] = {}   # card -> the model sizing itself to its free memory
+    partly: dict[Card, float] = {}  # of reserved: what such a model may have taken already
+    ram_taken: dict[str, float] = {}    # node -> system memory of what this pass starts
+
+    def reserve(table: dict[Card, float], node: str, on: list[int], mib: float) -> None:
+        for i in on:
+            table[(node, i)] = table.get((node, i), 0) + mib / len(on)
+
     for c in every:
         if c.status in _LOADING and c.pin:
             pin = _pin_of(by_node.get(c.node), c.pin)
+            on = [i for i in (cards[c.node] if c.gpus is None else c.gpus) if i in cards[c.node]]
             need = pin.get("vram_mib") or 0
-            reserved[c.node] = reserved.get(c.node, 0) + need
+            reserve(reserved, c.node, on, need)
             if pin.get("backend") in FILLS_MEMORY:
-                filling[c.node] = c.launch
-                partly[c.node] = partly.get(c.node, 0) + need
+                filling.update({(c.node, i): c.launch for i in on})
+                reserve(partly, c.node, on, need)
 
     def tried(role: str, node: str) -> bool:
         t = memory.failed.get((role, node)) if memory else None
         return t is not None and now - t < RETRY_AFTER
 
-    def room(role: str, n: dict, pin_name: str, why: list[str]) -> dict | None:
-        """The pin, if ``role`` has room on node ``n``; else None, and why.
-        With a node in ``filling`` it must wait before it starts there."""
+    def room(role: str, n: dict, pin_name: str, why: list[str]) -> _Spot | None:
+        """Where ``role`` has room on node ``n``; else None, and why."""
         node = n["node"]
         pin = _pin_of(n, pin_name)
         if node in drained:
@@ -504,25 +536,39 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
         if any(c.node == node and c.launch == pin["model"] for c in every):
             why.append(f"{node} runs {pin['model']} with other settings")
             return None
-        need = (pin.get("vram_mib") or 0) + MARGIN_MIB
-        free = (n.get("capacity") or {}).get("free_mib")
-        if free is not None:
-            # A model that is filling the node has taken part of its memory by
-            # now, how much isn't known: count none of it twice. Too much hope
-            # only costs the wait, this isn't started before it's ready.
-            free -= reserved.get(node, 0) - partly.get(node, 0)
-            if free < need:
-                why.append(f"{node} has {_gib(max(free, 0))} free, needs {_gib(need)}")
+        ram, ram_need = (n.get("ram") or {}).get("free_mib"), pin.get("ram_mib") or 0
+        if ram is not None and ram_need:
+            ram -= ram_taken.get(node, 0)
+            if ram < ram_need + RAM_MARGIN_MIB:
+                why.append(f"{node} has {_gib(max(ram, 0))} of RAM free, needs "
+                           f"{_gib(ram_need + RAM_MARGIN_MIB)}")
                 return None
-        if node not in partly:          # else a guess, and it only waits: it claims nothing
-            reserved[node] = reserved.get(node, 0) + need
-        return pin
+        need = (pin.get("vram_mib") or 0) + MARGIN_MIB
+        # A model that is filling a card has taken part of its memory by now,
+        # how much isn't known: count none of it twice. Too much hope only
+        # costs the wait, this isn't started before it's ready.
+        free = {i: None if mib is None else
+                mib - reserved.get((node, i), 0) + partly.get((node, i), 0)
+                for i, mib in cards[node].items()}
+        calm = {i: mib for i, mib in free.items() if (node, i) not in filling}
+        on = _fit(pin, calm, need, len(free)) or _fit(pin, free, need, len(free))
+        if on is None:
+            amounts = " + ".join(_gib(max(mib or 0, 0)) for mib in free.values())
+            why.append(f"{node} has {amounts} free, needs {_gib(need)}")
+            return None
+        wait = next((filling[(node, i)] for i in on if (node, i) in filling), None)
+        if not any((node, i) in partly for i in on):    # else a guess, and it only waits:
+            reserve(reserved, node, on, need)           # it claims nothing
+            ram_taken[node] = ram_taken.get(node, 0) + ram_need
+        return _Spot(pin, on, wait)
 
-    def start(role: str, node: str, sets: list[str], pin: dict) -> None:
+    def start(role: str, node: str, sets: list[str], spot: _Spot) -> None:
+        pin = spot.pin
         out.actions.append(Action("start", node, role, list(sets), pin=pin["name"],
-                                  launch=pin["model"]))
+                                  launch=pin["model"],
+                                  cards=spot.cards if len(cards[node]) > 1 else None))
         if pin.get("backend") in FILLS_MEMORY:
-            filling[node] = pin["model"]
+            filling.update({(node, i): pin["model"] for i in spot.cards})
 
     todo: list[str] = []
     back: list[tuple] = []          # roles that may move back, once the rest are placed
@@ -589,12 +635,12 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
         for n in live:
             if n["node"] not in pins:
                 continue
-            pin = room(role, n, pins[n["node"]], why)
-            if pin and n["node"] in filling:
-                out.waiting[role] = f"waiting for {filling[n['node']]} to load on {n['node']}"
+            spot = room(role, n, pins[n["node"]], why)
+            if spot and spot.wait:
+                out.waiting[role] = f"waiting for {spot.wait} to load on {n['node']}"
                 break
-            if pin:
-                start(role, n["node"], want[role], pin)
+            if spot:
+                start(role, n["node"], want[role], spot)
                 break
         else:
             why += [f"{nd} is not in the cluster" for nd in pins if nd not in by_node]
@@ -614,12 +660,30 @@ def plan(data: dict, nodes: list[dict], memory: Memory | None = None,
                 break
             if now - memory.present_since.get(node, now) < SETTLE:
                 continue
-            pin = room(role, n, pins[node], [])
-            if pin:                             # it runs elsewhere: it can wait there
-                if node not in filling:
-                    start(role, node, sets, pin)
+            spot = room(role, n, pins[node], [])
+            if spot:                            # it runs elsewhere: it can wait there
+                if not spot.wait:
+                    start(role, node, sets, spot)
                 break
     return out
+
+
+def _fit(pin: dict, free: dict[int, float | None], need: float, total: int) -> list[int] | None:
+    """The cards out of ``free`` that ``pin`` starts on, as its ``--gpu`` says
+    (gpu.choose); None when it fits on none. ``total``: how many the node has."""
+    if not free:
+        return None
+    if any(mib is None for mib in free.values()):
+        return list(free)                       # it can't tell: let it try
+    spec, backend = pin.get("gpu") or gpu.AUTO, pin.get("backend")
+    if spec != gpu.AUTO and total > 1 and gpu.count_of(spec) is None:
+        on = (list(free) if len(free) == total else []) if spec == "all" else \
+            [int(i) for i in spec.split(",") if i.isdigit()]
+        ok = on and all(i in free for i in on) and sum(free[i] for i in on) >= need
+        return on if ok else None
+    hf = backend in (VLLM, SGLANG)
+    return gpu.choose(free, need, fill=backend in FILLS_MEMORY, count=gpu.count_of(spec),
+                      split=hf or backend == LLAMA, equal=hf)
 
 
 def _pin_of(node: dict | None, name: str) -> dict:

@@ -9,6 +9,7 @@ process. Everything here is best effort: ``None`` when it can't tell.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -179,8 +180,63 @@ def _meminfo_at(root: Path) -> dict[str, int]:
     return out
 
 
+def ram() -> dict | None:
+    """The system's memory, ``{"free_mib", "total_mib"}``; None on a Jetson
+    (its GPU's memory is the same one) or when it can't tell."""
+    if is_jetson():
+        return None
+    m = _meminfo()
+    if "MemAvailable" not in m:
+        return None
+    return {"free_mib": m["MemAvailable"], "total_mib": m.get("MemTotal")}
+
+
+# ------------------------------------------------------- choosing cards --
+# On a machine with several GPUs a launch gets the fewest cards it fits on
+# (`--gpu auto`, the default), or as many as asked for (`--gpu 2x`).
+
+AUTO = "auto"
+# What each card past the first costs a model split over them: its own CUDA
+# context and compute buffer.
+PER_EXTRA_CARD_MIB = 900
+
+
+def count_of(spec: str | None) -> int | None:
+    """``2x`` → 2; None for any other ``--gpu`` value."""
+    m = re.fullmatch(r"([1-9]\d*)x", spec or "")
+    return int(m[1]) if m else None
+
+
+def choose(free: dict[int, float], need: float, *, fill: bool = False, split: bool = True,
+           count: int | None = None, equal: bool = False) -> list[int] | None:
+    """The cards for a launch that needs ``need`` MiB, out of ``{card: MiB
+    free}``; None when it fits on none. One card if it fits on one: the
+    fullest that will do, so whole cards stay free for big models, or with
+    ``fill`` (an engine that sizes itself to the memory it finds) the
+    emptiest. Else, with ``split``, the fewest of the emptiest cards.
+    ``count``: exactly so many. ``equal``: the engine cuts the model into
+    equal parts (tensor parallel), so the fullest card sets the limit, and
+    into 2, 4 or 8 of them."""
+    emptiest = sorted(free, key=lambda i: (-free[i], i))
+    sizes = [count] if count else [n for n in range(1, len(free) + 1)
+                                   if n == 1 or split and (not equal or n in (2, 4, 8, 16))]
+    for n in sizes:
+        if n > len(free):
+            break
+        if n == 1:
+            fits = [i for i in emptiest if free[i] >= need]
+            if fits:
+                return [fits[0] if fill else min(fits, key=lambda i: (free[i], i))]
+            continue
+        cards = emptiest[:n]
+        room = min(free[i] for i in cards) * n if equal else sum(free[i] for i in cards)
+        if room >= need + PER_EXTRA_CARD_MIB * (n - 1):
+            return sorted(cards)
+    return None
+
+
 def visible(all_gpus: list[GPU], spec: str | None) -> list[GPU]:
-    """The GPUs a launch's ``--gpu`` spec ("all", "0", "0,1") gives it."""
+    """The GPUs a launch's cards ("all", "0", "0,1") are."""
     if not spec or spec == "all":
         return all_gpus
     want = {_int(s) for s in spec.split(",")}
@@ -200,6 +256,29 @@ def process_mib() -> dict[int, int] | None:
         if len(r) >= 2 and _int(r[0]) is not None and _int(r[1]) is not None:
             out[_int(r[0])] = out.get(_int(r[0]), 0) + _int(r[1])
     return out
+
+
+def tree_ram_mib(root: int) -> int | None:
+    """System memory (MiB) that ``root`` and its descendants hold and the
+    kernel can't take back: a mapped file's pages don't count."""
+    kids, total, stack, seen = _children(), 0, [root], set()
+    found = False
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        stack.extend(kids.get(p, ()))
+        try:
+            text = Path(f"/proc/{p}/status").read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("RssAnon", "RssShmem"):
+                found = True
+                total += int(rest.split()[0])
+    return total // 1024 if found else None
 
 
 def _children() -> dict[int, list[int]]:

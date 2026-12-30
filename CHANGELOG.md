@@ -7,7 +7,31 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Machines with several GPUs. `run --gpu auto` (the new default) gives a model
+  one card if it fits on one, else the fewest it needs; `--gpu 2x` takes any
+  two. vLLM and SGLang get their parallel flag to match. Nodes report each
+  card's free memory, and sets place roles card by card. Not yet tried on a
+  machine with two GPUs.
+- `run MODEL --again`: another copy of a model that is already up, as `MODEL~2`.
+  Calls for `MODEL` reach either one, and `/v1/models` lists it once.
+- Sets also check free system RAM, for models that keep part of themselves
+  there. Pins made from now on record it (`ram_mib`).
+
+### Changed
+
+- `run` refuses a model that is already up. It used to start a second one under
+  the same name, which `stop` and `restart` then couldn't tell apart.
+- On a machine with several GPUs, a llama.cpp model that fits on one card no
+  longer spreads over all of them; `--gpu all` does that.
+
 ### Fixed
+
+- `--gpu N` with cards of different kinds: CUDA numbers the fastest first, so the
+  model could start on another card than the one checked. Launches now set
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID`, nvidia-smi's order.
+- vLLM, SGLang and Omni on `--gpu N` sized themselves by GPU 0's free memory.
 
 - Spill-over: a Strata model counts as busy as soon as all its slots work, like
   llama.cpp's. It only did once a call was already waiting, so the next call

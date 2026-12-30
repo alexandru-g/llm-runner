@@ -22,6 +22,7 @@ from pathlib import Path
 
 from llm_runner import backends
 from llm_runner import config as config_mod
+from llm_runner import process as proc
 from llm_runner import tool_schemas
 
 FILE = ".llmctl-labels.json"
@@ -276,7 +277,7 @@ def of_instance(name: str, backend: str, model_path: str, *, vision: bool,
     images (a model started without its projector isn't ``vision``)."""
     if not model_path:
         return []
-    path = Path(model_path)
+    path, name = Path(model_path), proc.base_name(name)
     try:
         found = detect(path, backend, name, vision=vision, decision=decision,
                        embeddings=embeddings)

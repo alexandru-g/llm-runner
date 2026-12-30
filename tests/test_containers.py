@@ -127,7 +127,7 @@ def fake_start(monkeypatch, tmp_path):
         log_file="l", cmd=kw["cmd"], backend=kw["backend"], runtime=kw["runtime"]))
     monkeypatch.setattr(cli, "_ensure_gateway", lambda: None)
     monkeypatch.setattr(cli, "_port_in_use", lambda port: False)
-    monkeypatch.setattr(backends, "default_gpu_mem", lambda backend=None: None)
+    monkeypatch.setattr(backends, "default_gpu_mem", lambda *a: None)
     monkeypatch.setattr(backends, "find_engine", lambda backend: None)   # not on the host
     ckpt = tmp_path / "qwen3"
     ckpt.mkdir()

@@ -182,12 +182,17 @@ def has_cdi() -> bool:
 
 
 def parse_gpus(value: str | None) -> str:
-    """``all`` or a comma list of indices, normalised; raises ValueError."""
+    """``--gpu``: ``all``, ``auto``, ``2x`` (any two) or a comma list of
+    indices, normalised; raises ValueError."""
     if value is None or value.strip().lower() in ("", "all"):
         return "all"
+    word = value.strip().lower()
+    if word == "auto" or re.fullmatch(r"[1-9]\d*x", word):
+        return word
     parts = [p.strip() for p in value.split(",")]
     if not all(p.isdigit() for p in parts):
-        raise ValueError(f"--gpu takes 'all' or GPU indices like 0 or 0,1, not {value!r}")
+        raise ValueError("--gpu takes auto, all, a number of cards like 2x, or GPU indices "
+                         f"like 0 or 0,1, not {value!r}")
     return ",".join(str(int(p)) for p in parts)
 
 

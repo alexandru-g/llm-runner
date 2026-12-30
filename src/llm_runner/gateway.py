@@ -105,6 +105,7 @@ class Model:
     owner: str | None = None             # `run --owner`
     dedicated: bool = False              # `run --dedicated`: only its own name reaches it
     tool_schemas: str | None = None      # `run --tool-schemas as-is`: never reshaped
+    gpus: tuple[int, ...] | None = None  # the cards it runs on; None: all of them
 
     @property
     def api(self) -> str:
@@ -227,6 +228,11 @@ def _hf_vision(m: Model) -> bool:
 def _runtime_of(rec: dict) -> tuple[str, str | None, str | None, str | None]:
     rt = rec.get("runtime") or {}
     return (rt.get("kind") or "host", rt.get("image"), rt.get("digest"), rt.get("image_id"))
+
+
+def _gpus_of(rec: dict) -> tuple[int, ...] | None:
+    spec = (rec.get("runtime") or {}).get("gpus") or "all"
+    return None if spec == "all" else tuple(int(i) for i in spec.split(",") if i.isdigit())
 
 
 _build_cache: dict[int, str | None] = {}
@@ -405,7 +411,8 @@ class LocalModels:
                     Model(r["name"], r["pid"], r["port"], r.get("backend", "llama"),
                           r.get("started_at", 0.0), r.get("model_path", ""),
                           tuple(r.get("cmd", ())), _group_of(r), _runtime_of(r),
-                          r.get("owner"), bool(r.get("dedicated")), r.get("tool_schemas"))
+                          r.get("owner"), bool(r.get("dedicated")), r.get("tool_schemas"),
+                          _gpus_of(r))
                     for r in raw if r.get("backend") != GATEWAY]
                 self._log_new(self._records)
             records = list(self._records)
@@ -645,14 +652,20 @@ class LocalModels:
         via = [] if m.dedicated or behind is None else \
             sorted((self.serving.of(behind.name) or {}).get("roles", {}))
         # A launch that serves a set's role answers to the role's name too.
-        groups = m.groups + [r for r in [*sorted((served or {}).get("roles", {})), *via]
+        # A second copy (ID~2) answers to the model's id.
+        copy = None if m.dedicated else proc.copy_of(m.name)
+        groups = m.groups + [r for r in [*sorted((served or {}).get("roles", {})), *via,
+                                         *([copy] if copy else [])]
                              if r not in m.groups]
         info: dict = {"backend": m.backend, "api": m.api, "port": m.port,
                       "path_prefix": f"/m/{m.name}", "status": status,
                       "group": (groups or [None])[0], "owner": m.owner,
                       "model_path": m.model_path,
                       "runtime": m.runtime[0], "image": m.runtime[1],
-                      "image_digest": m.runtime[2], "image_id": m.runtime[3]}
+                      "image_digest": m.runtime[2], "image_id": m.runtime[3],
+                      "gpus": None if m.gpus is None else list(m.gpus)}
+        if copy:
+            info["copy_of"] = copy
         if len(groups) > 1:
             info["groups"] = groups
         if via:
@@ -720,10 +733,10 @@ def _mtime(path: Path) -> float | None:
         return None
 
 
-def _capacity() -> dict | None:
-    """Free memory for placing a set's role: the GPU with the most free, or a
-    Jetson's system memory (it's the GPU's too)."""
-    known = [g for g in gpu_mod.gpus() if g.free_mib is not None]
+def _capacity(gpus: list[gpu_mod.GPU] | None = None) -> dict | None:
+    """Free memory of the GPU with the most free, or a Jetson's system memory
+    (it's the GPU's too): what a registry before 1.53 places set roles by."""
+    known = [g for g in (gpu_mod.gpus() if gpus is None else gpus) if g.free_mib is not None]
     if not known:
         return None
     g = max(known, key=lambda g: g.free_mib)
@@ -947,7 +960,9 @@ class Gateway:
         self.sets_wake = threading.Event()                  # a pass now (`node drain`)
         self._pins_cache: tuple[tuple, list[dict]] = ((), [])
         self.pins_report: Callable[[], list[dict]] = self._pins_report
-        self.capacity: Callable[[], dict | None] = _capacity
+        self.gpus: Callable[[], list] = lambda: gpu_mod.gpus()
+        self._seen_gpus: list | None = None     # the last heartbeat's reading
+        self.capacity: Callable[[], dict | None] = lambda: _capacity(self._seen_gpus)
         self.llmctl: Callable[..., tuple[int, str]] = _llmctl
 
     @property
@@ -973,7 +988,7 @@ class Gateway:
                 m = Model(spec.name, 0, spec.port, spec.backend, 0.0, spec.model_path,
                           tuple(spec.cmd), _group_of(vars(spec)),
                           _runtime_of({"runtime": spec.runtime}), spec.owner, spec.dedicated,
-                          spec.tool_schemas)
+                          spec.tool_schemas, _gpus_of(vars(spec)))
                 d = self.local.describe(m, models)
                 d["llmctl"].update(status=t.state, restarts=t.total_restarts)
                 out.append(d)
@@ -1022,11 +1037,22 @@ class Gateway:
 
     def model_list(self, local_only: bool = False) -> list[dict]:
         insts = self.instances(local_only)
+        # A model's copies are one entry, under the id clients call.
         by_id: dict[str, list[Instance]] = {}
         for i in insts:
-            by_id.setdefault(i.id, []).append(i)
+            by_id.setdefault(i.base, []).append(i)
         # Shared copies first: the entry describes what the id reaches.
-        out = [self.entry(sorted(order(c), key=lambda i: i.dedicated)) for c in by_id.values()]
+        out = []
+        for name, copies in by_id.items():
+            cands = sorted(order(copies), key=lambda i: i.dedicated)
+            e = self.entry(cands)
+            if any(c.id != name for c in cands):
+                e["id"] = name
+                e["llmctl"].update(path_prefix=f"/m/{name}")
+                e["llmctl"].pop("copy_of", None)
+                for n, c in zip(e["llmctl"]["nodes"], cands):
+                    n["model"] = c.id
+            out.append(e)
         # A group shows as a model of its own once it has two members on one
         # API (one member is reachable by its group name too, but needn't be
         # listed twice; a role's model and its OCR or decision endpoint aren't
@@ -1037,8 +1063,8 @@ class Gateway:
                 by_group.setdefault(g, []).append(i)
         for name, every in by_group.items():
             per_api = ([i for i in every if i.api == api] for api in API_ORDER)
-            members = next((m for m in per_api if len({i.id for i in m}) > 1), [])
-            ids = sorted({i.id for i in members})
+            members = next((m for m in per_api if len({i.base for i in m}) > 1), [])
+            ids = sorted({i.base for i in members})
             if len(ids) > 1 and name not in by_id:
                 e = self.entry(order(members))
                 e["id"] = name
@@ -1106,7 +1132,11 @@ class Gateway:
             new = serving.of(launch) is None
             for s in sets:
                 serving.add(launch, role, s)
-            code, out = self.llmctl("run", pin)
+            # On a node with several GPUs the registry says which: it knows
+            # what else it is about to start here.
+            cards = [str(c) for c in req.get("cards") or [] if isinstance(c, int)]
+            code, out = self.llmctl("run", pin, *(["--on-cards", ",".join(cards)]
+                                                  if cards else []))
             if code != 0:
                 if new:
                     serving.forget(launch)
@@ -1288,7 +1318,8 @@ class Gateway:
             plan = sets_mod.plan(data, nodes, memory, now)
             by_node = {n["node"]: n for n in nodes}
             for a in plan.actions:
-                body = {"role": a.role, "sets": a.sets, "pin": a.pin, "launch": a.launch}
+                body = {"role": a.role, "sets": a.sets, "pin": a.pin, "launch": a.launch,
+                        **({"cards": a.cards} if a.cards else {})}
                 status, reply = self._to_node(by_node[a.node], a.kind, body)
                 if status == 200:
                     what = (f"started {a.pin} on {a.node}" if a.kind == "start" else
@@ -1438,6 +1469,7 @@ class Gateway:
 
     # ---------------------------------------------------------- heartbeats --
     def heartbeat_payload(self) -> dict:
+        gpus = self._seen_gpus = self.gpus()
         return {"protocol": PROTOCOL, "version": __version__, "node": self.node,
                 "priority": self.priority, "port": self.port,
                 "advertise": self.cluster.node_advertise if self.cluster else None,
@@ -1450,6 +1482,7 @@ class Gateway:
                               if ip and not _is_loopback(ip)],
                 "models": self.local_described(),
                 "pins": self.pins_report(), "capacity": self.capacity(),
+                "gpus": [g.as_dict() for g in gpus], "ram": gpu_mod.ram(),
                 "drained": self.local.drain.get()}
 
     def _post_registry(self, path: str, payload: dict, timeout: float = 4) -> tuple[int, dict]:

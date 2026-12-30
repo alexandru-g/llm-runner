@@ -242,8 +242,10 @@ class FakeNode:
         return [r["name"] for r in json.loads(self.state.read_text())]
 
     def _write(self, names):
-        self.state.write_text(json.dumps([_rec(n, self.backend.server_address[1])
-                                          for n in names]))
+        # Replaced whole: the gateway's thread and the test's both read it.
+        tmp = self.state.with_suffix(".tmp")
+        tmp.write_text(json.dumps([_rec(n, self.backend.server_address[1]) for n in names]))
+        tmp.replace(self.state)
 
     def pins_report(self):
         up = self.running()
@@ -570,13 +572,16 @@ def test_pins_report_for_the_heartbeat(tmp_path, monkeypatch):
         {"name": "aio", "model": "q", "backend": "llama", "args": ["q"], "vram_mib": 22000},
         {"name": "own", "model": "q", "backend": "llama", "args": ["q", "--group", "chat,x"]},
         {"name": "gone", "model": "z", "backend": "llama", "args": ["z"]}])
-    assert cli.pins_report() == [
+    assert [{k: v for k, v in p.items() if k not in ("ram_mib", "gpu", "launches")}
+            for p in cli.pins_report()] == [
         {"name": "aio", "model": "q", "backend": "llama", "vram_mib": 22000,
          "group": "qwen4-35b-a3b", "launch": None},
         {"name": "own", "model": "q", "backend": "llama", "vram_mib": None, "group": "chat",
          "launch": None},
         {"name": "gone", "model": "z", "backend": "llama", "vram_mib": None, "group": "",
          "launch": None}]
+    assert all(p["launches"] == [] and p["gpu"] == "auto" and p["ram_mib"] is None
+               for p in cli.pins_report())
 
 
 # --------------------------------------------------------------------- loop --

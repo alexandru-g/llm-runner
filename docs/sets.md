@@ -53,7 +53,7 @@ role embed    orin: bge-m3
 | Sets, roles, which sets are active, roles held off | `sets.json` in the registry's state dir (lab) |
 | Pins | each node's `pins.json`, as now |
 | Which roles a running launch serves, for which sets; started by hand or not | each node's `set-roles.json`, by launch name, kept across restarts; forgotten when the launch is stopped by hand |
-| Each node's pins and free memory | added to its heartbeat (`pins`, `capacity`) |
+| Each node's pins and free memory | added to its heartbeat (`pins`, `capacity`; since 1.53 `gpus`, per card, and `ram`) |
 
 `capacity` is free and total MiB of the GPU, or of system memory on a Jetson
 (unified), from `gpu.readings()`. Pins already record `vram_mib`.
@@ -96,6 +96,8 @@ Run when a set starts, and on every pass of the loop:
    pins. For each role, go through live nodes by priority (ws 0, orin 1, lab 9)
    and take the first that has a pin for it and enough free memory: free
    capacity minus what this pass already placed there, with a 512 MiB margin.
+   On a node with several GPUs this is per card (`gpu.choose`), and the node is
+   told which ones. A pin with `ram_mib` needs that much system memory too.
    While a **Strata** model loads there, a role that has room waits until it's
    ready: Strata sizes its expert cache to the memory it finds free, so what
    loads beside it meanwhile would make it leave that room twice.

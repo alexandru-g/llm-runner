@@ -200,6 +200,10 @@ against it.
   the model. Not covered: the wording of the sentence added to the
   description, the parser names, or which models get it (it follows
   llama.cpp's parsers, and stops once llama.cpp handles such schemas).
+  Since 1.53 `gpus` (the GPU numbers a model runs on; `null`: all of them), and
+  a model running twice on one machine (`run --again`) is one entry under its
+  id: `nodes` then has a `model` with each copy's own name (`ID~2`), which
+  reaches only that copy. Replies carry the copy's name in `X-Llmctl-Model`.
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
   gateway auth`.
 - Since 1.17: remote control, `POST /control/v1/exec` and `GET

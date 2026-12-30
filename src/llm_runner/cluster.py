@@ -22,6 +22,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from llm_runner.process import base_name, copy_of
+
 PROTOCOL = 1
 HEARTBEAT_EVERY = 5.0        # s between heartbeats
 NODE_TIMEOUT = 15.0          # the registry drops a node silent this long
@@ -106,6 +108,12 @@ class Instance:
         """The set roles it serves (1.48+), or that the model behind this
         endpoint serves (``endpoint_roles``, 1.49.4+)."""
         return list(self.info.get("roles") or {}) + list(self.info.get("endpoint_roles") or [])
+
+    @property
+    def base(self) -> str:
+        """The model id clients call: ``ID`` for a second copy, ``ID~2`` (which
+        also has it as a group, so gateways before 1.53 route to it too)."""
+        return self.id if self.dedicated else base_name(self.id)
 
     def answers_to(self, name: str) -> bool:
         return name == self.id or name in self.groups
@@ -371,8 +379,8 @@ def pick(instances: list[Instance], requested: object, api: str,
     shared = [i for i in pool if not i.dedicated]
     kind = {SYSTEMONE: "decision endpoint", IMAGES: "image model",
             KSERVE: "CV model", OCR: "OCR endpoint"}.get(api, "model")
-    ids = sorted({i.id for i in pool})
-    open_ids = sorted({i.id for i in shared})
+    ids = sorted({i.id for i in pool} | {i.base for i in pool})
+    open_ids = sorted({i.base for i in shared})
     groups = {g: [] for i in shared for g in i.groups if g not in ids}
     for i in shared:
         for g in i.groups:
@@ -384,7 +392,7 @@ def pick(instances: list[Instance], requested: object, api: str,
             if lb not in ids and lb not in groups:
                 labels.setdefault(lb, []).append(i.id)
     by_label = False
-    listing = ", ".join(ids) or "(none running)"
+    listing = ", ".join(sorted({i.base for i in pool})) or "(none running)"
     if requested is not None and not isinstance(requested, str):
         raise Unroutable(400, "invalid_model", "\"model\" must be a string.")
     name, node = split_pin(requested) if requested else ("", None)
@@ -424,7 +432,7 @@ def pick(instances: list[Instance], requested: object, api: str,
         chosen, by_label = name, True
     else:
         prefixed = [i for i in open_ids if i.startswith(name)]
-        owners = {i.group for i in shared if i.id in prefixed}
+        owners = {i.group for i in shared if i.base in prefixed}
         named = [g for g in groups if g.startswith(name)]
         if len(prefixed) == 1:
             chosen = prefixed[0]
@@ -597,7 +605,7 @@ def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None 
     fields are those of the first of openai, systemone, images, kserve, ocr."""
     shared = [i for i in instances if not i.dedicated]
     out: dict[str, dict] = {"groups": {}, "labels": {}}
-    names = {"groups": sorted({g for i in shared for g in i.groups}),
+    names = {"groups": sorted({g for i in shared for g in i.groups if g != copy_of(i.id)}),
              "labels": sorted({lb for i in shared for lb in i.labels})}
     for kind, all_names in names.items():
         for name in all_names:
@@ -613,7 +621,7 @@ def routing_maps(instances: list[Instance], prefer: dict[str, list[str]] | None 
                 else:
                     pool = order(pool)
                 by_api[api] = {**limits(pool), "api": api,
-                               "models": list(dict.fromkeys(i.id for i in pool))}
+                               "models": list(dict.fromkeys(i.base for i in pool))}
             if by_api:
                 first = next(iter(by_api.values()))
                 out[kind][name] = {**first, **({"by_api": by_api} if len(by_api) > 1 else {})}
@@ -739,6 +747,8 @@ class NodeRecord:
     instance: str | None = None     # the node's gateway process; see heartbeat()
     pins: list = field(default_factory=list)     # its pins, for sets (1.48)
     capacity: dict | None = None    # its free memory, for sets (1.48)
+    gpus: list = field(default_factory=list)     # each card's memory (1.53)
+    ram: dict | None = None         # the system's memory (1.53); None on a Jetson
     drained: dict | None = None     # `llmctl node drain` (1.49)
     # Where it may answer, best first; `url` is the one in use. The registry
     # probes them (Gateway.probe_table) and says what it found with probed().
@@ -755,6 +765,7 @@ class NodeRecord:
         return {"node": self.name, "url": self.url, "priority": self.priority,
                 "version": self.version, "age": round(now - self.last_seen, 1),
                 "models": self.models, "pins": self.pins, "capacity": self.capacity,
+                "gpus": self.gpus, "ram": self.ram,
                 "drained": self.drained, "reachable": self.reachable}
 
 
@@ -812,10 +823,13 @@ class RegistryTable:
                              "give this machine another name (`llmctl node set --name`)."}}
             node_version = str(payload.get("version", "?"))
             pins = payload.get("pins")
-            capacity = payload.get("capacity")
+            capacity, gpus, ram = (payload.get(k) for k in ("capacity", "gpus", "ram"))
             self._nodes[name] = NodeRecord(name, url, priority, node_version, models, now,
                                            instance, pins if isinstance(pins, list) else [],
                                            capacity if isinstance(capacity, dict) else None,
+                                           [g for g in gpus if isinstance(g, dict)]
+                                           if isinstance(gpus, list) else [],
+                                           ram if isinstance(ram, dict) else None,
                                            payload.get("drained") if isinstance(
                                                payload.get("drained"), dict) else None,
                                            addresses, same and old.answered,

@@ -1426,7 +1426,7 @@ docling    granite-docling-v2-2b-text-q8_0  4.8G   -      32k, llama.cpp ocr, --
 - The name is for starting it. Its API name stays the model's, so clients don't
   notice which pin runs.
 - Nothing is stopped to make room. A pin whose model already runs doesn't start;
-  stop that one first. STATE `ready, changed` means the model is up, but not as
+  stop that one first, or add `--again` for a second copy. STATE `ready, changed` means the model is up, but not as
   this pin.
 - GPU is what the model used when it was pinned (`-` on a Jetson or in a
   container, which don't say).
@@ -1974,6 +1974,46 @@ Each instance gets its own port and log file. The auto-port picker walks up
 from 8080, so omitting `-p` for the second model also works. Backends mix
 freely; `ps`, `show` and `autostart list` report which one each instance uses.
 
+### Several GPUs in one machine
+
+`--gpu` says which cards a model runs on:
+
+```bash
+llmctl run qwen3-8b                # auto: one card if it fits on one, else the fewest it needs
+llmctl run qwen3-8b --gpu 2x       # any two cards
+llmctl run qwen3-8b --gpu 0,1      # these, numbered as nvidia-smi does
+llmctl run qwen3-8b --gpu all      # every card
+```
+
+- `auto` takes the fullest card that still has room, so whole cards stay free
+  for big models. Strata, vLLM and SGLang take the emptiest: they size
+  themselves to the memory they find.
+- llama.cpp spreads over several cards by itself. vLLM and SGLang get
+  `--tensor-parallel-size` or `--tp-size` to match, unless `-X` has one.
+  Strata, LiteRT-LM, Omni and the CV engines get one card.
+- A `--tensor-split`, `--split-mode`, `--main-gpu` or `--device` for llama.cpp
+  (`-X`), or your own `CUDA_VISIBLE_DEVICES`, leaves the choice to you.
+- After a reboot a model goes back to the cards it had; `run` and `restart`
+  choose again.
+
+This is new and was tested without a machine that has two GPUs: check with
+`nvidia-smi` where a model landed the first time.
+
+### The same model twice
+
+`llmctl run MODEL` refuses a model that is already up. `--again` starts another
+copy beside it, on another card if there is one:
+
+```bash
+llmctl run qwen3-8b --again        # → qwen3-8b~2
+llmctl run qwen-fast --again       # a pin works too
+llmctl stop qwen3-8b~2
+```
+
+Clients keep calling `qwen3-8b`: a call goes to the first copy, or to the second
+when the first is busy. `/v1/models` lists the model once, with both copies in
+`nodes`. Each copy takes its own memory, so on one card it's rarely worth it.
+
 ### One port for all of them: the gateway
 
 Writing a client? See the [gateway client guide](docs/gateway-client-guide.md).
@@ -2194,7 +2234,10 @@ llmctl set stop notes
 - **Where a role runs.** `set start` takes the roles that run nowhere yet,
   biggest pin first, and starts each on the first node by priority (ws 0,
   then orin 1, ...) that has a pin for it and the memory: the GPU's free
-  memory, or a Jetson's, minus 512 MiB. It never stops anything to make
+  memory, or a Jetson's, minus 512 MiB. With several GPUs each is counted on
+  its own, and the pin's `--gpu` is kept to. A model that holds much system RAM
+  (Qwen4 on Strata) also needs that free, if its pin was made since 1.53
+  (`llmctl pin MODEL NAME --replace` records it). It never stops anything to make
   room: a role that fits nowhere leaves the set *degraded*, and `set start`
   says why (`ws has 3.9 GiB free, needs 22.6 GiB; orin has no pin qs`).
 - **Calling a role.** A model that serves a role answers to the role's name
@@ -2323,8 +2366,9 @@ default. What a container start does:
 - The image must be pinned by digest (`repo@sha256:…`); `--allow-tag` accepts
   a tag for development. llmctl never pulls: a missing image is an error.
 - GPUs come through CDI (`--device nvidia.com/gpu=N`) when the host has CDI
-  specs (`nvidia-ctk cdi generate`), else `--gpus`. `--gpu 0,1` picks them;
-  on the host runtime it sets `CUDA_VISIBLE_DEVICES`.
+  specs (`nvidia-ctk cdi generate`), else `--gpus`. `--gpu` picks them (see
+  [Several GPUs](#several-gpus-in-one-machine)); on the host runtime it sets
+  `CUDA_VISIBLE_DEVICES`.
 - The model's folder is mounted read-only at `/model`, `MODELS_DIR` at
   `/models`. Files outside `MODELS_DIR` aren't visible in the container.
 - The port is published on the bind address only (`llmctl config bind`); the

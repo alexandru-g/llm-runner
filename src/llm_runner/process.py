@@ -129,6 +129,33 @@ class LaunchSpec:
         return ["run", *args, "--port", str(self.port)]
 
 
+# A second launch of a model on one machine (`run --again`): ``ID~2``, and its
+# endpoint ``ID~2.ocr``. Not "#", which cuts a URL short.
+_COPY = re.compile(r"(.+)~(?:[2-9]|[1-9]\d+)(\.[a-z]+)?")
+
+
+def copy_of(name: str) -> str | None:
+    """The id a second copy stands in for (``ID~2`` → ``ID``), else None."""
+    m = _COPY.fullmatch(name)
+    return m[1] + (m[2] or "") if m else None
+
+
+def base_name(name: str) -> str:
+    return copy_of(name) or name
+
+
+def next_copy_name(name: str) -> str:
+    """``name``, or the first ``name~N`` nothing here has when it is up."""
+    taken = {p.name for p in list_running()}
+    if name not in taken:
+        return name
+    taken |= {s.name for s in _load_autostart()}
+    base, n = base_name(name), 2
+    while f"{base}~{n}" in taken:
+        n += 1
+    return f"{base}~{n}"
+
+
 def port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.2)
@@ -232,7 +259,9 @@ def autostart_add(*, name: str, cmd: list[str], port: int, model_path: str,
 
 
 # The runtime fields that describe the choice, not one start of it.
-_RUNTIME_CHOICE = ("kind", "image", "digest", "gpus", "network", "dns",
+# ``gpu_choice`` is the ``--gpu`` that ``gpus`` came from, on a machine with
+# several; a restore goes back to the same cards, a `run` chooses again.
+_RUNTIME_CHOICE = ("kind", "image", "digest", "gpus", "gpu_choice", "network", "dns",
                    "engine_version")
 
 
@@ -459,7 +488,8 @@ def start(*, name: str, cmd: list[str], port: int, model_path: str,
                 header.append(f"llmctl: llama-server {exe}"
                               + (f" ({llama_builds.version(exe)})"
                                  if llama_builds.version(exe) else ""))
-        extra: dict[str, str] = {}
+        # CUDA numbers the fastest card first; llmctl and nvidia-smi go by slot.
+        extra: dict[str, str] = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
         gpus = (runtime or {}).get("gpus")
         if gpus and gpus != "all":
             extra["CUDA_VISIBLE_DEVICES"] = gpus

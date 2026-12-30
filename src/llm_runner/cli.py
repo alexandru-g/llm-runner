@@ -301,8 +301,9 @@ def _run_option_pairs(ctx: click.Context) -> list[tuple[str, str | None]]:
     src = click.core.ParameterSource.COMMANDLINE
     args: list[tuple[str, str | None]] = []
     for p in ctx.command.params:
-        if not isinstance(p, click.Option) or p.name in ("port", "wait", "menu", "profile",
-                                                          "as_json", "force", "estimate"):
+        if not isinstance(p, click.Option) or p.name in (
+                "port", "wait", "menu", "profile", "as_json", "force", "estimate",
+                "on_cards", "again"):
             continue
         source = ctx.get_parameter_source(p.name)
         # An owner from $LLMCTL_OWNER is kept too, so a restart from elsewhere
@@ -326,10 +327,7 @@ def _run_option_pairs(ctx: click.Context) -> list[tuple[str, str | None]]:
 def _resolve_runtime(backend: str, kind: str | None, image: str | None,
                      allow_tag: bool, gpu: str | None, dns: str | None = None) -> dict:
     """The runtime for one launch: the flags, else ``config runtime``."""
-    try:
-        gpus = containers.parse_gpus(gpu)
-    except ValueError as e:
-        raise click.BadOptionUsage("--gpu", str(e)) from None
+    choice = _gpu_choice(gpu)
     try:
         dns_ips = None if dns is None else containers.parse_dns(dns)
     except ValueError as e:
@@ -342,7 +340,9 @@ def _resolve_runtime(backend: str, kind: str | None, image: str | None,
             raise click.UsageError("triton runs in a container only (no --runtime host).")
         kind = containers.DOCKER
     kind = kind or (containers.DOCKER if image else configured["kind"])
-    runtime: dict = {"kind": kind, "gpus": gpus}
+    # What auto and 2x come to is worked out once the model's size is known
+    # (_pick_cards); on a machine with one GPU they are it.
+    runtime: dict = {"kind": kind, **choice}
     if kind != containers.DOCKER:
         if dns_ips:
             raise click.UsageError("--dns only applies to --runtime docker.")
@@ -374,6 +374,118 @@ def _resolve_runtime(backend: str, kind: str | None, image: str | None,
     if expected.get("image") == ref and expected.get("engine_version"):
         runtime["engine_version"] = expected["engine_version"]
     return runtime
+
+
+def _gpu_choice(spec: str | None) -> dict:
+    """``--gpu`` as a launch records it: ``gpus`` (the cards, "all" until
+    :func:`_pick_cards` has picked) and, with several GPUs here, the
+    ``gpu_choice`` they came from."""
+    from llm_runner import gpu
+    try:
+        choice = gpu.AUTO if spec is None else containers.parse_gpus(spec)
+    except ValueError as e:
+        raise click.BadOptionUsage("--gpu", str(e)) from None
+    here = [g.index for g in gpu.gpus()]
+    n = gpu.count_of(choice)
+    if n is not None and n > max(len(here), 1):
+        raise click.BadOptionUsage("--gpu", f"--gpu {spec}: this machine has "
+                                            f"{len(here) or 'no known'} GPU(s).")
+    if choice not in (gpu.AUTO, "all") and n is None:
+        missing = [i for i in choice.split(",") if here and int(i) not in here]
+        if missing:
+            raise click.BadOptionUsage("--gpu", f"--gpu {spec}: no GPU {', '.join(missing)} "
+                                                f"here (there is {', '.join(map(str, here))}).")
+        return {"gpus": choice}
+    return {"gpus": "all"} if len(here) < 2 or choice == "all" else \
+        {"gpus": "all", "gpu_choice": choice}
+
+
+# How long after its start a model may still be taking its memory.
+_SETTLING = 180.0
+
+
+def _free_cards() -> dict[int, float]:
+    """MiB free per GPU, less what models started a moment ago have yet to
+    take (two `run`s in a row mustn't pick the same card)."""
+    from llm_runner import gpu
+    free = {g.index: float(g.free_mib) for g in gpu.gpus() if g.free_mib is not None}
+    young = [p for p in proc.list_running() if time.time() - p.started_at < _SETTLING
+             and (p.runtime or {}).get("gpu_mib")]
+    if not young:
+        return free
+    used = gpu.tree_mib([p.pid for p in young], gpu.process_mib())
+    for p in young:
+        on = [int(i) for i in p.runtime["gpus"].split(",") if i.isdigit() and int(i) in free]
+        for i in on:
+            free[i] -= max(p.runtime["gpu_mib"] - (used.get(p.pid) or 0), 0) / len(on)
+    return free
+
+
+def _weights_mib(model_path: Path) -> int:
+    if model_path.is_file():
+        return model_path.stat().st_size >> 20
+    # One format only: some repos also ship a .bin or .pth of the same weights.
+    # The folder itself first, then its parts' folders (an image model's).
+    for glob in ("*.safetensors", "**/*.safetensors", "**/*"):
+        files = [f for f in model_path.glob(glob) if f.is_file()]
+        whole = [f for f in files if not f.name.startswith("consolidated")]   # Mistral's twin
+        if files:
+            return sum(f.stat().st_size for f in whole or files) >> 20
+    return 0
+
+
+def _pick_cards(runtime: dict, backend: str, need: float, *, extra: list[str],
+                env: dict[str, str], on_cards: str | None = None) -> None:
+    """Settle ``runtime["gpus"]`` for a launch that needs ``need`` MiB, on a
+    machine with several GPUs. Left as it is when the cards were named, or
+    when the launch's own flags or environment pick them."""
+    from llm_runner import gpu
+    choice = runtime.get("gpu_choice")
+    if choice is None:
+        if runtime["gpus"] != "all":
+            runtime["gpu_mib"] = int(need)      # for the next launch's choice
+        return
+    own = env.get("CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if on_cards:
+        runtime["gpus"] = containers.parse_gpus(on_cards)
+    elif choice == gpu.AUTO and (own is not None or backend == LLAMA and any(
+            a.partition("=")[0] in _LLAMA_CARD_FLAGS for a in extra)):
+        return
+    else:
+        free = _free_cards()
+        if not free:
+            return
+        hf = backend in HF_ENGINES
+        count = gpu.count_of(choice) or backends.cards_asked(backend, extra)
+        if count and count > len(free):
+            raise click.UsageError(f"That takes {count} GPUs; this machine has {len(free)}.")
+        fill = backend in backends.FILLS_MEMORY or hf or backend == OMNI
+        split = hf or backend == LLAMA
+        order = sorted(free, key=lambda i: (-free[i], i))
+        cards = gpu.choose(free, need, fill=fill, split=split, count=count, equal=hf) or \
+            order[:count or (len(order) if backend == LLAMA else 1)]
+        runtime["gpus"] = ",".join(str(i) for i in sorted(cards))
+        # An engine that takes all it finds: nothing else goes there meanwhile.
+        need = sum(max(free[i], 0) for i in cards) if fill else need
+    runtime["gpu_mib"] = int(need)
+    n = len(runtime["gpus"].split(","))
+    click.echo(f"GPU{'s' if n > 1 else ''}: {runtime['gpus']} of "
+               f"{len(gpu.gpus())} (--gpu to choose).")
+
+
+# llama-server's own flags for spreading over cards: with one of them given,
+# it keeps seeing every card.
+_LLAMA_CARD_FLAGS = ("--device", "-dev", "--split-mode", "-sm", "--tensor-split", "-ts",
+                     "--main-gpu", "-mg")
+
+
+def _card_numbers(runtime: dict) -> list[int]:
+    """The cards a launch gets, by nvidia-smi's numbers."""
+    from llm_runner import gpu
+    spec = runtime.get("gpus") or "all"
+    if spec == "all":
+        return [g.index for g in gpu.gpus()] or [0]
+    return [int(i) for i in spec.split(",") if i.isdigit()] or [0]
 
 
 def _require_backend(backend: str) -> str:
@@ -1415,6 +1527,8 @@ def _pin_options(args: list[str], backend: str, *, binary: str | None = None
     # engines that size themselves and ignore --gpu-mem (gpuq adds it to every job)
     drop = ["owner", "dedicated"] + (["gpu_mem"] if backend in (LLAMA, STRATA, LITERT)
                                      else [])
+    if proc.copy_of(ctx.params["ft_name"] or ""):
+        drop.append("ft_name")          # which copy it was
     for name in drop:
         ctx.set_parameter_source(name, src.DEFAULT)
     if binary and not ctx.params["llama_bin"]:
@@ -1504,9 +1618,11 @@ def _pin_rows(tags: dict[str, list[str]] | None = None) -> list[dict]:
     for p in pins:
         key = p["args"][0] if p["args"] and not p["args"][0].startswith("-") else None
         spec = specs.get(registry.resolve_key(key, specs)[0] or "") if key else None
-        state = None
-        if p["model"] in up:
-            launch, live, args = up[p["model"]]
+        state, args = None, []
+        # The model or a copy of it (ID~2): one that runs as this pin, if any.
+        copies = [up[n] for n in sorted(up) if proc.base_name(n) == p["model"]]
+        if copies:
+            launch, live, args = next((c for c in copies if _pin_of(c[2], [p])), copies[0])
             state = _launch_state(launch, live, states)
         rows.append({
             "name": p["name"], "model": p["model"], "backend": p["backend"],
@@ -1522,8 +1638,8 @@ def _pin_rows(tags: dict[str, list[str]] | None = None) -> list[dict]:
 
 def pins_report() -> list[dict]:
     """This machine's pins as its gateway tells the registry (sets): name,
-    model, backend, vram_mib, group, and ``launch``: the model, when it runs as
-    this pin."""
+    model, backend, vram_mib, ram_mib, group, gpu (its ``--gpu``), and
+    ``launches``: what runs as this pin (``launch``: the first of them)."""
     pins = _pins()
     if not pins:
         return []
@@ -1532,19 +1648,23 @@ def pins_report() -> list[dict]:
     for p in pins:
         key = p["args"][0] if p["args"] and not p["args"][0].startswith("-") else None
         spec = specs.get(registry.resolve_key(key, specs)[0] or "") if key else None
-        launch, group = None, None
-        if p["model"] in up:
-            spec_l, live, args = up[p["model"]]
-            if live is not None and _pin_of(args, [p]):
-                launch, group = p["model"], (registry.split_groups(spec_l.group) or [""])[0]
+        launches, group = [], None
+        for name, (spec_l, live, args) in up.items():
+            if proc.base_name(name) == p["model"] and live is not None and _pin_of(args, [p]):
+                launches.append(name)
+                group = (registry.split_groups(spec_l.group) or [""])[0]
+        launches.sort()             # ID before ID~2
         if group is None:
             given = next((p["args"][i + 1] for i, a in enumerate(p["args"][:-1])
                           if a == "--group"), None)
             group = (registry.split_groups(given)[:1] or [""])[0] if given is not None else \
                 registry.default_group(spec.model_path) if spec else ""
         out.append({"name": p["name"], "model": p["model"], "backend": p["backend"],
-                    "vram_mib": p.get("vram_mib"), "group": "" if group == "none" else group,
-                    "launch": launch})
+                    "vram_mib": p.get("vram_mib"), "ram_mib": p.get("ram_mib"),
+                    "gpu": next((p["args"][i + 1] for i, a in enumerate(p["args"][:-1])
+                                 if a == "--gpu"), "auto"),
+                    "group": "" if group == "none" else group,
+                    "launch": launches[0] if launches else None, "launches": launches})
     return out
 
 
@@ -1575,23 +1695,24 @@ def _run_pin(ctx: click.Context, pin: dict) -> None:
         if ctx.params[name]:
             raise click.UsageError(f"'{pin['name']}' is a pin: it starts as it was pinned, "
                                    f"without {flag}. Options typed with it win.")
-    model = pin["model"]
+    model, again = pin["model"], ctx.params["again"]
     if pin["args"] and not pin["args"][0].startswith("-"):
         specs = discover_models()
         if registry.resolve_key(pin["args"][0], specs)[0] is None:
             raise click.UsageError(f"'{pin['name']}' pins {pin['args'][0]}, which isn't on disk "
                                    f"any more. `llmctl unpin {pin['name']}` removes the pin.")
     live = proc.find(model)
-    if live and not ctx.params["estimate"]:
+    if live and not ctx.params["estimate"] and not again:
         as_pin = _pins_running().get(model) == pin["name"]
         raise click.ClickException(
             f"{model} is already running on port {live.port}"
             + (f", as '{pin['name']}'." if as_pin else
                f", but not as '{pin['name']}'."
                + (f" It belongs to {live.owner}." if live.owner else "")
-               + f" Stop it first: llmctl stop {model}"))
+               + f" Stop it first: llmctl stop {model}")
+            + ". --again starts another copy beside it.")
     sub = run.make_context("run", [*pin["args"], *_run_option_args(ctx)], parent=ctx)
-    for name in ("port", "wait", "as_json", "force", "estimate"):
+    for name in ("port", "wait", "as_json", "force", "estimate", "on_cards", "again"):
         sub.params[name] = ctx.params[name]
         sub.set_parameter_source(name, ctx.get_parameter_source(name))
     sub.params["menu"] = False
@@ -1618,14 +1739,16 @@ def _pin_launch(name: str, model: str) -> None:
     """Pin how ``model`` is up now, as ``name`` (replacing that pin)."""
     from llm_runner import gpu
     spec, live, args = _launches()[model]
+    model = proc.base_name(model)
     old = next((p for p in pins_mod.load() if p["name"] == name), None)
-    vram = None
+    vram = ram = None
     if live and (spec.runtime or {}).get("kind") != containers.DOCKER:
         vram = gpu.tree_mib([live.pid], gpu.process_mib()).get(live.pid)
-    if vram is None and old and old["args"] == args:
-        vram = old.get("vram_mib")
+        ram = gpu.tree_ram_mib(live.pid)
+    if old and old["args"] == args:
+        vram, ram = vram or old.get("vram_mib"), ram or old.get("ram_mib")
     pins_mod.put({"name": name, "model": model, "backend": spec.backend, "args": args,
-                  "vram_mib": vram, "pinned_at": time.time()})
+                  "vram_mib": vram, "ram_mib": ram, "pinned_at": time.time()})
     pin = pins_mod.find(name)
     click.echo(f"{'Updated' if old else 'Pinned'} '{name}': {model}, {_pin_settings(pin)}"
                + (f" ({vram / 1024:.1f} GiB on the GPU)" if vram else ""))
@@ -1661,7 +1784,8 @@ def _clone_pin(pin: dict, key: str, name: str) -> None:
     old = pins_mod.find(name)
     new = {"name": name, "model": key, "backend": pin["backend"],
            "args": [key, *pin["args"][1:]],
-           "vram_mib": pin.get("vram_mib") if alike else None, "pinned_at": time.time()}
+           "vram_mib": pin.get("vram_mib") if alike else None,
+           "ram_mib": pin.get("ram_mib") if alike else None, "pinned_at": time.time()}
     pins_mod.put(new)
     click.echo(f"{'Updated' if old else 'Pinned'} '{name}': {key}, {_pin_settings(new)} "
                f"(as '{pin['name']}')")
@@ -2356,10 +2480,17 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
               help="DNS servers for the container (docker --dns). Default: `llmctl "
                    "config runtime <backend> --dns`, else Docker's. 127.0.0.1 stops "
                    "outside names resolving; '' drops a configured list.")
-@click.option("--gpu", "gpu", default=None, metavar="all|N[,N…]",
-              help="GPUs the server may use (default all). Containers get them "
-                   "through CDI or --gpus; host processes through "
-                   "CUDA_VISIBLE_DEVICES.")
+@click.option("--gpu", "gpu", default=None, metavar="auto|Nx|N[,N…]|all",
+              help="On a machine with several GPUs, which ones it runs on. auto (the "
+                   "default): one card if the model fits on one, else the fewest it "
+                   "needs. 2x: any two cards. 0 or 0,1: these, numbered as nvidia-smi "
+                   "does. all: every card. vllm and sglang get their parallel flag to "
+                   "match.")
+@click.option("--on-cards", "on_cards", default=None, hidden=True,
+              help="The cards the sets' registry picked for this start (not kept).")
+@click.option("--again", is_flag=True, default=False,
+              help="Start another copy of a model that is already up here, as MODEL~2: "
+                   "calls for MODEL go to whichever is free. Each needs its own memory.")
 @click.option("--restart", "restart", type=click.Choice(["on-failure", "never"]),
               default=None,
               help="If the server crashes after it was ready: the gateway restarts it "
@@ -2518,7 +2649,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         embeddings: bool | None, pooling: str | None, batch_size: int | None,
         ubatch_size: int | None, draft_spec: str | None, no_draft: bool,
         spec_type: str | None, spec_n_max: int, n_parallel: int | None,
-        cache_ram: int, kv_unified: bool | None, ctx_checkpoints: int | None) -> None:
+        cache_ram: int, kv_unified: bool | None, ctx_checkpoints: int | None,
+        on_cards: str | None, again: bool) -> None:
     """Start MODEL in the background (also `llmctl start`).
 
     GGUF models run on llama-server; Hugging Face checkpoint directories run
@@ -2665,6 +2797,18 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
             raise click.UsageError(f"'{name}' can't name a CV model (Triton's API takes "
                                    "letters, digits, '.', '_' and '-'); pass --name.")
+        if again:
+            raise click.UsageError("--again isn't for CV models: give the copy a name (--name).")
+    if again:
+        copy = proc.next_copy_name(name)
+        if copy != name:
+            name = copy         # kept in run_args, so a restart brings back this copy
+            ctx.params["ft_name"] = name
+            ctx.set_parameter_source("ft_name", click.core.ParameterSource.COMMANDLINE)
+    elif not estimate and (up := proc.find(name)) is not None:
+        raise click.ClickException(
+            f"{name} is already running on port {up.port}. `llmctl restart {name}` starts it "
+            "again; `llmctl run … --again` starts another copy beside it.")
     runtime = _resolve_runtime(backend, runtime_kind, image, allow_tag, gpu, dns)
     if llama_bin is not None and (backend != LLAMA or runtime["kind"] == containers.DOCKER):
         raise click.UsageError("--llama-bin picks a llama.cpp build on this host; it doesn't "
@@ -2751,6 +2895,13 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             raise click.BadOptionUsage("--env", f"--env expects KEY=VALUE, got '{pair}'")
         env[key] = val
 
+    from llm_runner import gpu as gpu_mod
+    several_gpus = len(gpu_mod.gpus()) > 1
+    if backend != LLAMA and several_gpus:
+        # llama's is estimated from its command, below; the others are sized by
+        # their weights, and take one card unless vllm or sglang needs more.
+        _pick_cards(runtime, backend, _weights_mib(model_path) * 1.15 + 2048, extra=extra_args,
+                    env=env, on_cards=on_cards)
     if backend == DECIDER:
         decider_dir = backends.find_decider_dir()
         assert decider_dir is not None  # _require_backend found uvicorn under it
@@ -2761,7 +2912,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
     elif backend == OMNI:
         offload: list[str] = []
         if not any(a.split("=")[0] in backends.OMNI_OFFLOAD_FLAGS for a in extra_args):
-            offload, why = backends.default_omni_offload(model_path)
+            offload, why = backends.default_omni_offload(model_path, _card_numbers(runtime)[:1])
             click.echo(f"Offload: {' '.join(offload) or 'none'} ({why}); pass an offload "
                        "flag with -X to override.")
         cmd = backends.build_omni_cmd(binary, model_path, name=name, port=chosen_port,
@@ -2780,8 +2931,12 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
                                         ctx_size=ctx_size, host=config_mod.get_bind_host(),
                                         reasoning=reasoning, extra=extra_args)
     elif backend in HF_ENGINES:
+        cards = _card_numbers(runtime)
+        split = backends.split_args(backend, len(cards), extra_args) \
+            if runtime.get("gpus") != "all" or gpu == "all" else []
+        used = cards[:backends.cards_asked(backend, extra_args) or (len(cards) if split else 1)]
         if gpu_mem is None:
-            picked = backends.default_gpu_mem(backend)
+            picked = backends.default_gpu_mem(backend, used)
             if picked:
                 gpu_mem, why = picked
                 click.echo(f"Using --gpu-mem {gpu_mem:g} ({why}); pass --gpu-mem "
@@ -2794,7 +2949,7 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             spec_n_max=spec_n_max, tool_parser=tool_parser,
             reasoning_parser=reasoning_parser,
             trust_remote_code=trust_remote_code, host=config_mod.get_bind_host(),
-            extra=extra_args,
+            extra=[*split, *extra_args],
             **({"reasoning_effort": _vllm_effort(reasoning_effort, extra_args)}
                if backend == VLLM else {}))
         if backend == VLLM:
@@ -2867,7 +3022,18 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         if engram is not None:
             cmd += ["--ple", str(_engram_file(engram, model_path))]
         cmd += _engram_residency(engram_in, cmd, extra_args)
-        if cpu_moe is not None:
+        moe = [] if cpu_moe is None or cpu_moe == "auto" else \
+            _cpu_moe_args(cpu_moe, cmd, model_path, extra_args, runtime)
+        if several_gpus:
+            from llm_runner import estimate as est
+            try:
+                need = est.llama([*cmd, *moe])["mib"]
+            except (OSError, ValueError, KeyError, TypeError):
+                need = _weights_mib(model_path) * 1.15
+            _pick_cards(runtime, backend, need + sets_mod.MARGIN_MIB, extra=extra_args, env=env,
+                        on_cards=on_cards)
+        cmd += moe
+        if cpu_moe == "auto":       # moves what doesn't fit the cards it got
             cmd += _cpu_moe_args(cpu_moe, cmd, model_path, extra_args, runtime)
         # Decision endpoints never reuse the prompt cache (cache_prompt off), but
         # llama-server still saves up to 32 context checkpoints per slot, each
@@ -6732,7 +6898,12 @@ def _model_key(model: str, specs: dict) -> str | None:
 
 def _same_runtime(recorded: dict | None, desired: dict) -> bool:
     host = {"kind": containers.HOST, "gpus": "all"}
-    return (proc.chosen_runtime(recorded) or host) == (proc.chosen_runtime(desired) or host)
+
+    def asked(rt: dict | None) -> dict:
+        rt = dict(proc.chosen_runtime(rt) or host)
+        choice = rt.pop("gpu_choice", None)
+        return {**rt, "gpus": choice} if choice else rt     # not the cards it came to
+    return asked(recorded) == asked(desired)
 
 
 def _plan_apply(entries: list, prune: bool) -> tuple[list, list[str]]:

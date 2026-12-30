@@ -78,6 +78,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -1062,15 +1063,24 @@ _GPU_MEM_POLICY = {VLLM: (1536, VLLM_DEFAULT_GPU_MEM), SGLANG: (3072, 0.88)}
 _JETSON_EXTRA_HEADROOM_MIB = 6144
 
 
-def default_gpu_mem(backend: str = VLLM) -> tuple[float, str] | None:
-    """Pick ``backend``'s GPU memory fraction from the free VRAM right now.
+def _tightest(devices: Sequence[int]) -> tuple[int, int] | None:
+    """:func:`gpu_memory_mib` of the card with the smallest share free: an
+    engine split over cards takes the same share of each."""
+    known = [m for d in devices or (0,) if (m := gpu_memory_mib(d)) is not None and m[1]]
+    return min(known, key=lambda m: m[0] / m[1], default=None)
+
+
+def default_gpu_mem(backend: str = VLLM,
+                    devices: Sequence[int] = (0,)) -> tuple[float, str] | None:
+    """Pick ``backend``'s GPU memory fraction from the VRAM free right now on
+    the cards it will run on.
 
     Returns ``(fraction, reason)`` or None when nvidia-smi is unavailable (then
     the engine's own default applies). The fraction is what's free minus the
     engine's headroom, capped and floored at 0.05, rounded down to 2 decimals
     so vLLM's free-memory check doesn't fail on rounding.
     """
-    mem = gpu_memory_mib()
+    mem = _tightest(devices)
     if mem is None:
         return None
     free, total = mem
@@ -1081,6 +1091,37 @@ def default_gpu_mem(backend: str = VLLM) -> tuple[float, str] | None:
     frac = min(cap, int(usable / total * 100) / 100)
     frac = max(frac, 0.05)
     return frac, f"{free} MiB of {total} MiB free"
+
+# How the HF engines spread a model over cards: the first spelling is what
+# llmctl passes, the rest are what a person may have typed with -X.
+_PARALLEL_FLAGS = {
+    VLLM: (("--tensor-parallel-size", "-tp"), ("--pipeline-parallel-size", "-pp"),
+           ("--data-parallel-size", "-dp")),
+    SGLANG: (("--tp-size", "--tensor-parallel-size", "--tp"),
+             ("--pp-size", "--pipeline-parallel-size"),
+             ("--dp-size", "--data-parallel-size", "--dp"))}
+
+
+def cards_asked(backend: str, extra: list[str]) -> int | None:
+    """How many cards ``extra``'s own parallel flags use; None without any."""
+    n, given = 1, False
+    for names in _PARALLEL_FLAGS.get(backend, ()):
+        for i, a in enumerate(extra):
+            name, eq, val = a.partition("=")
+            if name in names:
+                val = val if eq else (extra[i + 1] if i + 1 < len(extra) else "")
+                if val.isdigit():
+                    n, given = n * int(val), True
+    return n if given else None
+
+
+def split_args(backend: str, cards: int, extra: list[str]) -> list[str]:
+    """What makes ``backend`` use ``cards`` GPUs (vLLM and SGLang use one
+    unless told; the others spread by themselves or can't)."""
+    if cards < 2 or backend not in _PARALLEL_FLAGS or cards_asked(backend, extra) is not None:
+        return []
+    return [_PARALLEL_FLAGS[backend][0][0], str(cards)]
+
 
 # llama.cpp KV-cache quant names → vLLM --kv-cache-dtype. vLLM has no 4-bit
 # KV cache; q4_0 is rejected in the CLI before we get here.
@@ -1317,7 +1358,8 @@ _DIT_COMPONENTS = ("transformer", "transformer_2", "unet")
 _OMNI_HEADROOM_MIB = 4096
 
 
-def default_omni_offload(model_path: Path) -> tuple[list[str], str]:
+def default_omni_offload(model_path: Path,
+                         devices: Sequence[int] = (0,)) -> tuple[list[str], str]:
     """``(args, reason)``: the offload a diffusers pipeline needs to fit the
     VRAM free now. Everything on the GPU when it fits; otherwise the DiT
     streams from CPU a block at a time (``mode: layer``), plus the text
@@ -1329,7 +1371,7 @@ def default_omni_offload(model_path: Path) -> tuple[list[str], str]:
     total = sum(comps.values()) // mib
     dit = sum(s for c, s in comps.items() if c in _DIT_COMPONENTS) // mib
     encoders = sum(s for c, s in comps.items() if c.startswith("text_encoder")) // mib
-    mem = gpu_memory_mib()
+    mem = _tightest(devices)
     if mem is not None and mem[0] >= total + _OMNI_HEADROOM_MIB:
         return [], f"{total} MiB of weights fit in {mem[0]} MiB free"
     components = ["dit"]

@@ -114,7 +114,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "MODELS_DIR", models)
     monkeypatch.setattr(cli, "discover_models", lambda: registry.discover_models(models))
     monkeypatch.setattr(backends, "find_engine", lambda backend: "/usr/bin/vllm")
-    monkeypatch.setattr(backends, "default_gpu_mem", lambda backend=None: None)
+    monkeypatch.setattr(backends, "default_gpu_mem", lambda *a: None)
     monkeypatch.setattr(cli, "_ensure_gateway", lambda: None)
     monkeypatch.setattr(cli, "_port_in_use", lambda port: False)
     started = []
