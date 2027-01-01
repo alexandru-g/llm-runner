@@ -13,6 +13,9 @@ once. Both merge into the file under a lock, so neither loses the other's.
 
 For a model with no entry yet (used before llmctl 1.17), the latest start in
 ``events.jsonl`` under its key stands in.
+
+``<state>/calls.json`` has the gateway's calls of the last hour per running
+name (:class:`LastHour`), for the CALLS/H column of ``llmctl ps --all``.
 """
 from __future__ import annotations
 
@@ -27,7 +30,9 @@ from pathlib import Path
 from llm_runner import process as proc
 
 FILE = "usage.json"
+CALLS_FILE = "calls.json"
 FLUSH_EVERY = 30.0
+HOUR = 60                       # minutes
 _STARTS = ("started", "restarted")
 
 
@@ -84,6 +89,56 @@ def note_start(model_path: str, name: str, when: float | None = None,
     merge({model_path: {"last_started": when or time.time(), "name": name}}, state_dir)
 
 
+class LastHour:
+    """Calls per running name in the last 60 minutes, counted by the minute.
+    Kept in a file so a gateway restart doesn't empty one node's count and
+    make its copies look idle next to another's."""
+
+    def __init__(self, state_dir: Path | None = None, clock=time.time):
+        self.path, self._clock = (state_dir or proc.STATE_DIR) / CALLS_FILE, clock
+        self._lock = threading.Lock()
+        self._changed = False
+        self._minutes: dict[str, dict[int, int]] = {}
+        try:
+            for name, per in json.loads(self.path.read_text()).items():
+                self._minutes[name] = {int(m): int(n) for m, n in per.items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            self._minutes = {}
+
+    def _prune(self) -> int:
+        now = int(self._clock() // 60)
+        for name, per in list(self._minutes.items()):
+            for m in [m for m in per if not now - HOUR < m <= now]:
+                del per[m]
+            if not per:
+                del self._minutes[name]
+        return now
+
+    def note(self, name: str) -> None:
+        with self._lock:
+            now = self._prune()
+            per = self._minutes.setdefault(name, {})
+            per[now] = per.get(now, 0) + 1
+            self._changed = True
+
+    def count(self, name: str) -> int:
+        with self._lock:
+            self._prune()
+            return sum(self._minutes.get(name, {}).values())
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._changed:
+                return
+            self._prune()
+            self._changed = False
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}")
+            with contextlib.suppress(OSError):
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.write_text(json.dumps(self._minutes) + "\n")
+                tmp.replace(self.path)
+
+
 class Tracker:
     """The gateway's side: count requests per model path, write them now and
     then (and on :meth:`flush` at exit)."""
@@ -93,8 +148,10 @@ class Tracker:
         self._pending: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._flushed = time.monotonic()
+        self.hour = LastHour(state_dir)
 
     def note(self, model_path: str, name: str, when: float | None = None) -> None:
+        self.hour.note(name)
         if not model_path:
             return
         with self._lock:
@@ -111,6 +168,7 @@ class Tracker:
             pending, self._pending = self._pending, {}
             self._flushed = time.monotonic()
         merge(pending, self.state_dir)
+        self.hour.flush()
 
 
 def last_used(entry: dict | None) -> float | None:

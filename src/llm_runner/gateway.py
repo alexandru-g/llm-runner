@@ -64,7 +64,7 @@ from llm_runner import usage as usage_mod
 from llm_runner import process as proc
 from llm_runner import sets as sets_mod
 from llm_runner import supervisor as sup_mod
-from llm_runner import soonest, sync, tool_schemas, tracing
+from llm_runner import clone, soonest, sync, tool_schemas, tracing
 from llm_runner.evals.published import Published
 from llm_runner import backends as backends_mod
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LITERT, OMNI, SGLANG,
@@ -714,7 +714,8 @@ class LocalModels:
                       "runtime": m.runtime[0], "image": m.runtime[1],
                       "image_digest": m.runtime[2], "image_id": m.runtime[3],
                       "gpus": None if m.gpus is None else list(m.gpus),
-                      "load": self.ledger.counts(m.name, m.pid)}
+                      "load": {**self.ledger.counts(m.name, m.pid),
+                               "last_hour": self.usage.hour.count(m.name)}}
         if copy:
             info["copy_of"] = copy
         if len(groups) > 1:
@@ -994,6 +995,11 @@ class GatewayMetrics:
         return self.registry.render()
 
 
+def _launches_report() -> list[dict]:
+    from llm_runner import cli
+    return cli.launches_report()
+
+
 class Gateway:
     """State shared by the request threads: local models, and in a cluster
     the node's view of the others (plus the registry table on the registry)."""
@@ -1003,6 +1009,7 @@ class Gateway:
                  access=None):
         self.local = local or LocalModels()
         self.shelf = sync.Shelf()       # what `llmctl sync` copies from here
+        self.launches: Callable[[], list[dict]] = _launches_report      # for `llmctl clone`
         # Who needs an API key: a callable returning the current auth.Policy.
         self.access = access or auth.ConfigPolicy()
         self.cluster = cluster if cluster and cluster.enabled else None
@@ -2052,7 +2059,8 @@ def make_handler(gw: Gateway):
             path = self.path.partition("?")[0]
             if gw.exporter is None or not self._trace.exported or path in OPEN_PATHS \
                     or path.startswith("/metrics") or path in (
-                        soonest.LOAD_PATH, sync.MODELS_PATH, sync.FILE_PATH):
+                        soonest.LOAD_PATH, sync.MODELS_PATH, sync.FILE_PATH,
+                        clone.LAUNCHES_PATH):
                 return
             o, c = self._obs, self._obs["inst"]
             usage = o["usage"] or {}
@@ -2162,6 +2170,8 @@ def make_handler(gw: Gateway):
                 return self._node_models(body)
             if path == sync.FILE_PATH:
                 return self._node_file(body)
+            if path == clone.LAUNCHES_PATH:
+                return self._node_launches(body)
             # A request from another gateway: authenticated, and never sent on.
             hop = HOP_HEADER in self.headers
             if hop and not self._authorized():
@@ -2482,6 +2492,11 @@ def make_handler(gw: Gateway):
             keys = req.get("sample")
             self._json(200, {"node": gw.node, "models": gw.shelf.models(
                 [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else [])})
+
+        def _node_launches(self, body: bytes) -> None:
+            """`llmctl clone` on another node: how the models here run."""
+            if self._sync_request(body) is not None:
+                self._json(200, {"node": gw.node, "launches": gw.launches()})
 
         def _node_file(self, body: bytes) -> None:
             """`llmctl sync` on another node: one of a model's files, in

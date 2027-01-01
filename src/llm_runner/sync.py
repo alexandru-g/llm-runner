@@ -227,7 +227,8 @@ class Source:
             self._conn.close()
             self._conn = None
 
-    def _ask(self, method: str, path: str, body: dict | None = None) -> http.client.HTTPResponse:
+    def _ask(self, method: str, path: str, body: dict | None = None, *,
+             what: str = "hand out models", since: str = SINCE) -> http.client.HTTPResponse:
         from llm_runner.cluster import TOKEN_HEADER
         if self._conn is None:
             kind = http.client.HTTPSConnection if self._url.scheme == "https" \
@@ -253,8 +254,8 @@ class Source:
             raise OSError(message)                      # worth another try
         if code not in _ANSWERS:
             # An older gateway passes a path it doesn't know on to a model.
-            raise SyncError(f"{self.node}'s gateway can't hand out models: it needs llmctl "
-                            f"{SINCE} or later" + (f" and runs {self.version}."
+            raise SyncError(f"{self.node}'s gateway can't {what}: it needs llmctl "
+                            f"{since} or later" + (f" and runs {self.version}."
                                                    if self.version else "."))
         raise SyncError(f"{self.node}: {message}")
 
@@ -268,6 +269,19 @@ class Source:
             raise SyncError(f"Can't reach {self.node} at {self._url.geturl()}: {e}") from e
         except (ValueError, KeyError, TypeError) as e:
             raise SyncError(f"{self.node} sent a listing I can't read.") from e
+
+    def launches(self) -> list[dict]:
+        """What is up there and its pins (:mod:`llm_runner.clone`)."""
+        from llm_runner import clone
+        what = "say how its models run"
+        try:
+            r = self._ask("GET", clone.LAUNCHES_PATH, what=what, since=clone.SINCE)
+            return [e for e in json.loads(r.read())["launches"] if clone.sound(e)]
+        except (OSError, http.client.HTTPException) as e:
+            raise SyncError(f"Can't reach {self.node} at {self._url.geturl()}: {e}") from e
+        except (ValueError, KeyError, TypeError) as e:
+            raise SyncError(f"{self.node}'s gateway can't {what}: it needs llmctl {clone.SINCE} "
+                            "or later.") from e
 
     def frames(self, key: str, file: dict, offset: int):
         """The file's frames from ``offset`` on, each checked."""

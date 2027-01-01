@@ -549,8 +549,8 @@ def test_the_metrics_and_the_list(pair):
     pair["beat"]()
     nodes = {n["node"]: n for n in lab.model_list()[0]["llmctl"]["nodes"]}
     hold.join()
-    assert nodes["n1"]["load"] == {"running": 1, "waiting": 0}
-    assert nodes["n2"]["load"] == {"running": 0, "waiting": 0}
+    assert nodes["n1"]["load"] == {"running": 1, "waiting": 0, "last_hour": 2}
+    assert nodes["n2"]["load"] == {"running": 0, "waiting": 0, "last_hour": 0}
 
 
 def test_many_at_once_use_both_copies(pair):
@@ -700,15 +700,47 @@ def test_config_route():
     assert run("default")[0] == 0 and "gateway_route" not in config_mod.load()
 
 
-def test_ps_all_shows_cards_and_calls(pair, monkeypatch):
+def test_ps_all_shows_calls(pair, monkeypatch):
     lab = pair["lab"]
     hold = _busy(pair, pair["n1"], "chatty@n1", 300)
     pair["beat"]()
     monkeypatch.setattr(cli, "_gateway_record", lambda: type("R", (), {"port": lab.port})())
     out = CliRunner().invoke(cli.cli, ["ps", "--all"]).output
     hold.join()
-    assert "GPU" in out and "CALLS" in out
-    row = next(x for x in out.splitlines() if " n1 " in x)
-    assert " 1 " in row.split("8192")[1]
-    assert cli._calls_text({"running": 1, "waiting": 2}) == "1+2"
-    assert cli._calls_text({"running": 0, "waiting": 0}) == "0" and cli._calls_text(None) == ""
+    assert "CALLS/H" in out and "CARD" not in out and "GPU" not in out     # one card each
+    assert next(x for x in out.splitlines() if " n1 " in x).split("8192")[1].split()[0] == "-"
+    for to in ("n1", "n1", "n2"):                       # lab forwards; the node counts
+        _post(lab, f"chatty@{to}", user("hi"))
+    time.sleep(0.05)
+    pair["beat"]()
+    out = CliRunner().invoke(cli.cli, ["ps", "--all"]).output
+    assert "75% (3)" in next(x for x in out.splitlines() if " n1 " in x)     # + the held one
+    assert "25% (1)" in next(x for x in out.splitlines() if " n2 " in x)
+
+
+def test_ps_all_shows_cards_once_a_model_has_one(pair, monkeypatch):
+    lab, real = pair["lab"], cli._gateway_get
+
+    def on_cards(port, path):
+        data = real(port, path)
+        if path == "/v1/models":
+            data["data"][0]["llmctl"]["nodes"][0]["gpus"] = [0, 1]
+        return data
+    monkeypatch.setattr(cli, "_gateway_get", on_cards)
+    monkeypatch.setattr(cli, "_gateway_record", lambda: type("R", (), {"port": lab.port})())
+    out = CliRunner().invoke(cli.cli, ["ps", "--all"]).output
+    lines = out.splitlines()                   # the gateway's own log comes first
+    top = next(i for i, x in enumerate(lines) if x.startswith("  MODEL"))
+    head, _, n1, n2 = lines[top:top + 4]
+    at = head.index("CARD")
+    assert n1[at:].startswith("0,1  -") and n2[at:].startswith("     -")
+    assert head.index("CALLS/H") == at + 5 and "CARD = the GPUs" in out
+
+
+def test_calls_text():
+    def texts(*hours):
+        return cli._calls_texts([{"running": 0, "last_hour": h} for h in hours])
+    assert texts(7) == ["100% (7)"] and texts(0) == ["-"] and texts(0, 0) == ["-", "-"]
+    assert texts(3, 0) == ["100% (3)", "0% (0)"]
+    assert texts(999, 1) == [">99% (999)", "<1% (1)"]
+    assert cli._calls_texts([{"last_hour": 4}, {"running": 1}, None]) == ["4", "", ""]  # older

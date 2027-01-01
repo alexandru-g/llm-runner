@@ -334,3 +334,53 @@ def test_unpin_picks(tuned, monkeypatch):
     _Answers(monkeypatch, "fast")
     _cli("unpin")
     assert pins.load() == []
+
+
+# ------------------------------------------------- a pin's name as the model's --
+
+def test_a_paused_pin_stops_and_resumes_by_its_name(tuned):
+    _cli("pin", "big-q4", "fast")
+    assert "Paused big-q4" in _cli("pause", "fast").output
+    assert "already paused" in _cli("pause", "fast").output
+    _cli("resume", "fast")
+    assert proc.find("big-q4")
+    _cli("pause", "fast")
+    assert "Removed big-q4 from autostart (it was paused" in _cli("stop", "fast").output
+    assert proc.paused_list() == [] and pins.find("fast")       # the pin stays
+
+
+def test_a_running_pin_by_its_name(tuned):
+    _cli("pin", "big-q4", "fast")
+    assert "Name:    big-q4" in _cli("show", "fast").output
+    _cli("restart", "fast")
+    assert "Stopped big-q4" in _cli("stop", "fast").output and proc.find("big-q4") is None
+    assert "isn't up (`llmctl run fast`" in _cli("stop", "fast", code=2).output
+
+
+def test_a_pin_never_stops_its_model_when_that_runs_otherwise(tuned):
+    _cli("pin", "big-q4", "fast")
+    _stop()
+    _start("--port", "8203", "-c", "4096")
+    r = _cli("stop", "fast", code=2)
+    assert "big-q4 is, with other settings" in r.output and proc.find("big-q4")
+    _cli("stop", "nosuch", code=2)
+
+
+def test_bare_stop_offers_paused_models_in_a_terminal_only(tuned, monkeypatch):
+    offered = []
+
+    def pick(running, paused=()):
+        offered.append(([p.name for p in running], [s.name for s in paused]))
+        return paused[0]
+    monkeypatch.setattr(cli, "_pick_instance_interactively", pick)
+    _start("--port", "8204", "--again")
+    _cli("pause", "big-q4")
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    assert "it was paused" in _cli("stop").output
+    assert offered == [(["big-q4~2"], ["big-q4"])] and proc.find("big-q4~2")
+    _cli("pause", "big-q4~2")
+    monkeypatch.setattr(cli, "_interactive", lambda: False)
+    assert "No running models" in _cli("stop", code=2).output
+    assert [s.name for s in proc.paused_list()] == ["big-q4~2"]
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    assert "Removed big-q4~2" in _cli("stop").output and len(offered) == 1     # the only one

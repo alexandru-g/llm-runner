@@ -206,8 +206,8 @@ against it.
   reaches only that copy. Replies carry the copy's name in `X-Llmctl-Model`.
   Also since 1.53 `X-Llmctl-Route: soonest`, `X-Llmctl-Session` and, on calls
   routed that way, `X-Llmctl-Why` (`cached`, `free`, `shortest-line`, `only`;
-  more may come); `load` (`running`, `waiting`) in `llmctl` and each of
-  `nodes`. A set's role with several copies is routed `soonest` unless the
+  more may come); `load` (`running`, `waiting`, and since 1.55
+  `last_hour`: calls answered in the last 60 minutes) in `llmctl` and each of `nodes`. A set's role with several copies is routed `soonest` unless the
   request says otherwise; ids, groups and labels only when asked, by the header
   or `llmctl config route`. How the finish is estimated is not covered.
 - API keys: `Authorization: Bearer <key>` as configured with `llmctl
@@ -224,7 +224,8 @@ against it.
 
 - Since 1.54: `llmctl sync` copies models between nodes with the cluster token.
   Covered: that it never deletes, and leaves a model that differs alone without
-  `--replace`. `/node/v1/models` and `/node/v1/file`, which it uses, are llmctl's
+  `--replace`. `/node/v1/models` and `/node/v1/file`, which it uses (and
+  `/node/v1/launches`, for `llmctl clone`, since 1.55), are llmctl's
   own and may change in a minor release.
 
 ### Cluster protocol

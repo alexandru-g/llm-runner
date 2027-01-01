@@ -94,7 +94,6 @@ def by(metric, rng, labels="node, model"):
 
 # Engine expressions: llama-server first, vLLM second.
 RUNNING = f"llamacpp:requests_processing{F} or vllm:num_requests_running{F}"
-WAITING = f"llamacpp:requests_deferred{F} or vllm:num_requests_waiting{F}"
 DECODE = f"rate(llamacpp:tokens_predicted_total{F}{W}) or rate(vllm:generation_tokens_total{F}{W})"
 PREFILL = f"rate(llamacpp:prompt_tokens_total{F}{W}) or rate(vllm:prompt_tokens_total{F}{W})"
 
@@ -134,9 +133,11 @@ panels += [
     stat("Running requests", f"sum({RUNNING}) or vector(0)", 0, y, decimals=0,
          desc="Requests the engines are working on."),
     stat("Waiting requests",
-         f"(sum({WAITING}) or vector(0)) + (sum(llmctl_requests_queued{F}) or vector(0))", 4, y,
+         # The gateway reads this from every engine; adding the engines' own
+         # metric would count each call twice.
+         f"sum(llmctl_requests_queued{F}) or vector(0)", 4, y,
          decimals=0, color="orange",
-         desc="Waiting in the engine (no free slot) or in the gateway's queue."),
+         desc="Calls waiting for a free slot in an engine."),
     stat("Decode tok/s", f"sum({DECODE}) or vector(0)", 8, y,
          desc="Tokens written per second, all selected models together (30 s window)."),
     stat("Prefill tok/s", f"sum({PREFILL}) or vector(0)", 12, y, color="orange",

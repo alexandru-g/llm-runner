@@ -159,7 +159,7 @@
       "id": 3,
       "type": "stat",
       "title": "Waiting requests",
-      "description": "Waiting in the engine (no free slot) or in the gateway's queue.",
+      "description": "Calls waiting for a free slot in an engine.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -176,7 +176,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(llamacpp:requests_deferred{node=~\"$node\", model=~\"$model\"} or vllm:num_requests_waiting{node=~\"$node\", model=~\"$model\"}) or vector(0)) + (sum(llmctl_requests_queued{node=~\"$node\", model=~\"$model\"}) or vector(0))",
+          "expr": "sum(llmctl_requests_queued{node=~\"$node\", model=~\"$model\"}) or vector(0)",
           "legendFormat": "",
           "refId": "A"
         }

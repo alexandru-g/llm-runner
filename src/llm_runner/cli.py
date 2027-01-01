@@ -35,6 +35,7 @@ from llm_runner import usage as usage_mod
 from llm_runner import pins as pins_mod
 from llm_runner import sets as sets_mod
 from llm_runner import sync as sync_mod
+from llm_runner import clone as clone_mod
 from llm_runner import registry
 from llm_runner import cv
 from llm_runner import engines as engines_mod
@@ -1616,6 +1617,32 @@ def _pin_of(args: list[str], pins: list[dict]) -> str | None:
         except click.ClickException:
             continue
     return None
+
+
+def _launch_named(identifier: str) -> str:
+    """``identifier``, or for a pin's name the model that is up (running,
+    paused or crashed) as that pin. A model's own name or PID comes first."""
+    if proc.find(identifier) or proc.autostart_find(identifier):
+        return identifier
+    try:
+        pin = pins_mod.find(identifier)
+    except pins_mod.PinError:
+        pin = None
+    if pin is None:
+        return identifier
+    copies = {n: args for n, (_, _, args) in _launches().items()
+              if proc.base_name(n) == pin["model"]}
+    mine = [n for n, args in copies.items() if _pin_of(args, [pin])]
+    if len(mine) == 1:
+        return mine[0]
+    if mine:
+        raise click.UsageError(f"{identifier} is up {len(mine)} times; name one: "
+                               f"{', '.join(mine)}.")
+    if copies:
+        raise click.UsageError(f"Nothing is up as the pin '{identifier}'. {', '.join(copies)} "
+                               "is, with other settings; use that name.")
+    raise click.UsageError(f"The pin '{identifier}' isn't up (`llmctl run {identifier}` "
+                           "starts it).")
 
 
 def _pins_running() -> dict[str, str | None]:
@@ -3381,6 +3408,10 @@ def _print_estimate(name: str, backend: str, cmd: list[str], runtime: dict | Non
     click.echo("An estimate (about ±3% for llama); --force on a real start skips the check.")
 
 
+class _WontFit(click.ClickException):
+    pass
+
+
 def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
                n_gpu_layers: int, runtime: dict | None, cmd: list[str] | None = None) -> None:
     """Refuse a llama start whose weights alone exceed the free GPU memory
@@ -3412,7 +3443,7 @@ def _fit_check(model_path: Path, mmproj: Path | None, draft: Path | None,
         (f" on GPU {','.join(str(g.index) for g in seen)}" if len(seen) > 1 else "")
     detail = " + ".join(f"{what} {mib / 1024:.1f}" for what, mib in sizes)
     if need > have:
-        raise click.ClickException(
+        raise _WontFit(
             f"won't fit: {need / 1024:.1f} GiB to load ({detail}), {have / 1024:.1f} GiB free"
             f"{where}. Free some memory, or use --no-vision, --no-mmproj-offload, --no-draft, "
             + ("--cpu-moe auto, " if est.experts(model_path) else "")
@@ -3643,13 +3674,20 @@ def _ps_cluster() -> None:
                 return "dedicated"
             return ",".join(m["llmctl"].get("groups") or [m["llmctl"].get("group") or ""])
 
+        def card(inst: dict) -> str:
+            return ",".join(map(str, inst.get("gpus") or []))
+
         gw_ = max([len(groups(m)) for m in models] + [5])
+        # Only a machine with several GPUs puts a model on cards by number.
+        cw = max(len(card(i)) for m in models for i in m["llmctl"]["nodes"])
+        cw = max(cw, 4) + 1 if cw else 0
         click.echo(f"  {'MODEL':<{w}}  {'GROUP':<{gw_}}  {'NODE':<12} {'PRIO':<5} "
-                   f"{'STATUS':<8} {'PORT':<6} {'CTX':<7} {'GPU':<5} {'CALLS':<6} "
+                   f"{'STATUS':<8} {'PORT':<6} {'CTX':<7} {'CARD' if cw else '':<{cw}}{'CALLS/H':<12} "
                    f"{'BUILD':<15} LABELS")
-        click.echo("-" * (w + gw_ + 95))
+        click.echo("-" * (w + gw_ + 95 + cw))
         for m in sorted(models, key=lambda m: (m["llmctl"].get("group") or m["id"], m["id"])):
             group = groups(m)
+            calls = _calls_texts([inst.get("load") for inst in m["llmctl"]["nodes"]])
             for n, inst in enumerate(m["llmctl"]["nodes"]):
                 first = n == 0
                 node = inst["node"] + (" (here)" if inst["local"] else "")
@@ -3657,23 +3695,36 @@ def _ps_cluster() -> None:
                            f"{group if first else '':<{gw_}}  {node:<12} "
                            f"{inst['priority']:<5} {inst['status']:<8} {inst['port'] or '':<6} "
                            f"{inst['context'] or '':<7} "
-                           f"{','.join(map(str, inst.get('gpus') or [])):<5} "
-                           f"{_calls_text(inst.get('load')):<6} {inst.get('build') or '':<15} "
+                           f"{card(inst):<{cw}}"
+                           f"{calls[n]:<12} {inst.get('build') or '':<15} "
                            f"{','.join(m['llmctl'].get('labels') or []) if first else ''}"
                            .rstrip())
         click.echo("\n→ = where calls go (ready first, then lowest priority, then this machine)."
                    "\nA GROUP name reaches its best member on any node; so does a label "
                    "when no model or group has its name."
-                   "\nCALLS = being answered now, + waiting in line.")
+                   "\nCALLS/H = calls answered in the last hour, and each copy's share of its "
+                   "model's." + ("\nCARD = the GPUs it runs on, by number; empty: all of its "
+                                 "machine's." if cw else ""))
     _echo_cluster_line(status)
 
 
-def _calls_text(load: dict | None) -> str:
-    """``2+1``: two calls being answered, one waiting. Empty before 1.53."""
-    if not isinstance(load, dict):
-        return ""
-    waiting = load.get("waiting") or 0
-    return f"{load.get('running') or 0}" + (f"+{waiting}" if waiting else "")
+def _calls_texts(loads: list[dict | None]) -> list[str]:
+    """``75% (30)`` for each copy of a model: its share of the calls they all
+    answered in the last hour, and how many. Just the number when a copy's
+    gateway is too old to count (its own stays empty), ``-`` with no calls."""
+    counts = [(x if isinstance(x, dict) else {}).get("last_hour") for x in loads]
+    if None in counts:
+        return ["" if c is None else str(c) for c in counts]
+    total = sum(counts)
+
+    def text(n: int) -> str:
+        if not total:
+            return "-"
+        share = round(100 * n / total)
+        if n and not share:
+            return f"<1% ({n})"
+        return f">99% ({n})" if share == 100 and n < total else f"{share}% ({n})"
+    return [text(n) for n in counts]
 
 
 def _echo_cluster_line(status: dict) -> None:
@@ -3705,17 +3756,25 @@ def _gateway_get(port: int, path: str) -> dict:
               help="Seconds from SIGTERM to SIGKILL; 0 kills at once. Requests "
                    "through the gateway are ended at the start either way.")
 def stop(identifier: str | None, timeout: float) -> None:
-    """Stop a running model by NAME or PID.
+    """Stop a running or paused model by NAME, PID or the name of its pin.
 
-    With no IDENTIFIER: if exactly one model is running, stop it;
-    otherwise show an interactive picker.
+    With no IDENTIFIER: if only one model is running or paused, stop it;
+    otherwise show an interactive picker. Away from a terminal paused models
+    are left out.
     """
     if identifier is None:
         running = _models_running()
-        if not running:
+        paused = _paused_models() if _interactive() else []
+        if not running and not paused:
             raise click.UsageError("No running models.")
-        target = _only_model(running) or _pick_instance_interactively(running)
-        identifier = str(target.pid)
+        if running and not paused:
+            target = _only_model(running) or _pick_instance_interactively(running)
+        elif not running and len(paused) == 1:
+            target = paused[0]
+        else:
+            target = _pick_instance_interactively(running, paused)
+        identifier = target.name if isinstance(target, proc.LaunchSpec) else str(target.pid)
+    identifier = _launch_named(identifier)
     live = proc.find(identifier)
     _let_sets_go(live.name if live else identifier, "stop")
     rec = proc.stop(identifier, timeout=timeout)
@@ -3774,7 +3833,7 @@ def _forget_down(name: str) -> None:
 @cli.command()
 @click.argument("identifier", required=False)
 def pause(identifier: str | None) -> None:
-    """Stop a running model by NAME or PID, but remember how it was started.
+    """Stop a running model by NAME, PID or pin, but remember how it was started.
 
     A paused model stays in the autostart manifest and shows in `llmctl ps`
     as paused, but nothing starts it: not the gateway's supervisor, not
@@ -3785,6 +3844,8 @@ def pause(identifier: str | None) -> None:
     With no IDENTIFIER: if exactly one model is running, pause it;
     otherwise show an interactive picker.
     """
+    if identifier is not None:
+        identifier = _launch_named(identifier)
     if identifier is not None and proc.find(identifier) is None:
         spec = proc.autostart_find(identifier)
         if spec is not None and spec.paused:
@@ -3826,12 +3887,10 @@ def resume(ctx: click.Context, identifier: str | None) -> None:
     if identifier is None:
         if not paused:
             raise click.UsageError("No paused models.")
-        # An endpoint paused with its model comes back with it, so the
-        # picker offers the model alone.
-        under = {e.name for s in paused for e in _paused_endpoints_of(s)}
-        models = [s for s in paused if s.name not in under]
+        models = _paused_models()
         spec = models[0] if len(models) == 1 else _pick_paused_interactively(models)
     else:
+        identifier = _launch_named(identifier)
         spec = next((s for s in paused if s.name == identifier), None)
         if spec is None:
             if proc.find(identifier):
@@ -3853,6 +3912,14 @@ def resume(ctx: click.Context, identifier: str | None) -> None:
     _ensure_gateway()
 
 
+def _paused_models() -> list[proc.LaunchSpec]:
+    """Paused models for a picker. An endpoint paused with its model comes back
+    or goes with it, so the model alone stands for both."""
+    paused = proc.paused_list()
+    under = {e.name for s in paused for e in _paused_endpoints_of(s)}
+    return [s for s in paused if s.name not in under]
+
+
 def _paused_endpoints_of(spec: proc.LaunchSpec) -> list[proc.LaunchSpec]:
     """Paused decision and OCR endpoints in front of ``spec``'s port."""
     if spec.backend in backends.PROXIES:
@@ -3862,13 +3929,13 @@ def _paused_endpoints_of(spec: proc.LaunchSpec) -> list[proc.LaunchSpec]:
 
 
 def _resolve_running_target(identifier: str | None) -> proc.RunningProcess:
-    """Find a running instance by NAME/PID, or pick interactively if omitted."""
+    """Find a running instance by NAME, PID or pin, or pick interactively if omitted."""
     if identifier is None:
         running = _models_running()
         if not running:
             raise click.UsageError("No running models.")
         return _only_model(running) or _pick_instance_interactively(running)
-    target = proc.find(identifier)
+    target = proc.find(_launch_named(identifier))
     if target is None:
         raise click.UsageError(f"No running model matches '{identifier}'.")
     return target
@@ -3985,7 +4052,7 @@ def speedtest(identifiers: tuple[str, ...], profile: str | None, menu: bool | No
     else:
         chosen_procs = []
         for ident in identifiers:
-            p = proc.find(ident)
+            p = proc.find(_launch_named(ident))
             if p is None or p.backend == GATEWAY:
                 raise click.UsageError(f"No running model matches '{ident}'.")
             if all(p.name != q.name for q in chosen_procs):
@@ -4274,6 +4341,7 @@ def logs(identifier: str | None, lines: int, follow: bool) -> None:
         else:
             target = _pick_instance_interactively(running)
     else:
+        identifier = _launch_named(identifier)
         target = proc.find(identifier)
         if target is None:
             last = proc.last_log(identifier)
@@ -4417,7 +4485,7 @@ def restart(ctx: click.Context, identifier: str | None,
         if overrides:
             raise click.UsageError("Overrides need a model name: llmctl restart NAME --flag ...")
         return _restart_all(ctx)
-    _restart_one(ctx, identifier, overrides)
+    _restart_one(ctx, _launch_named(identifier), overrides)
 
 
 def _restart_all(ctx: click.Context) -> None:
@@ -6151,23 +6219,28 @@ def _fmt_size(n: int | None) -> str:
     return f"{val:>6.1f}P"
 
 
-def _pick_instance_interactively(running: list[proc.RunningProcess]) -> proc.RunningProcess:
+def _pick_instance_interactively(
+        running: list[proc.RunningProcess], paused: list[proc.LaunchSpec] = (),
+) -> proc.RunningProcess | proc.LaunchSpec:
     try:
         import questionary
     except ImportError as e:
         raise click.UsageError(
             "questionary not installed. Pass an IDENTIFIER (name or PID) explicitly."
         ) from e
-    name_w = max(len(p.name) for p in running)
+    name_w = max(len(p.name) for p in [*running, *paused])
     choices = [
         questionary.Choice(
             title=f"{p.name:<{name_w}}  pid={p.pid:<6}  port={p.port}",
             value=p,
         )
         for p in running
+    ] + [
+        questionary.Choice(title=f"{s.name:<{name_w}}  {'paused':<10}  port={s.port}", value=s)
+        for s in paused
     ]
     selected = questionary.select(
-        "Select a running instance:",
+        "Select a model:" if paused else "Select a running instance:",
         choices=choices,
         use_shortcuts=False,
     ).ask()
@@ -7804,7 +7877,7 @@ _SYNC_STATE = {sync_mod.NEW: "not here", sync_mod.MORE: "files missing here",
                sync_mod.INCOMPLETE: "unfinished there"}
 
 
-def _sync_source(node: str | None) -> sync_mod.Source:
+def _sync_source(node: str | None, ask: str = "Copy models from:") -> sync_mod.Source:
     """The other node's gateway. Only a node of the cluster, never a URL: the
     cluster token goes along."""
     from llm_runner import control
@@ -7818,7 +7891,7 @@ def _sync_source(node: str | None) -> sync_mod.Source:
             raise click.UsageError("Name the node to copy from: " + (
                 ", ".join(n["node"] for n in others) or "no other node is up") + ".")
         q = _questionary()
-        node = _asked(q.select("Copy models from:", choices=[
+        node = _asked(q.select(ask, choices=[
             q.Choice(title=f"{n['node']:<14} llmctl {n.get('version') or '?'}", value=n["node"])
             for n in others]))
     if "/" in node:
@@ -8072,6 +8145,375 @@ def _sync_copy(source: sync_mod.Source, plans: list[sync_mod.Plan], replace: boo
     if failed:
         raise click.ClickException(f"Not copied: {', '.join(failed)}. What arrived is kept: "
                                    "the same command goes on from there.")
+
+
+# -------------------------------------------------------------------- clone --
+
+def launches_report() -> list[dict]:
+    """What is up on this machine and its pins, for ``llmctl clone`` on another
+    node (:mod:`llm_runner.clone`): the options of each, and what they mean here."""
+    import platform
+
+    from llm_runner import gpu, supervisor
+    specs, up, pins, states = discover_models(), _launches(), _pins(), supervisor.read_states()
+    serving = _serving()
+    pids = [live.pid for _, live, _ in up.values() if live]
+    vram = gpu.tree_mib(pids, gpu.process_mib()) if pids else {}
+
+    def entry(name: str, backend: str, args: list[str]) -> dict:
+        key = args[0] if args and not args[0].startswith("-") else None
+        spec = specs.get(registry.resolve_key(key, specs)[0] or "") if key else None
+        out = {"name": name, "backend": backend, "args": args, "arch": platform.machine(),
+               "model": spec.key if spec else None, "settings": _pin_settings(
+                   {"args": args, "backend": backend})}
+        if spec is not None:
+            folder = spec.model_path if spec.model_path.is_dir() else spec.model_path.parent
+            drafter = backends.strata_drafter(spec.model_path) if backend == STRATA \
+                else spec.draft_path
+            out |= {"folders": list(dict.fromkeys([str(folder), str(folder.resolve())])),
+                    "drafter": str(drafter) if drafter else None}
+        pairs = dict(_pin_options(args, backend)[1])
+        choice = pairs.get("--llama-bin")
+        if backend == LLAMA and choice and pairs.get("--runtime") != containers.DOCKER:
+            try:
+                version = llama_builds.version(llama_builds.chosen(choice))
+            except llama_builds.BuildError:
+                version = None
+            named = choice in llama_builds.builds()
+            out["build"] = {"name": choice if named else None, "version": version,
+                            "default": named and choice == llama_builds.default()}
+        if "--group" in pairs:
+            out["groups"] = [g for g in registry.split_groups(pairs["--group"])
+                             if g.lower() != "none"]
+        elif spec is not None:
+            out["groups"] = [g for g in [registry.default_group(spec.model_path)]
+                             if g and g != name]
+        return out
+
+    found, seen = [], set()
+    for name, (spec, live, args) in up.items():
+        try:
+            e = entry(name, spec.backend, args)
+        except click.ClickException:
+            continue
+        pin = _pin_of(args, pins)
+        seen.add(pin)
+        e |= {"pin": pin, "state": _launch_state(spec, live, states),
+              "dedicated": spec.dedicated, "vram_mib": vram.get(live.pid) if live else None}
+        e["groups"] = list(dict.fromkeys([*e.get("groups", []), *serving.roles(name)]))
+        if e.get("build"):
+            e["build"]["own"] = spec.llama_bin is not None
+        proxies = _proxy_attached_to(spec.port) if live else []
+        if proxies:
+            e["endpoint"] = {"name": proxies[0].name, "options": _endpoint_options(proxies[0])}
+        found.append(e)
+    for p in pins:
+        if p["name"] in seen:
+            continue
+        try:
+            e = entry(p["model"], p["backend"], p["args"])
+        except click.ClickException:
+            continue
+        if e["model"] or not p["args"] or p["args"][0].startswith("-"):
+            found.append(e | {"pin": p["name"], "state": None, "dedicated": False,
+                              "vram_mib": p.get("vram_mib")})
+    return found
+
+
+def _endpoint_options(rec: proc.RunningProcess) -> str:
+    """A decision or OCR endpoint's own options, without where it listens and
+    what it stands in front of."""
+    words, out = list(rec.cmd[2:]), []
+    while words:
+        w = words.pop(0)
+        if w in ("--backend", "--host", "--port"):
+            words[:1] = []
+        else:
+            out.append(w)
+    return shlex.join(out)
+
+
+def _clone_pick(entries: list[dict], name: str | None, node: str) -> dict:
+    def line(e: dict, w: int) -> str:
+        what = e["pin"] or e["name"]
+        return (f"{what:<{w}}  {e.get('state') or 'pin, not up':<12} "
+                + (f"{e['name']}, " if e["pin"] else "") + str(e.get("settings") or ""))
+    if not entries:
+        raise click.ClickException(f"Nothing runs on {node}, and it has no pins.")
+    width = max(len(e["pin"] or e["name"]) for e in entries)
+    hits = clone_mod.pick(entries, name) if name else entries
+    if name and not hits:
+        raise click.BadArgumentUsage(f"{node} runs no '{name}' and has no pin called so. "
+                                     "It has:\n  " + "\n  ".join(line(e, width) for e in entries))
+    if name and len(hits) > 1:          # how it runs now says more than a pin
+        hits = [e for e in hits if e.get("state")] or hits
+    if name and len(hits) == 1:
+        return hits[0]
+    if not _interactive():
+        raise click.UsageError(("Name one of them" if name else f"Name what to clone from {node}")
+                               + ":\n  " + "\n  ".join(line(e, width) for e in hits))
+    q = _questionary()
+    return _asked(q.select(f"Run like on {node}:", choices=[
+        q.Choice(title=line(e, width)[:shutil.get_terminal_size().columns - 4], value=e)
+        for e in hits]))
+
+
+def _clone_model(source: sync_mod.Source, key: str, specs: dict, replace: bool) -> sync_mod.Plan:
+    """What it takes to have that model here; refuses what can't be copied."""
+    def listed(sampled: list[str]) -> sync_mod.Plan:
+        m = next((m for m in source.models(sampled) if m["key"] == key), None)
+        if m is None:
+            raise click.ClickException(f"{source.node} can't hand out {key}: it isn't in its "
+                                       "models folder.")
+        return sync_mod.plan(m, specs, MODELS_DIR)
+    p = listed([])
+    if p.state != sync_mod.NEW:
+        p = listed([key])               # by content: a model trained again isn't the same
+    if p.state == sync_mod.INCOMPLETE:
+        raise click.ClickException(f"{key} is an unfinished download on {source.node}.")
+    if p.state == sync_mod.DIFFERS and not replace:
+        raise click.ClickException(
+            f"This machine has another {key}: {', '.join(f['path'] for f in p.changed[:3])} "
+            f"differs from {source.node}'s. --replace copies {source.node}'s over it.")
+    return p
+
+
+def _clone_first(node: str, names: list[str]) -> str:
+    """Who gets the calls to those names, this machine or ``node``."""
+    mine = config_mod.get_cluster().node_priority
+    theirs = next((n.get("priority") for n in _cluster_nodes() if n.get("node") == node), None)
+    what = ", ".join(names)
+    if theirs is None or theirs == mine:
+        return what
+    return f"{what} (calls come here before {node}: priority {mine}, {node} {theirs})" \
+        if mine < theirs else \
+        f"{what} ({node} still gets the calls first: priority {theirs}, here {mine})"
+
+
+@cli.command("clone", context_settings={"ignore_unknown_options": True})
+@click.argument("node", metavar="[NODE]", required=False)
+@click.argument("model", metavar="[MODEL]", required=False)
+@click.argument("overrides", metavar="[RUN OPTIONS]...", nargs=-1, type=click.UNPROCESSED)
+@click.option("--pin", "pin_name", metavar="NAME", default=None,
+              help="Pin it here as NAME once it's up.")
+@click.option("--replace", is_flag=True,
+              help="Copy the model even over one of that name here that differs.")
+# No -n for it: `-np 2`, as llama-server has it, would read as -n and -p 2.
+@click.option("--dry-run", is_flag=True, help="Show what it would do, and do nothing.")
+@click.option("--yes", "-y", is_flag=True, help="Don't ask before copying and starting.")
+@click.pass_context
+def clone_cmd(ctx: click.Context, node: str | None, model: str | None,
+              overrides: tuple[str, ...], pin_name: str | None, replace: bool, dry_run: bool,
+              yes: bool) -> None:
+    """Start a model here the way another NODE of the cluster runs it.
+
+    MODEL is what runs there, by its name or its pin's, or a pin that isn't up.
+    Without it, or without NODE, you pick from a list. The model is copied
+    first if it isn't here (as `llmctl sync` does). The other node's copy keeps
+    running, and nothing keeps the two alike afterwards.
+
+    It gets the same options, and the names it answers to there, the roles it
+    serves in a set included, so calls to those names can come here too. The
+    port, the cards and the engine are this machine's. `run` options typed
+    after MODEL win over the other node's.
+
+    Examples:
+
+      llmctl clone                               # pick a node, then a model
+
+      llmctl clone orin reranker
+
+      llmctl clone ws coding -c 131072 --dry-run
+
+      llmctl clone orin embedder --node laptop      # start it on laptop
+    """
+    import platform
+
+    from llm_runner import gpu
+    typed = click.core.ParameterSource.COMMANDLINE
+    if node and node.startswith("-"):           # only options typed
+        node, model, overrides = None, None, tuple(
+            w for w in (node, model, *overrides) if w is not None)
+    elif model and model.startswith("-"):
+        model, overrides = None, (model, *overrides)
+    if overrides:
+        over = run.make_context("run", ["-", *overrides])
+        for name in ("profile", "menu", "as_json", "estimate", "ft_path"):
+            if over.get_parameter_source(name) == typed:
+                raise click.UsageError("clone doesn't take "
+                                       + next(p for p in run.params if p.name == name).opts[-1]
+                                       + "; start it with `llmctl run`.")
+        again, forced = over.params["again"], over.params["force"]
+    else:
+        again = forced = False
+    if pin_name and (problem := _pin_name_problem(pin_name, _pins(), replace=False)):
+        raise click.UsageError(problem)
+    source = _sync_source(node, "Run a model like:")
+    node, me = source.node, config_mod.get_cluster().node_name
+    try:
+        e = _clone_pick(source.launches(), model, node)
+        if not e.get("model"):
+            raise click.ClickException(f"{node} runs {e['name']} from a file outside its models "
+                                       "folder (--ft); only a model in it can be cloned.")
+        try:
+            pairs = _pin_options(e["args"], e["backend"])[1]
+        except click.ClickException as err:
+            raise click.ClickException(
+                f"This llmctl ({__version__}) can't read {node}'s options: {err.format_message()} "
+                f"{node} runs {source.version or 'another version'}.") from None
+        if os.environ.get("LLMCTL_REMOTE"):
+            # What a remote caller may not type can't come in from a node either.
+            from llm_runner import control
+            opts = {p.name: p.opts[0] for p in run.params if p.name in control.FORBIDDEN}
+            bad = [f for f, _ in pairs if f in opts.values()]
+            if bad:
+                raise click.ClickException(
+                    f"{node} starts it with {', '.join(dict.fromkeys(bad))}, which can't be used "
+                    f"remotely. Run `llmctl clone {node} {e['pin'] or e['name']}` on {me} itself.")
+        specs = discover_models()
+        p = _clone_model(source, e["model"], specs, replace)
+        name = (over.params["ft_name"] if overrides else None) or dict(pairs).get("--name") \
+            or p.key
+        if (live := proc.find(name)) and not again and not dry_run:
+            raise click.ClickException(
+                f"{name} already runs here, on port {live.port}. Stop it first (`llmctl stop "
+                f"{name}`), or start another copy beside it with --again.")
+        builds, default = {}, None
+        if e["backend"] == LLAMA:
+            for n, path in llama_builds.builds().items():
+                builds[n] = llama_builds.version(path)
+            default = llama_builds.version(llama_builds.resolve(None, None))
+        # An option typed here settles its own question.
+        given = {opt.opts[0] for opt in run.params if overrides
+                 and over.get_parameter_source(opt.name) == typed}
+        for one, other in (("--no-draft", "--draft"), ("--draft", "--no-draft")):
+            if one in given:
+                given = given | {other}
+                break
+        entry = {**e, "build": None} if "--llama-bin" in given else e
+        engine = e["backend"]
+        if p.model["main"]:
+            opts = {f: v for f, v in pairs if f not in given} | (
+                dict(_run_option_pairs(over)) if overrides else {})
+            skip = [f for f in p.missing if clone_mod.unused(f["path"], engine, opts)
+                    # A model that was here keeps the labels this machine gave it.
+                    or (p.state != sync_mod.NEW and f["path"].endswith(
+                        (labels_mod.FILE, bundle.SOURCE_FILE)))]
+            p.missing = [f for f in p.missing if f not in skip]
+            p.model = {**p.model, "files": [f for f in p.model["files"] if f not in skip]}
+        main = p.folder / p.model["main"] if p.model["main"] else p.folder
+        plan = clone_mod.adapt(
+            entry, [(f, v) for f, v in pairs if f not in given or f in ("--extra", "--env")],
+            node=node, folder=p.folder, copied={f["path"] for f in p.model["files"]},
+            specs=specs, builds=builds, default_build=default, arch=platform.machine(),
+            default_group=registry.default_group(main))
+        if "--runtime" not in plan.args and "--image" not in plan.args and not given & {
+                "--runtime", "--image", "--backend"}:
+            here = (llama_builds.resolve(None, None) if engine == LLAMA else None) \
+                or backends.find(engine)
+            if here is None:
+                plan.problems.append(backends.missing_hint(engine))
+
+        size = p.size(replace)
+        need = e.get("vram_mib") if engine in (LLAMA, LITERT, ONNX, DECIDER) else None
+        free = [g.free_mib for g in gpu.gpus() if g.free_mib is not None]
+        click.echo(f"{e['pin'] or e['name']}, as on {node}:")
+        rows = [("Model", f"{p.key}, " + (f"copied from {node} ({_fmt_size(size).strip()})"
+                                          if size else "already here")),
+                ("Options", shlex.join([*plan.args, *overrides]) or "(defaults)"),
+                ("Names", _clone_first(node, [name, *(
+                    [] if "--dedicated" in plan.args else
+                    [g for g in e.get("groups") or [] if g != name])]))]
+        if "--dedicated" in plan.args:
+            rows[2] = ("Names", f"{name}@{me} only (dedicated, as on {node})")
+        if engine == STRATA:
+            rows.append(("Memory", "Strata fits itself to what it finds free"
+                         + (f" ({sum(free) / 1024:.1f} GiB now)" if free else "")))
+        elif free:
+            rows.append(("Memory", (f"{need / 1024:.1f} GiB on {node}'s GPU, " if need else "")
+                         + f"{sum(free) / 1024:.1f} GiB free here"))
+        for what, text in rows:
+            click.echo(f"  {what:<8} {text}")
+        for note in plan.notes:
+            click.echo(f"  note: {note}")
+        for problem in plan.problems:
+            click.echo(f"  ✗ {problem}", err=True)
+        if plan.problems:
+            raise SystemExit(1)
+        short = bool(need and free and need > sum(free))
+        if short:
+            click.echo(f"  ⚠ It took {(need - sum(free)) / 1024:.1f} GiB more on {node} than is "
+                       "free here; a smaller context or fewer slots may fit.", err=True)
+        if dry_run:
+            return
+        menu, asked = False, _interactive() and not yes
+        if asked:
+            q = _questionary()
+            go = "Copy it and start" if size else "Start"
+            order = [q.Choice(go, value="go"), q.Choice("Change settings first", value="menu"),
+                     q.Choice("Cancel", value="no")]
+            answer = _asked(q.select(f"Start it on {me}?", choices=order,
+                                     default=order[1] if short else order[0]))
+            if answer == "no":
+                return
+            menu = answer == "menu"
+        elif short and not {o.name for o in run.params if o.opts[0] in given} - {
+                "model", "wait", "port", "owner", "group_name", "ft_name", "dedicated", "again"}:
+            raise click.ClickException("Not started, and nothing copied. Give `run` options that "
+                                       "make it smaller (-c, --np), or --force.")
+        if size:
+            _sync_copy(source, [p], replace, ask=False)
+    except sync_mod.SyncError as err:
+        raise click.ClickException(str(err)) from None
+    finally:
+        source.close()
+
+    found = next((k for k, s in discover_models().items()
+                  if s.model_path.resolve() == main.resolve()), None)
+    if found is None:
+        raise click.ClickException(f"{p.key} was copied to {p.folder}, but isn't found there.")
+    while True:
+        sub = run.make_context("run", [found, *plan.args, *overrides], parent=ctx)
+        sub.params["menu"], sub.params["wait"] = menu, True
+        if overrides and over.get_parameter_source("wait") == typed:
+            sub.params["wait"] = over.params["wait"]
+        if menu:
+            sub.params["profile"] = "default"       # not this machine's last run of it
+        ctx.obj = {**(ctx.obj or {}), "by": "clone", "reason": f"as on {node}"}
+        try:
+            with sub:
+                run.invoke(sub)
+            break
+        except _WontFit as err:
+            if not asked or forced:
+                raise
+            click.echo(f"{err.format_message()}\n", err=True)
+            if not click.confirm("Change its settings?", default=True):
+                raise click.Abort() from None
+            menu = True
+    rec = proc.find(name) if not again else \
+        max((r for r in proc.list_running() if proc.base_name(r.name) == name),
+            key=lambda r: r.started_at, default=None)
+    if rec is None:
+        return
+    theirs = (e.get("endpoint") or {}).get("options")
+    mine = next((_endpoint_options(x) for x in _proxy_attached_to(rec.port)), None)
+    if theirs is not None and theirs != mine:
+        click.echo(f"note: its endpoint runs with {theirs or 'the defaults'} on {node}, "
+                   + (f"and with {mine or 'the defaults'} here." if mine is not None else
+                      "and hasn't started here."))
+    if asked and not pin_name and click.confirm("Pin it here, to start it again by name?",
+                                                default=True):
+        free_name = e["pin"] if e["pin"] and not _pin_name_problem(
+            e["pin"], _pins(), replace=False) else None
+        while True:
+            pin_name = click.prompt("Name", default=free_name)
+            problem = _pin_name_problem(pin_name, _pins(), replace=False)
+            if not problem:
+                break
+            click.echo(problem, err=True)
+    if pin_name:
+        _pin_launch(pin_name, rec.name)
 
 
 @cli.command("rm")

@@ -38,6 +38,25 @@ def test_tracker_writes_now_and_then_and_on_flush(tmp_path):
     assert usage.load(tmp_path)["/m/b.gguf"]["requests"] == 1
 
 
+def test_last_hour_forgets_and_survives_a_restart(tmp_path):
+    now = [600_000.0]
+    hour = usage.LastHour(tmp_path, clock=lambda: now[0])
+    hour.note("a")
+    now[0] += 30 * 60
+    hour.note("a")
+    hour.note("a~2")
+    assert (hour.count("a"), hour.count("a~2"), hour.count("b")) == (2, 1, 0)
+    hour.flush()
+    again = usage.LastHour(tmp_path, clock=lambda: now[0])      # the gateway restarted
+    assert again.count("a") == 2
+    now[0] += 31 * 60
+    assert again.count("a") == 1
+    now[0] += 3600
+    assert again.count("a") == 0
+    (tmp_path / usage.CALLS_FILE).write_text("[broken")
+    assert usage.LastHour(tmp_path).count("a") == 0
+
+
 def test_gateway_records_what_its_models_answer(tmp_path):
     model = _serve(_Upstream, "glm")
     state = tmp_path / "running.json"

@@ -65,7 +65,7 @@ ALLOWED = {
     ("label", "delete"), ("label", "edit"), ("label", "list"), ("label", "prefer"),
     ("label", "reset"), ("label", "rm"), ("label", "show"), ("llama",), ("llama", "list"),
     ("list",), ("logs",), ("ocr", "profiles"), ("ocr", "spec"), ("ocr", "start"),
-    ("pause",), ("pin",), ("profile",),
+    ("clone",), ("pause",), ("pin",), ("profile",),
     ("profile", "list"), ("profile", "rm"), ("ps",), ("registry", "status"),
     ("restart",), ("restore",), ("resume",), ("rm",), ("run",), ("show",),
     ("speedtest",), ("stop",), ("sync",), ("unpin",), ("update",), ("verify",), ("version",),
@@ -73,6 +73,8 @@ ALLOWED = {
 # Options that would run any program, or write anywhere, on the node.
 FORBIDDEN = {"extra": "-X/--extra", "env_pairs": "-E/--env", "ft_path": "--ft",
              "image": "--image", "allow_tag": "--allow-tag", "out": "--out"}
+# Commands that take `run` options as they come, by the arguments these end up in.
+RUN_OPTIONS = {("restart",): ("identifier", "overrides"), ("clone",): ("node", "model", "overrides")}
 # A serving file's keys that do the same.
 FORBIDDEN_KEYS = ("args", "env", "image", "allow_tag")
 
@@ -188,6 +190,17 @@ def check_argv(argv: list[str]) -> tuple[str, ...]:
         sub_ctx = cmd.make_context(path[-1], list(rest), resilient_parsing=True)
     except click.ClickException:
         return tuple(path)                      # let the command itself say what's wrong
+    if tuple(path) in RUN_OPTIONS:
+        # Options for `run` that the command itself doesn't know: read them as it will.
+        from llm_runner.cli import run
+        words = [w for p in RUN_OPTIONS[tuple(path)]
+                 for w in _words(sub_ctx.params.get(p))]
+        while words and not words[0].startswith("-"):
+            words.pop(0)                        # the names before the options
+        try:
+            sub_ctx = run.make_context("run", words, resilient_parsing=True)
+        except click.ClickException as e:
+            raise Refused(400, "invalid_command", e.format_message()) from None
     typed = click.core.ParameterSource.COMMANDLINE
     bad = [flag for p, flag in FORBIDDEN.items()
            if p in sub_ctx.params and sub_ctx.get_parameter_source(p) == typed]
@@ -200,6 +213,10 @@ def check_argv(argv: list[str]) -> tuple[str, ...]:
                       "--llama-bin takes a build registered on this node remotely, not a path "
                       "(`llmctl llama list` there).")
     return tuple(path)
+
+
+def _words(value) -> list[str]:
+    return [] if value is None else [value] if isinstance(value, str) else list(value)
 
 
 def _registered_build(choice) -> bool:

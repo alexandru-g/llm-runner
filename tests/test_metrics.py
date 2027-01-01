@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 
 import pytest
@@ -148,7 +149,13 @@ def test_calls_are_counted_with_latency_ttft_and_tokens(env):
     assert _post(port, {"model": "qwen", "stream": True}) == 200
     assert _post(port, {"model": "bad"}) == 400
     assert _post(port, {"model": "nope"}) == 404
-    status, ctype, text = _get(port, "/metrics")
+    until = time.monotonic() + 3            # a call is counted just after its reply
+    while True:
+        status, ctype, text = _get(port, "/metrics")
+        calls = [x for x in text.splitlines() if x.startswith("llmctl_requests_total{")]
+        if sum(float(x.rsplit(" ", 1)[1]) for x in calls) >= 4 or time.monotonic() > until:
+            break
+        time.sleep(0.01)
     assert status == 200 and ctype.startswith("text/plain; version=0.0.4")
     node = env["gw"].node
     q = f'model="qwen",node="{node}",backend="vllm"'

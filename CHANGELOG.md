@@ -7,6 +7,40 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.55.0] - 2027-01-01
+
+### Security
+
+- `llmctl restart MODEL --node NODE` passed `run` options on unchecked, so a caller
+  allowed to control a node could start any program there with `--llama-bin PATH`,
+  `-X`, `-E` or `--image`, which `run --node` refuses. Now `restart` refuses them too.
+
+### Added
+
+- `llmctl clone [NODE] [MODEL]`: starts a model here the way another node runs it,
+  copying it first if it isn't here. Same options and names, a set's roles included;
+  the port, cards, paths and llama.cpp build are this machine's. Without arguments
+  you pick from a list; `--dry-run` only shows the plan, `--pin NAME` pins it here.
+
+### Changed
+
+- `llmctl ps --all`: CALLS/H replaces CALLS. It shows each copy's share of its
+  model's calls in the last hour and how many it answered, `75% (30)`, instead of
+  the calls in progress. `/v1/models` has the number as `load.last_hour`, next to
+  `running` and `waiting`. A node on an older llmctl shows nothing there, and its
+  model's other copies only their number.
+- `llmctl ps --all`: the GPU column is now CARD, and only there when a model in the
+  cluster runs on cards picked by number (a machine with several GPUs).
+
+### Fixed
+
+- `stop`, `pause`, `resume`, `restart`, `show`, `logs` and `speedtest` take a pin's
+  name, as `run` does; they only knew the model's. When the model runs with other
+  settings than the pin's, they say so and leave it alone.
+- `llmctl stop` without a name also lists paused models. Away from a terminal it
+  still looks at running ones only.
+- Grafana dashboard: "Waiting requests" counted every waiting call twice.
+
 ## [1.54.0] - 2027-01-01
 
 ### Added

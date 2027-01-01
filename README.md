@@ -599,6 +599,40 @@ where it stopped. Until a model is complete it sits in `.sync/` in the models
 dir, so it can't be started half-copied. An unfinished download on the other node
 is skipped. Both machines need llmctl 1.54 or later.
 
+### Run a model as another node does with `llmctl clone`
+
+```bash
+llmctl clone                                # pick a node, then what runs there
+llmctl clone orin reranker                  # by its name or its pin's
+llmctl clone ws coding -c 131072            # with some `run` options of your own
+llmctl clone orin reranker --dry-run        # only show what it would do
+llmctl clone orin embedder --pin embedder   # and pin it here
+llmctl clone orin embedder --node laptop    # start it on laptop, from here
+```
+
+Starts a model with the options it has on the other node, copying it first if it
+isn't here. What is running can be cloned, and pins that aren't up. It shows the
+plan and asks; `-y` skips that. Only the files that launch reads are copied: no
+projector with `--no-vision`, no llama.cpp drafter for Strata. The other copy keeps running, and the two don't
+follow each other afterwards.
+
+- **Names.** It answers to the same names as there, the roles it serves in a set
+  included, so those calls can come here too: the node with the lower priority
+  number gets them first. The sets themselves don't change.
+- **This machine's own:** the port, the cards, vLLM's share of the memory and the
+  paths, which move to the model's folder here. `--owner` isn't taken over.
+- **llama.cpp.** The build of the same name here, else one of the same version,
+  else this machine's default, with a note. A build with a name of its own
+  (`ocr`: a patched one) has to be registered here under that name
+  (`llmctl llama add`), or pick another with `--llama-bin`.
+- **Room.** When it took more GPU memory there than is free here, it says so and
+  offers the settings, filled in. Without a terminal it isn't started, unless
+  you give options that make it smaller, or `--force`.
+- A different model of that name here is left alone; `--replace` copies over it.
+- Both nodes need 1.55. With `--node`, a launch that uses `-X`, `-E` or `--image`
+  can't be cloned: remote control doesn't allow those. Run it on that machine.
+- The cluster token opens the list (`/node/v1/launches`), `-E` values included.
+
 ### Delete a model with `llmctl rm`
 
 ```bash
@@ -1391,8 +1425,9 @@ size in bytes, last use, vision, drafter, decision, path) in `--sort` order.
 ### Stop a running model
 
 ```bash
-llmctl stop                        # auto-pick if 1 running; picker if many
-llmctl stop gemma-4-e4b-it-q4_k_m  # by name
+llmctl stop                        # the only one up, or a picker (paused ones too)
+llmctl stop gemma-4-e4b-it-q4_k_m  # by name, running or paused
+llmctl stop coding                 # by the name of its pin
 llmctl stop 12345                  # by PID
 llmctl stop NAME --timeout 0       # SIGKILL at once, for an engine that won't exit
 ```
@@ -1459,6 +1494,8 @@ docling    granite-docling-v2-2b-text-q8_0  4.8G   -      32k, llama.cpp ocr, --
   finetune), where it's about the same.
 - The name is for starting it. Its API name stays the model's, so clients don't
   notice which pin runs.
+- `stop`, `pause`, `resume`, `restart`, `show`, `logs` and `speedtest` take the pin's
+  name too, while its model is up as that pin.
 - Nothing is stopped to make room. A pin whose model already runs doesn't start;
   stop that one first, or add `--again` for a second copy. STATE `ready, changed` means the model is up, but not as
   this pin.
@@ -2141,6 +2178,12 @@ orin$ llmctl registry set 192.168.8.213 --token <token>
 any$  llmctl ps --all                           # every model, and where calls go
 ```
 
+CALLS/H in `llmctl ps --all` is each copy's share of its model's calls in the
+last hour, and how many it answered: `75% (30)` on one node and `25% (10)` on
+another. A node counts what its own models answer, whichever gateway the call
+came in through; calls straight to a model's port aren't seen. The counts are
+kept in `calls.json` in the state dir, so a gateway restart doesn't empty them.
+
 - **Routing.** A model running on several nodes goes to a `ready` instance
   first, then the lowest priority number, then this machine. A call for
   `quyet` made to the RTX's gateway goes to the Orin when only the Orin runs
@@ -2216,9 +2259,8 @@ any$  llmctl ps --all                           # every model, and where calls g
     token; no text is kept or sent. A client that rewrites its history can send
     `X-Llmctl-Session: ID` instead.
   - Replies say why in `X-Llmctl-Why`: `cached`, `free`, `shortest-line` or
-    `only` (one copy). `llmctl ps --all` shows each copy's calls (`1+2`: one
-    being answered, two waiting), and the `llmctl_soonest_*` metrics compare
-    what was expected with what happened.
+    `only` (one copy). `llmctl ps --all` shows where the calls went, and the
+    `llmctl_soonest_*` metrics compare what was expected with what happened.
   - `scripts/replay_routing.py` replays a gateway's JSON log against made-up
     copies, to see what a second one would bring.
 - **Images** go only to instances that read them (a llama-server with its
