@@ -161,3 +161,11 @@ def test_config_show_hides_secrets():
     out = CliRunner().invoke(cli.cli, ["config", "show"]).output
     assert "tok-secret" not in out and "llmctl-secret" not in out
     assert auth.hash_key("k") not in out and "gateway_keys = laptop" in out
+
+
+def test_config_show_hides_the_trace_headers_and_the_metrics_token():
+    config_mod.update(gateway_otlp_headers={"Authorization": "Bearer s3cret"},
+                      gateway_metrics_token="abc123hash")
+    out = CliRunner().invoke(cli.cli, ["config", "show"]).output
+    assert "s3cret" not in out and "abc123hash" not in out
+    assert "gateway_otlp_headers = Authorization: (set)" in out

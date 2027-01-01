@@ -64,7 +64,7 @@ from llm_runner import usage as usage_mod
 from llm_runner import process as proc
 from llm_runner import sets as sets_mod
 from llm_runner import supervisor as sup_mod
-from llm_runner import soonest, tool_schemas, tracing
+from llm_runner import soonest, sync, tool_schemas, tracing
 from llm_runner.evals.published import Published
 from llm_runner import backends as backends_mod
 from llm_runner.backends import (CV_BACKENDS, DECIDE, DECIDER, GATEWAY, LITERT, OMNI, SGLANG,
@@ -1002,6 +1002,7 @@ class Gateway:
                  cluster: config_mod.Cluster | None = None, port: int = DEFAULT_PORT,
                  access=None):
         self.local = local or LocalModels()
+        self.shelf = sync.Shelf()       # what `llmctl sync` copies from here
         # Who needs an API key: a callable returning the current auth.Policy.
         self.access = access or auth.ConfigPolicy()
         self.cluster = cluster if cluster and cluster.enabled else None
@@ -2050,7 +2051,8 @@ def make_handler(gw: Gateway):
         def _export_span(self) -> None:
             path = self.path.partition("?")[0]
             if gw.exporter is None or not self._trace.exported or path in OPEN_PATHS \
-                    or path.startswith("/metrics") or path == soonest.LOAD_PATH:
+                    or path.startswith("/metrics") or path in (
+                        soonest.LOAD_PATH, sync.MODELS_PATH, sync.FILE_PATH):
                 return
             o, c = self._obs, self._obs["inst"]
             usage = o["usage"] or {}
@@ -2156,6 +2158,10 @@ def make_handler(gw: Gateway):
                 return self._control(path, body)
             if path == soonest.LOAD_PATH:
                 return self._node_load(body)
+            if path == sync.MODELS_PATH:
+                return self._node_models(body)
+            if path == sync.FILE_PATH:
+                return self._node_file(body)
             # A request from another gateway: authenticated, and never sent on.
             hop = HOP_HEADER in self.headers
             if hop and not self._authorized():
@@ -2454,6 +2460,65 @@ def make_handler(gw: Gateway):
             names = [n for n in req["models"] if isinstance(n, str)]
             return self._json(200, {"node": gw.node, "loads": gw.local.loads(
                 names, soonest.from_wire(req.get("ask")))})
+
+        def _sync_request(self, body: bytes) -> dict | None:
+            """The JSON object another node sent, or None once refused."""
+            if not self._authorized():
+                return None
+            try:
+                req = json.loads(body or b"{}")
+            except ValueError:
+                req = None
+            if not isinstance(req, dict):
+                self._error(400, "invalid_json", "Send a JSON object.")
+                return None
+            return req
+
+        def _node_models(self, body: bytes) -> None:
+            """`llmctl sync` on another node: the models on disk here."""
+            req = self._sync_request(body)
+            if req is None:
+                return
+            keys = req.get("sample")
+            self._json(200, {"node": gw.node, "models": gw.shelf.models(
+                [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else [])})
+
+        def _node_file(self, body: bytes) -> None:
+            """`llmctl sync` on another node: one of a model's files, in
+            checked frames."""
+            req = self._sync_request(body)
+            if req is None:
+                return
+            key, rel, offset = req.get("model"), req.get("path"), req.get("offset", 0)
+            path = gw.shelf.find(key, rel) if isinstance(key, str) and isinstance(rel, str) \
+                else None
+            try:
+                f = path.open("rb") if path is not None else None
+            except OSError:
+                f = None
+            if f is None:
+                return self._error(404, "file_not_found", f"{key} has no file {rel!r} here.")
+            with f:
+                st = os.fstat(f.fileno())
+                if req.get("tag") != sync._tag(st):
+                    return self._error(409, "file_changed",
+                                       f"{rel} changed since the listing; run the sync again.")
+                if not isinstance(offset, int) or not 0 <= offset <= st.st_size:
+                    return self._error(400, "invalid_offset", "offset is not in the file.")
+                self._replied = True
+                self._obs["status"] = 200
+                self.send_response(200)
+                self.send_header("X-Request-Id", self._obs["rid"])
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length",
+                                 str(sync.framed_length(st.st_size - offset)))
+                try:
+                    self.end_headers()
+                    if not sync.send_frames(f, st.st_size, offset, self.wfile.write):
+                        self.close_connection = True
+                except OSError:                 # the other node left, or a disk error
+                    self._obs["code"] = "client_left"
+                    self.close_connection = True
 
         # ------------------------------------------------------------ control --
         def _control(self, path: str, body: bytes) -> None:

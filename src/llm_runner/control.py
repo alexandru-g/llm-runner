@@ -68,7 +68,7 @@ ALLOWED = {
     ("pause",), ("pin",), ("profile",),
     ("profile", "list"), ("profile", "rm"), ("ps",), ("registry", "status"),
     ("restart",), ("restore",), ("resume",), ("rm",), ("run",), ("show",),
-    ("speedtest",), ("stop",), ("unpin",), ("update",), ("verify",), ("version",),
+    ("speedtest",), ("stop",), ("sync",), ("unpin",), ("update",), ("verify",), ("version",),
 }
 # Options that would run any program, or write anywhere, on the node.
 FORBIDDEN = {"extra": "-X/--extra", "env_pairs": "-E/--env", "ft_path": "--ft",

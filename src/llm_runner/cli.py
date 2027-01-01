@@ -34,6 +34,7 @@ from llm_runner import tool_schemas as tool_schemas_mod
 from llm_runner import usage as usage_mod
 from llm_runner import pins as pins_mod
 from llm_runner import sets as sets_mod
+from llm_runner import sync as sync_mod
 from llm_runner import registry
 from llm_runner import cv
 from llm_runner import engines as engines_mod
@@ -800,11 +801,14 @@ def config_show() -> None:
     if stored:
         click.echo("\nStored settings:")
         for key, val in stored.items():
-            if key in ("cluster_token", "gateway_upstream_key"):
+            if key in ("cluster_token", "gateway_upstream_key", "gateway_metrics_token"):
                 val = "(set; `llmctl registry token` prints the token)" \
                     if key == "cluster_token" else "(set)"
             elif key == "gateway_keys" and isinstance(val, dict):
                 val = ", ".join(sorted(val))
+            elif key == "gateway_otlp_headers":         # a collector's API key
+                val = ", ".join(f"{k}: (set)" for k in val) if isinstance(val, dict) \
+                    else "(set)"
             click.echo(f"  {key} = {val}")
     else:
         click.echo("\n(no settings stored)")
@@ -1333,7 +1337,8 @@ def _require_online(what: str) -> None:
     if config_mod.is_offline():
         raise click.UsageError(
             f"Offline mode is on, so `{what}` won't reach Hugging Face. Copy the model "
-            f"into {MODELS_DIR} instead, or `llmctl config offline off`.")
+            f"from another node with `llmctl sync`, or into {MODELS_DIR} by hand, or "
+            "`llmctl config offline off`.")
 
 
 @config.command("models-dir")
@@ -7790,6 +7795,283 @@ def _removal_plan(spec: ModelSpec) -> list[Path]:
         if folder != MODELS_DIR and rest <= _FOLDER_LEFTOVERS:
             return [folder]
     return paths
+
+
+# ------------------------------------------------------------- sync --
+
+_SYNC_STATE = {sync_mod.NEW: "not here", sync_mod.MORE: "files missing here",
+               sync_mod.SAME: "here", sync_mod.DIFFERS: "differs here",
+               sync_mod.INCOMPLETE: "unfinished there"}
+
+
+def _sync_source(node: str | None) -> sync_mod.Source:
+    """The other node's gateway. Only a node of the cluster, never a URL: the
+    cluster token goes along."""
+    from llm_runner import control
+    cl = config_mod.get_cluster()
+    if not cl.token:
+        raise click.UsageError("This machine is in no cluster, so there is no node to copy "
+                               "from (`llmctl registry set URL`).")
+    if node is None:
+        others = [n for n in _cluster_nodes() if n.get("node") not in (None, cl.node_name)]
+        if not others or not _interactive():
+            raise click.UsageError("Name the node to copy from: " + (
+                ", ".join(n["node"] for n in others) or "no other node is up") + ".")
+        q = _questionary()
+        node = _asked(q.select("Copy models from:", choices=[
+            q.Choice(title=f"{n['node']:<14} llmctl {n.get('version') or '?'}", value=n["node"])
+            for n in others]))
+    if "/" in node:
+        raise click.UsageError("NODE is a node's name (`llmctl registry status`), not a URL.")
+    if control.is_self(node):
+        raise click.UsageError(f"{node} is this machine; name the node to copy from.")
+    try:
+        url, version = control.node_url(node)
+    except LookupError as e:
+        raise click.ClickException(str(e)) from None
+    return sync_mod.Source(node, url, cl.token, version)
+
+
+def _cluster_nodes() -> list[dict]:
+    """The cluster's nodes, as this machine's gateway knows them."""
+    url = config_mod.local_url(config_mod.get_gateway_port() or 9000, "/cluster/v1/status")
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return [n for n in json.loads(r.read()).get("nodes") or [] if isinstance(n, dict)]
+    except (OSError, ValueError):
+        return []
+
+
+def _sync_plans(source: sync_mod.Source, specs: dict) -> dict[str, sync_mod.Plan]:
+    """Every model there, compared with what's here. Files of the same size
+    are compared by content too, so a model trained again counts as changed."""
+    theirs = source.models()
+    plans = {m["key"]: sync_mod.plan(m, specs, MODELS_DIR) for m in theirs}
+    alike = [k for k, p in plans.items() if k in specs or p.state == sync_mod.SAME]
+    if alike:
+        for m in source.models(alike):
+            if m["key"] in alike:
+                plans[m["key"]] = sync_mod.plan(m, specs, MODELS_DIR)
+    return plans
+
+
+def _sync_pick(names: tuple[str, ...], plans: dict[str, sync_mod.Plan], node: str) -> list[str]:
+    from fnmatch import fnmatch
+    out: list[str] = []
+    for name in names:
+        low = name.lower()
+        # A key, a pattern, or a model folder's name (all its variants).
+        hits = [low] if low in plans else [k for k in plans if fnmatch(k, low)] or [
+            k for k, p in plans.items() if p.model["folder"].split("/")[0].lower() == low]
+        if not hits:
+            raise click.BadArgumentUsage(f"{node} has no model '{name}'. It has:\n  "
+                                         + "\n  ".join(plans or ["(none)"]))
+        out += [k for k in hits if k not in out]
+    return out
+
+
+def _sync_line(p: sync_mod.Plan, width: int, replace: bool) -> str:
+    size = p.size(replace or p.state == sync_mod.DIFFERS)
+    what = ", ".join(f["path"] for f in (p.changed or p.missing)[:2]) \
+        if p.state in (sync_mod.MORE, sync_mod.DIFFERS) else ""
+    return (f"{p.key:<{width}}  {p.model.get('backend') or '':<7}  "
+            f"{_fmt_size(size).strip() if size else '-':>8}  {_SYNC_STATE[p.state]}"
+            + (f" ({what}{', …' if len(p.changed or p.missing) > 2 else ''})" if what else ""))
+
+
+class _SyncProgress:
+    """One line that moves in a terminal; a line per tenth otherwise."""
+
+    def __init__(self, key: str, total: int):
+        self.key, self.total, self.done = key, total, 0
+        self.tty = sys.stderr.isatty()
+        self.t0, self.got, self.shown, self.last = time.monotonic(), 0, 0.0, 0
+
+    def __call__(self, path: str, n: int) -> None:
+        if self.done == 0 and self.got == 0:
+            self.t0 = time.monotonic()
+        self.done += n
+        if n <= sync_mod.FRAME:             # a resumed file's start isn't speed
+            self.got += n
+        now = time.monotonic()
+        tenth = self.done * 10 // self.total if self.total else 10
+        if self.tty and (now - self.shown > 0.2 or self.done >= self.total):
+            self.shown = now
+            rate = self.got / max(now - self.t0, 0.001)
+            left = (self.total - self.done) / rate if rate else 0
+            line = (f"  {self.done * 100 // max(self.total, 1):>3}%  "
+                    f"{_fmt_size(self.done).strip()} of {_fmt_size(self.total).strip()}  "
+                    f"{_fmt_size(int(rate)).strip()}/s  {int(left) // 60}:{int(left) % 60:02} left"
+                    f"  {path.rsplit('/', 1)[-1]}")
+            click.echo("\r\x1b[K" + line[:shutil.get_terminal_size().columns - 1],
+                       nl=False, err=True)
+        elif not self.tty and tenth > self.last:
+            self.last = tenth
+            click.echo(f"  {tenth * 10}%  {_fmt_size(self.done).strip()}", err=True)
+
+    def end(self) -> None:
+        if self.tty:
+            click.echo("\r\x1b[K", nl=False, err=True)
+
+
+@cli.command("sync")
+@click.argument("node", metavar="[NODE]", required=False)
+@click.argument("models", metavar="[MODEL]...", nargs=-1)
+@click.option("--all", "everything", is_flag=True,
+              help="Every model of that node that isn't here, or misses files here.")
+@click.option("--replace", is_flag=True,
+              help="Also copy a model that is here but differs, over this machine's files.")
+@click.option("--dry-run", "-n", is_flag=True,
+              help="Show how the node's models compare with this machine's, and copy nothing.")
+@click.option("--yes", "-y", is_flag=True, help="Don't ask before copying with --all.")
+def sync_cmd(node: str | None, models: tuple[str, ...], everything: bool, replace: bool,
+             dry_run: bool, yes: bool) -> None:
+    """Copy models from another NODE of the cluster to this machine.
+
+    MODEL is a model key there (`llmctl list --node NODE`), a pattern
+    ('bge-*') or a model folder's name for all its variants. Without one, tick
+    them in a list of what this machine lacks.
+
+    A model comes with its projector, drafter, labels and recorded source, in
+    the same folder as there. Files already here are not copied again, and
+    nothing is deleted. One that differs here is left alone without --replace.
+
+    Files travel from gateway to gateway with the cluster token: no SSH and no
+    Hugging Face. An interrupted copy goes on where it stopped when you run
+    the command again, and a model shows up here once all of it has arrived.
+
+    Examples:
+
+      llmctl sync orin                          # tick models in a list
+
+      llmctl sync ws qwen4-35b-a3b-ud-iq4_xs
+
+      llmctl sync ws --all --dry-run
+
+      llmctl sync ws 'bge-*' --node orin        # from ws to orin
+    """
+    if everything and models:
+        raise click.UsageError("Name models or use --all, not both.")
+    source = _sync_source(node)
+    node = source.node
+    specs = discover_models()
+    try:
+        plans = _sync_plans(source, specs)
+        picked = _sync_pick(models, plans, node) if models else list(plans)
+        if not plans:
+            click.echo(f"{node} has no models on disk.")
+            return
+        width = max(len(k) for k in picked)
+        order = [sync_mod.NEW, sync_mod.MORE, sync_mod.DIFFERS, sync_mod.INCOMPLETE,
+                 sync_mod.SAME]
+        wanted = [k for k in picked if plans[k].files(replace)
+                  and plans[k].state != sync_mod.INCOMPLETE
+                  and (replace or plans[k].state != sync_mod.DIFFERS)]
+        if dry_run or not (models or everything or _interactive()):
+            click.echo(f"{'MODEL ON ' + node.upper():<{width}}  BACKEND   TO COPY  HERE")
+            for k in sorted(picked, key=lambda k: (order.index(plans[k].state), k)):
+                click.echo(_sync_line(plans[k], width, replace))
+            if not dry_run:
+                raise click.UsageError("Name the models to copy, or use --all.")
+            return
+        if not models and not everything:
+            offer = [k for k in picked if plans[k].state in order[:3]]
+            if not offer:
+                click.echo(f"This machine has every model {node} has.")
+                return
+            offer.sort(key=lambda k: (order.index(plans[k].state), k))
+            q = _questionary()
+            wanted = _asked(q.checkbox(
+                f"Copy from {node} (space to tick, enter to copy):",
+                choices=[q.Choice(title=_sync_line(plans[k], width, replace), value=k)
+                         for k in offer]))
+            if not wanted:
+                click.echo("Nothing ticked.")
+                return
+            changed = [k for k in wanted if plans[k].state == sync_mod.DIFFERS]
+            if changed and not replace:
+                if not _asked(q.confirm(f"{', '.join(changed)}: replace this machine's files?",
+                                        default=False)):
+                    wanted = [k for k in wanted if k not in changed]
+                replace = True
+        skipped = [k for k in picked if k not in wanted] if models or everything else []
+        for k in skipped:
+            p = plans[k]
+            if p.state == sync_mod.DIFFERS:
+                click.echo(f"{k} differs here ({', '.join(f['path'] for f in p.changed[:3])}); "
+                           "left alone, --replace copies it over.")
+            elif p.state == sync_mod.INCOMPLETE:
+                click.echo(f"{k} is an unfinished download on {node}; skipped.")
+            elif models:
+                click.echo(f"{k} is already here.")
+        if not wanted:
+            if everything:
+                click.echo("Nothing to copy.")
+            blocked = [k for k in skipped if plans[k].state != sync_mod.SAME]
+            if models and blocked:
+                raise SystemExit(1)
+            return
+        _sync_copy(source, [plans[k] for k in wanted], replace,
+                   ask=everything and not yes and _interactive())
+    except sync_mod.SyncError as e:
+        raise click.ClickException(str(e)) from None
+    finally:
+        source.close()
+
+
+def _sync_copy(source: sync_mod.Source, plans: list[sync_mod.Plan], replace: bool, *,
+               ask: bool) -> None:
+    total = sum(p.size(replace) for p in plans)
+    staged = sum(sync_mod.staged_bytes(MODELS_DIR, p, replace) for p in plans)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(MODELS_DIR).free
+    click.echo(f"{len(plans)} model{'s' if len(plans) > 1 else ''} from {source.node}, "
+               f"{_fmt_size(total).strip()}"
+               + (f" ({_fmt_size(staged).strip()} already copied)" if staged else "")
+               + f", to {MODELS_DIR} ({_fmt_size(free).strip()} free)")
+    # A little left over: a full disk breaks more than this copy.
+    if total - staged > free - (1 << 30):
+        raise click.ClickException("Not enough room there. Pick fewer models, or free some "
+                                   "space (`llmctl rm`).")
+    if ask:
+        for p in plans:
+            click.echo(f"  {_fmt_size(p.size(replace)).strip():>8}  {p.key}")
+        if not click.confirm("Copy them?", default=True):
+            raise click.Abort()
+    failed = []
+    for p in plans:
+        click.echo(f"{p.key} ({_fmt_size(p.size(replace)).strip()}) → {p.folder}")
+        bar = _SyncProgress(p.key, p.size(replace))
+        t0 = time.monotonic()
+        try:
+            sync_mod.copy(source, p, MODELS_DIR, replace=replace, progress=bar)
+        except (sync_mod.SyncError, OSError) as e:
+            bar.end()
+            failed.append(p.key)
+            click.echo(f"  failed: {e}", err=True)
+            continue
+        except KeyboardInterrupt:
+            bar.end()
+            click.echo("Stopped. What arrived is kept: the same command goes on from there.",
+                       err=True)
+            raise SystemExit(130) from None
+        bar.end()
+        secs = time.monotonic() - t0
+        click.echo(f"  ✓ in {int(secs) // 60}:{int(secs) % 60:02}"
+                   + (f", {_fmt_size(int(bar.got / secs)).strip()}/s" if secs > 1 else ""))
+        if p.changed and replace:
+            if p.extra:
+                click.echo(f"  note: {source.node} hasn't got {', '.join(p.extra[:3])}"
+                           f"{', …' if len(p.extra) > 3 else ''}, still in the folder here.")
+            old = {p.folder.resolve(), *((p.folder / f["path"]).resolve() for f in p.changed)}
+            up = [r.name for r in proc.list_running()
+                  if r.model_path and Path(r.model_path).resolve() in old]
+            if up:
+                click.echo(f"  note: {', '.join(up)} runs on the old files until `llmctl "
+                           "restart`.")
+    if failed:
+        raise click.ClickException(f"Not copied: {', '.join(failed)}. What arrived is kept: "
+                                   "the same command goes on from there.")
 
 
 @cli.command("rm")

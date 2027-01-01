@@ -565,6 +565,40 @@ auto-attaches on `run`). Models downloaded before provenance tracking (or placed
 by hand) have no recorded repo — pass the repo id once and it's recorded going
 forward.
 
+### Copy models from another node with `llmctl sync`
+
+Machines in one cluster ([the registry](#several-machines-as-one-the-registry))
+can copy each other's models, which is faster than downloading them again and
+works for the ones that are on no hub, like a fine-tune:
+
+```bash
+llmctl sync orin                           # tick from a list of what this machine lacks
+llmctl sync ws qwen4-35b-a3b-ud-iq4_xs     # one model, by its key on ws
+llmctl sync ws 'bge-*'                     # a pattern, or a model folder's name
+llmctl sync ws --all                       # every model of ws that isn't here
+llmctl sync ws --all --dry-run             # only compare the two machines
+llmctl sync ws bge-m3-q8_0 --node orin     # from ws to orin, started from here
+```
+
+It copies one way, from the node you name to this machine, and never deletes.
+A model comes with the projector and drafter it uses, its labels and its
+recorded source repo (so `llmctl update` works), into the same folder as there;
+if you already have it in another folder, missing files go there. Your own
+labels, sampling defaults and projector stay. Pins, profiles and Strata's
+prepared files aren't copied.
+
+Files that are here already are skipped. They're compared by size and by a
+checksum of their start, middle and end, so a model trained or quantized again
+under the same name counts as different. Such a model is left alone unless you
+add `--replace` (or confirm it in the list).
+
+Files go from gateway to gateway with the cluster token: no SSH keys, no
+Hugging Face, and it works in offline mode. Every 4 MiB is checked as it
+arrives. Ctrl-C or a lost connection loses nothing: the same command goes on
+where it stopped. Until a model is complete it sits in `.sync/` in the models
+dir, so it can't be started half-copied. An unfinished download on the other node
+is skipped. Both machines need llmctl 1.54 or later.
+
 ### Delete a model with `llmctl rm`
 
 ```bash
@@ -2366,7 +2400,7 @@ exemption (no key needed from the local network) never applies to control.
 Calls from the machine itself (loopback) are always let in once control is on.
 
 What runs remotely: `run` (`start`), `stop`, `ps`, `list`, `chat`,
-`speedtest`, `download`, `update`, `rm`, `restart`, `pause`, `resume`, `pin`, `unpin`,
+`speedtest`, `download`, `update`, `sync`, `rm`, `restart`, `pause`, `resume`, `pin`, `unpin`,
 `restore`, `logs`, `events`, `apply`, `decide`, `ocr`, `show`, `verify`, `profile`,
 `autostart list|status`, `registry status` and `version`. What doesn't: set-up
 of the machine (`config`, `gateway`, `registry set|serve|token|clear`, `node`,
@@ -2942,7 +2976,8 @@ Every backend starts with telemetry off (`VLLM_NO_USAGE_STATS`,
 still override them. On an air-gapped host, `llmctl config offline on` (or
 `LLM_RUNNER_OFFLINE=1`) makes `download` and `update` refuse, and starts
 backends with `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, so they load
-from disk or fail instead of trying the network.
+from disk or fail instead of trying the network. `llmctl sync` still copies
+models from your other machines.
 
 ### State and logs
 

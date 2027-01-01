@@ -222,6 +222,11 @@ against it.
   same minor version always speaking the same one. More commands may become
   allowed in a minor release.
 
+- Since 1.54: `llmctl sync` copies models between nodes with the cluster token.
+  Covered: that it never deletes, and leaves a model that differs alone without
+  `--replace`. `/node/v1/models` and `/node/v1/file`, which it uses, are llmctl's
+  own and may change in a minor release.
+
 ### Cluster protocol
 
 Nodes and the registry speak protocol version 1 (`PROTOCOL` in

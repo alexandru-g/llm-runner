@@ -7,6 +7,22 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.54.0] - 2027-01-01
+
+### Added
+
+- `llmctl sync NODE [MODEL…]`: copies models from another node of the cluster to
+  this machine, through the gateways, so without SSH or Hugging Face. Without a
+  model it lists what this machine lacks; `--all` takes everything, `--dry-run`
+  only compares, and `--replace` also copies models that differ here. Copies are
+  checked as they arrive and go on where they stopped. It never deletes. With
+  `--node` it copies between two other machines. Both need this version.
+
+### Fixed
+
+- `llmctl config show` printed the values of the trace export's headers, such as
+  a collector's API key. It now says only that they're set.
+
 ## [1.53.0] - 2026-12-30
 
 ### Added
