@@ -137,6 +137,14 @@ def _llama_values(t: Target) -> list[tuple[Any, str]]:
         (n, f"{n} ({llama_builds.version(p) or '?'})") for n, p in llama_builds.builds().items()]
 
 
+def _strata_values(t: Target) -> list[tuple[Any, str]]:
+    from llm_runner import strata_builds
+    own = backends.find_engine(STRATA)
+    now = backends.strata_version(own) if own else None
+    return [(None, f"default ({now or '?'})")] + [
+        (n, f"{n} ({backends.strata_version(p) or '?'})") for n, p in strata_builds.builds().items()]
+
+
 def _takes_effort(t: Target) -> bool:
     """The model's chat template reads an effort level (Inkling's)."""
     from llm_runner import labels
@@ -241,6 +249,8 @@ SETTINGS: list[Setting] = [
             custom="Layers whose experts stay in system RAM (a number, or auto):"),
     Setting("llama_bin", "llama.cpp build", _llama_values,
             lambda t: t.backend == LLAMA and len(_llama_values(t)) > 1),
+    Setting("strata_build", "Strata build", _strata_values,
+            lambda t: t.backend == STRATA and len(_strata_values(t)) > 1),
     Setting("tool_schemas", "Tool schemas",
             lambda t: [(None, f"reshaped (llama.cpp's {_tool_format(t)} parser drops the "
                               "parameters beside a top-level oneOf/anyOf)"),
@@ -293,7 +303,8 @@ RESERVED = {"last", "default"} | {p.name for p in PROFILES}
 # nor reset these (``last`` restores them). ``cpu_moe`` is what this machine
 # needs to hold the model at all, so a built-in profile leaves it too;
 # ``tool_schemas`` is what its clients send.
-KEEP = {"group_name", "backend", "dedicated", "llama_bin", "cpu_moe", "tool_schemas"}
+KEEP = {"group_name", "backend", "dedicated", "llama_bin", "strata_build", "cpu_moe",
+        "tool_schemas"}
 # A user profile is saved on and for one machine, so it may also say which
 # experts go to RAM: a 256K coding context on a 24 GB card only fits with some
 # there. Saving one from the menu keeps the row; a profile that doesn't set it

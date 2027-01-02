@@ -247,11 +247,13 @@ def find_engine(backend: str) -> str | None:
         return str(configured)
 
     if backend == STRATA:
-        # A release unpacked by `llmctl setup strata`: its server script.
-        for c in sorted(strata_home().glob("*/" + STRATA_SERVER), reverse=True):
-            if c.is_file() and (c.parent.parent / STRATA_PYTHON).is_file():
-                return str(c)
-        return None
+        # The newest install there: the original Strata (scripts/build-strata.sh)
+        # before a release of JetBrains' fork (`llmctl setup strata`).
+        from llm_runner import strata_builds
+        found = [c for c in sorted(strata_home().glob("*/" + STRATA_SERVER), reverse=True)
+                 if c.is_file() and (c.parent.parent / STRATA_PYTHON).is_file()]
+        found.sort(key=lambda c: not strata_builds.is_original(c))
+        return str(found[0]) if found else None
 
     dist, exe = _ENGINE_DIST.get(backend, (backend, backend))
     if backend not in _ENGINE_DIST:
@@ -444,9 +446,14 @@ def strata_unblock_prepare(model_path: str | Path, cache: Path, vision: bool) ->
     return True
 
 
+def strata_script(cmd) -> str | None:
+    """The server script in a Strata launch's command."""
+    return next((str(a) for a in cmd if str(a).endswith("strata_server.py")), None)
+
+
 def strata_build(cmd) -> str | None:
     """The build id of the Strata release a launch command runs (``0385cd90c``)."""
-    script = next((a for a in cmd if str(a).endswith("strata_server.py")), None)
+    script = strata_script(cmd)
     if not script:
         return None
     try:

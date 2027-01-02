@@ -7,6 +7,21 @@ All notable changes to llm-runner (`llmctl`). The format follows
 
 ## [Unreleased]
 
+## [1.56.0] - 2027-01-02
+
+### Added
+
+- The original Strata (github.com/Niko1221/Strata) beside JetBrains' fork, for Qwen4:
+  `scripts/build-strata.sh` builds it, `llmctl strata add|list|default|rm` names the
+  Stratas of a machine and picks the default, and `run --strata-build NAME` runs one
+  model on another (kept by pins and restarts, and by `llmctl clone`).
+
+### Changed
+
+- Where no `strata-bin` is set, an install of the original Strata is used before a
+  release of JetBrains' fork. `llmctl setup strata` then adds its release as
+  `jetbrains` and leaves the default alone.
+
 ## [1.55.0] - 2027-01-01
 
 ### Security

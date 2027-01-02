@@ -82,7 +82,7 @@ def adapt(entry: dict, pairs: list[tuple[str, str | None]], *, node: str, folder
 
     docker = False
     for flag, value in pairs:
-        if flag in ("--llama-bin", "--group"):
+        if flag in ("--llama-bin", "--strata-build", "--group"):
             continue                                    # below
         if flag == "--gpu" and re.fullmatch(r"\d+(,\d+)*", value or ""):
             n = value.count(",") + 1
@@ -130,6 +130,7 @@ def adapt(entry: dict, pairs: list[tuple[str, str | None]], *, node: str, folder
         out.args += ["--runtime", "docker"]
 
     _build(entry, node, builds, default_build, out)
+    _strata_build(entry, node, builds, out)
 
     # What it answers to, the roles it serves there included: by those names
     # a second copy gets calls too.
@@ -168,6 +169,23 @@ def _build(entry: dict, node: str, builds: dict[str, str | None], default: str |
     elif version != default:
         out.notes.append(f"llama.cpp: {default or 'the default build'} here, "
                          f"{version or name or '?'} on {node}")
+
+
+def _strata_build(entry: dict, node: str, builds: dict[str, str | None], out: Adapted) -> None:
+    """The Strata it was started on by name: the same name here, or a problem."""
+    build = entry.get("strata_build")
+    if not isinstance(build, dict) or not isinstance(name := build.get("name"), str):
+        return
+    version = build.get("version")
+    if name not in builds:
+        out.problems.append(
+            f"{node} runs it on a Strata named {name}" + (f" ({version})" if version else "")
+            + f", and this machine has none named so. Add it with `llmctl strata add {name} PATH`, "
+            "or pick one you have with --strata-build NAME.")
+        return
+    out.args += ["--strata-build", name]
+    if version and builds[name] and builds[name] != version:
+        out.notes.append(f"Strata {name}: {builds[name]} here, {version} on {node}")
 
 
 def unused(rel: str, backend: str, options: dict[str, str | None]) -> bool:

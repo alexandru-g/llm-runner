@@ -36,7 +36,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Callable
 
-from llm_runner import backends, containers
+from llm_runner import backends, containers, strata_builds
 from llm_runner.backends import (DECIDER, LITERT, LLAMA, OMNI, ONNX, SGLANG, STRATA, TRITON,
                                  VLLM)
 
@@ -213,6 +213,9 @@ def _release_status(backend: str) -> Status:
     if server is None:
         return Status(backend, "missing", tested=tested, note=f"llmctl setup {backend}")
     version = backends.strata_version(server)
+    if strata_builds.is_original(server):
+        return Status(backend, "ok", version, tested, str(backends.strata_root(server)),
+                      "the original Strata, built here (scripts/build-strata.sh)")
     build = pin.get("build")
     # a build of the release's source made here (scripts/build-strata-jetson.sh) is "<build>-sm87"
     own = bool(version and build and f"({build}-" in version)
@@ -260,13 +263,9 @@ def plan_release(backend: str, *, upgrade: bool = False, find_links: Path | None
     src = f"from {find_links}" if find_links else f"from github.com/{pin['repo']} release {pin['tag']}"
     return [Step(f"download {names}\n     {src}, check their SHA-256 and unpack them into {dest}",
                  call=lambda: install_release(pin, assets, dest, find_links)),
-            Step(f"use it: llmctl config {backend}-bin {dest / backends.STRATA_SERVER}",
-                 call=lambda: config_set_engine(backend, dest / backends.STRATA_SERVER))]
-
-
-def config_set_engine(backend: str, path: Path) -> None:
-    from llm_runner import config
-    config.set_engine_bin(backend, path)
+            Step(f"use it: llmctl config {backend}-bin {dest / backends.STRATA_SERVER}\n     "
+                 "(or, where the original Strata is the default: llmctl strata add jetbrains)",
+                 call=lambda: strata_builds.use_release(dest / backends.STRATA_SERVER))]
 
 
 def install_release(pin: dict, assets: list[dict], dest: Path,

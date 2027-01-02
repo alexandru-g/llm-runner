@@ -57,6 +57,7 @@ def test_commands_that_manage_models_may_run(argv, path):
 @pytest.mark.parametrize("argv,code", [
     (["config", "show"], "command_not_allowed"), (["gateway", "key", "add", "x"],
                                                   "command_not_allowed"),
+    (["strata", "default", "x"], "command_not_allowed"),
     (["gateway"], "command_not_allowed"), (["setup", "vllm"], "command_not_allowed"),
     (["registry", "set", "http://x"], "command_not_allowed"),
     (["import", "/etc"], "command_not_allowed"),

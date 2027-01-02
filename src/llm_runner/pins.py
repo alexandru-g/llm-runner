@@ -107,6 +107,7 @@ _WORDS = {
     "--no-vision": lambda _: "no vision",
     "--no-draft": lambda _: "no drafter",
     "--llama-bin": lambda v: f"llama.cpp {Path(v).parent if '/' in v else v}",
+    "--strata-build": lambda v: f"Strata {v}",
     "--n-parallel": lambda v: "1 slot" if v == "1" else f"{v} slots",
     "--draft": lambda v: "MTP" if v == "builtin" else f"drafter {Path(v).name}",
     "--spec-draft-n-max": lambda v: f"drafts {v}",

@@ -27,7 +27,7 @@ from llm_runner import bundle
 from llm_runner import containers
 from llm_runner import images
 from llm_runner import labels as labels_mod
-from llm_runner import llama_builds
+from llm_runner import llama_builds, strata_builds
 from llm_runner import config as config_mod
 from llm_runner import process as proc
 from llm_runner import tool_schemas as tool_schemas_mod
@@ -574,6 +574,10 @@ def _strata_cmd(ctx: click.Context, server: str, model_path: Path, *, name: str,
     GPU preset's, int8 for Qwen4), and the drafter from --draft (a DFlash2
     folder or .pack) or the one kept beside the GGUF (``.dflash2/``)."""
     explicit = ctx.get_parameter_source("kv_quant") == click.core.ParameterSource.COMMANDLINE
+    original = strata_builds.is_original(server)
+    if original and backends.strata_family(model_path) != "qwen4":
+        raise click.UsageError("The original Strata is set up here for Qwen4 GGUFs; JetBrains' "
+                               "fork serves this one (run it without --strata-build).")
     draft = None
     if draft_spec and not no_draft:
         p = Path(draft_spec).expanduser()
@@ -586,6 +590,9 @@ def _strata_cmd(ctx: click.Context, server: str, model_path: Path, *, name: str,
         draft = backends.strata_drafter(model_path)
         if draft is not None:
             click.echo(f"Drafter: DFlash2 at {draft} (--no-draft to leave it out).")
+        elif original:
+            click.echo(f"No DFlash2 drafter: none at {model_path.parent / '.dflash2'}. "
+                       "It writes without one.")
         else:
             click.echo(f"No DFlash2 drafter: none at {model_path.parent / '.dflash2'}. "
                        "Strata drafts with the model's own MTP layer if it has one.")
@@ -597,7 +604,7 @@ def _strata_cmd(ctx: click.Context, server: str, model_path: Path, *, name: str,
         click.echo("Jetson: the whole KV cache stays resident (-X \"--kv-resident N\" to stream it).")
     cache = registry.strata_cache()
     cache.mkdir(parents=True, exist_ok=True)
-    if backends.strata_family(model_path) == "qwen4" and \
+    if not original and backends.strata_family(model_path) == "qwen4" and \
             backends.strata_unblock_prepare(model_path, cache, vision):
         click.echo(f"Strata will prepare {Path(model_path).name} again into {cache} "
                    "(the GGUF, its projector or --no-vision changed).")
@@ -2097,6 +2104,95 @@ def unpin_cmd(name: str | None) -> None:
         raise click.ClickException(str(e)) from e
 
 
+# ------------------------------------------------------ strata builds --
+
+@cli.group("strata", invoke_without_command=True)
+@click.pass_context
+def strata_group(ctx: click.Context) -> None:
+    """The Stratas on this machine: the original and JetBrains' fork.
+
+    Strata models run on the default (`llmctl strata default NAME`), or on the
+    build they're started with: `run --strata-build NAME`, which pins keep.
+    `llmctl strata add NAME PATH` names one.
+    """
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(strata_list)
+
+
+@strata_group.command("list")
+def strata_list() -> None:
+    """The builds, the default, and which models run on which."""
+    own = backends.find_engine(STRATA)
+    own = str(Path(own).resolve()) if own else None
+    using: dict[str, list[str]] = {}
+    for p in proc.list_running():
+        script = backends.strata_script(p.cmd or []) if p.backend == STRATA else None
+        if script:
+            using.setdefault(str(Path(script).resolve()), []).append(p.name)
+    have = {n: str(Path(p).resolve()) for n, p in strata_builds.builds().items()}
+    paths = {p: n for n, p in have.items()}
+    for path in [*([own] if own else []), *using]:
+        paths.setdefault(path, "-")
+    if not paths:
+        click.echo("No Strata here. `llmctl setup strata` installs JetBrains' fork; "
+                   "`llmctl strata add NAME PATH` names one you have.")
+        return
+    rows = [("*" if path == own else " ", name, backends.strata_version(path) or "?",
+             "original" if strata_builds.is_original(path) else "JetBrains",
+             str(backends.strata_root(path)), using.get(path, [])) for path, name in paths.items()]
+    w, v = max(len(r[1]) for r in rows), max(len(r[2]) for r in rows)
+    for star, name, version, kind, root, names in rows:
+        click.echo(f"{star} {name:<{w}}  {version:<{v}}  {kind:<9}  {root}"
+                   + (f"\n    {' ' * w}  running: {', '.join(names)}" if names else ""))
+    click.echo("\n* = the default for Strata models without a --strata-build of their own.")
+
+
+@strata_group.command("add")
+@click.argument("name")
+@click.argument("path", type=click.Path(exists=True))
+def strata_add(name: str, path: str) -> None:
+    """Name a Strata: PATH is its folder, a release of JetBrains' fork or what
+    scripts/build-strata.sh built from the original."""
+    try:
+        server = strata_builds.add(name, path)
+    except strata_builds.BuildError as e:
+        raise click.UsageError(str(e)) from e
+    click.echo(f"{name}: {backends.strata_version(server) or 'version unknown'}  "
+               f"{backends.strata_root(server)}\nUse it with: llmctl run MODEL --backend strata "
+               f"--strata-build {name}")
+
+
+@strata_group.command("default")
+@click.argument("name", required=False)
+def strata_default(name: str | None) -> None:
+    """Set the build Strata models run on by default (shows it without NAME).
+    Running models move to it at their next restart."""
+    if name is None:
+        own = backends.find_engine(STRATA)
+        click.echo(f"{strata_builds.name_of(own) or '(no name)'}: {backends.strata_version(own) or '?'}  "
+                   f"{backends.strata_root(own)}" if own else "No Strata here.")
+        return
+    try:
+        server = strata_builds.set_default(name)
+    except strata_builds.BuildError as e:
+        raise click.UsageError(str(e)) from e
+    click.echo(f"Default Strata: {name} ({backends.strata_version(server) or '?'}).")
+
+
+@strata_group.command("rm")
+@click.argument("name")
+def strata_rm(name: str) -> None:
+    """Forget a build (its files stay). Pins that name it can't start."""
+    if not strata_builds.remove(name):
+        raise click.UsageError(f"No Strata build '{name}'. `llmctl strata list` shows them.")
+    click.echo(f"Removed Strata build '{name}'.")
+    using = [p["name"] for p in _pins()
+             if any(a == "--strata-build" and b == name for a, b in zip(p["args"], p["args"][1:]))]
+    if using:
+        click.echo(f"warning: {', '.join(using)} {'is' if len(using) == 1 else 'are'} pinned to it "
+                   "and won't start until it's added again.", err=True)
+
+
 # ------------------------------------------------------- llama builds --
 
 @cli.group("llama", invoke_without_command=True)
@@ -2473,6 +2569,10 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
                    "llama add`, or a llama-server path (or its build directory). Kept "
                    "across restarts. Default: this machine's default build (`llmctl llama "
                    "default`), worked out again at each start.")
+@click.option("--strata-build", "strata_build", default=None, metavar="NAME",
+              help="The Strata to run it on: a build named with `llmctl strata add`, e.g. "
+                   "the original Strata beside JetBrains' fork. Kept across restarts. "
+                   "Default: this machine's (`llmctl strata default`).")
 @click.option("--dedicated", is_flag=True, default=False,
               help="Only its own name reaches it: no group, label or prefix routes "
                    "requests to it, and it never takes over for another copy. For a test "
@@ -2686,7 +2786,8 @@ def label_prefer(label: str, names: tuple[str, ...], clear: bool) -> None:
 @click.pass_context
 def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         ctx_size: int | None, ft_path: Path | None, ft_name: str | None,
-        group_name: str | None, owner: str | None, llama_bin: str | None, dedicated: bool,
+        group_name: str | None, owner: str | None, llama_bin: str | None,
+        strata_build: str | None, dedicated: bool,
         tool_schemas: str | None, proxy: bool, estimate: bool, force: bool, wait: bool,
         as_json: bool,
         menu: bool | None, profile: str | None, extra: tuple[str, ...], env_pairs: tuple[str, ...],
@@ -2867,6 +2968,8 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
         raise click.UsageError("--llama-bin picks a llama.cpp build on this host; it doesn't "
                                "apply to " + ("a container" if backend == LLAMA else backend)
                                + ".")
+    if strata_build is not None and backend != STRATA:
+        raise click.UsageError(f"--strata-build picks a Strata on this host; it doesn't apply to {backend}.")
     # A container brings its own engine; the host needn't have one.
     if runtime["kind"] == containers.DOCKER:
         binary = backend
@@ -2875,6 +2978,11 @@ def run(ctx: click.Context, model: str | None, backend: str, port: int | None,
             binary = llama_builds.resolve(llama_bin, None) or _require_backend(backend)
         except llama_builds.BuildError as e:
             raise click.BadOptionUsage("--llama-bin", str(e)) from e
+    elif backend == STRATA:
+        try:
+            binary = strata_builds.resolve(strata_build) or _require_backend(backend)
+        except strata_builds.BuildError as e:
+            raise click.BadOptionUsage("--strata-build", str(e)) from e
     else:
         binary = _require_backend(backend)
     _warn_foreign_flags(ctx, backend)
@@ -8182,6 +8290,12 @@ def launches_report() -> list[dict]:
             named = choice in llama_builds.builds()
             out["build"] = {"name": choice if named else None, "version": version,
                             "default": named and choice == llama_builds.default()}
+        if backend == STRATA and (choice := pairs.get("--strata-build")):
+            try:
+                version = backends.strata_version(strata_builds.resolve(choice))
+            except strata_builds.BuildError:
+                version = None
+            out["strata_build"] = {"name": choice, "version": version}
         if "--group" in pairs:
             out["groups"] = [g for g in registry.split_groups(pairs["--group"])
                              if g.lower() != "none"]
@@ -8383,6 +8497,8 @@ def clone_cmd(ctx: click.Context, node: str | None, model: str | None,
             for n, path in llama_builds.builds().items():
                 builds[n] = llama_builds.version(path)
             default = llama_builds.version(llama_builds.resolve(None, None))
+        elif e["backend"] == STRATA:
+            builds = {n: backends.strata_version(path) for n, path in strata_builds.builds().items()}
         # An option typed here settles its own question.
         given = {opt.opts[0] for opt in run.params if overrides
                  and over.get_parameter_source(opt.name) == typed}
@@ -8390,7 +8506,8 @@ def clone_cmd(ctx: click.Context, node: str | None, model: str | None,
             if one in given:
                 given = given | {other}
                 break
-        entry = {**e, "build": None} if "--llama-bin" in given else e
+        entry = {**e, "build": None, "strata_build": None} \
+            if given & {"--llama-bin", "--strata-build"} else e
         engine = e["backend"]
         if p.model["main"]:
             opts = {f: v for f, v in pairs if f not in given} | (

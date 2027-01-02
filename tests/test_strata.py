@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from llm_runner import backends, cli, engines, gateway as gw, process as proc, registry
+from llm_runner import (backends, cli, clone, engines, gateway as gw, pins, process as proc, registry,
+                        strata_builds, strata_original_server as original)
 from llm_runner.evals import store
 
 from test_split_engram import write_gguf
@@ -244,7 +245,7 @@ def release_pin(tmp_path, monkeypatch):
     monkeypatch.setattr(engines, "release_platform", lambda: "linux-x64")
     found = {}
     monkeypatch.setattr(backends, "find_engine", lambda b: found.get("server"))
-    monkeypatch.setattr(engines, "config_set_engine",
+    monkeypatch.setattr(strata_builds.config_mod, "set_engine_bin",
                         lambda b, p: found.update(server=str(p)))
     return links, pin, found
 
@@ -393,3 +394,182 @@ def test_a_build_of_the_tested_release_counts_as_it(tmp_path, release_pin, monke
     monkeypatch.setattr(backends, "is_jetson", lambda: True)
     st = engines._release_status("strata")
     assert st.state == "differs" and "build-strata-jetson.sh" in st.note
+
+
+# ------------------------------------------------- the original Strata --
+
+def _original(root: Path, build: str = "v0.2.49") -> Path:
+    """An install scripts/build-strata.sh makes; its server script comes from llmctl."""
+    for f in ("strata", "strata-vision", "terminal/serve/server.py", "python/bin/python3"):
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text("")
+    (root / "build-info.json").write_text(json.dumps(
+        {"flavor": "original", "build_id": build, "engine_version": "0.1.101"}))
+    return root / "server" / "strata_server.py"
+
+
+def _invoke(*args):
+    return CliRunner().invoke(cli.cli, list(args))
+
+
+def test_a_named_build_gets_llmctls_server(tmp_path):
+    server = _original(tmp_path / "o")
+    r = _invoke("strata", "add", "original", str(tmp_path / "o"))
+    assert r.exit_code == 0, r.output
+    shipped = Path(original.__file__).read_bytes()
+    assert server.read_bytes() == shipped
+    server.write_text("# an older llmctl's")
+    assert strata_builds.resolve("original") == str(server) and server.read_bytes() == shipped
+    jb = _release(tmp_path / "jb")
+    assert _invoke("strata", "add", "jetbrains", str(tmp_path / "jb")).exit_code == 0
+    strata_builds.resolve("jetbrains")
+    assert jb.read_text() == "# server\n"                       # a release keeps its own
+
+
+@pytest.mark.parametrize("gone", ["strata", "terminal/serve/server.py", "python/bin/python3"])
+def test_half_an_install_is_refused(tmp_path, gone):
+    _original(tmp_path / "o")
+    (tmp_path / "o" / gone).unlink()
+    r = _invoke("strata", "add", "original", str(tmp_path / "o"))
+    assert r.exit_code == 2 and gone in r.output
+    assert _invoke("strata", "add", "x", str(tmp_path)).exit_code == 2
+    assert strata_builds.builds() == {}
+
+
+def test_the_default_build(tmp_path, monkeypatch):
+    monkeypatch.setattr(backends, "strata_home", lambda: tmp_path / "home")
+    jb = _release(tmp_path / "home" / "zz-junie")
+    assert strata_builds.resolve(None) == str(jb)
+    o = _original(tmp_path / "home" / "v0.2.49")
+    strata_builds.add("original", o.parent.parent)
+    assert strata_builds.resolve(None) == str(o)                # the original first
+    strata_builds.add("jetbrains", jb.parent.parent)
+    assert _invoke("strata", "default", "jetbrains").exit_code == 0
+    assert strata_builds.resolve(None) == str(jb)
+    out = _invoke("strata").output
+    assert "* jetbrains" in out and "  original" in out
+    assert _invoke("strata", "default", "nope").exit_code == 2
+
+
+def test_a_new_jetbrains_release_leaves_the_original_the_default(tmp_path):
+    o = _original(tmp_path / "o")
+    strata_builds.add("original", tmp_path / "o")
+    strata_builds.set_default("original")
+    strata_builds.use_release(_release(tmp_path / "jb"))
+    assert strata_builds.resolve(None) == str(o) and "jetbrains" in strata_builds.builds()
+    assert engines._release_status("strata").state == "ok"
+
+
+def test_run_on_a_named_build(tmp_path, qwen4, run_env):
+    _original(tmp_path / "o")
+    strata_builds.add("original", tmp_path / "o")
+    r = _invoke("run", "--ft", str(qwen4), "--backend", "strata", "--strata-build", "original", "--port", "8123")
+    assert r.exit_code == 0, r.output
+    cmd = run_env["cmd"]
+    assert cmd[0].startswith(str(tmp_path / "o")) and backends.strata_build(cmd) == "v0.2.49"
+    r = _invoke("run", "--ft", str(qwen4), "--backend", "strata", "--strata-build", "nope")
+    assert r.exit_code == 2 and "No Strata build 'nope'" in r.output
+    ink = write_gguf(tmp_path / "Inkling-2-Mini-UD-Q4_K_XL.gguf", [("a", 1)], arch="inkling2")
+    r = _invoke("run", "--ft", str(ink), "--backend", "strata", "--strata-build", "original")
+    assert r.exit_code == 2 and "JetBrains" in r.output
+
+
+def test_the_build_is_only_for_strata(tmp_path, qwen4, run_env):
+    r = _invoke("run", "--ft", str(qwen4), "--strata-build", "original")
+    assert r.exit_code == 2 and "--strata-build" in r.output
+
+
+def test_rm_names_the_pins_that_lose_it(tmp_path):
+    _original(tmp_path / "o")
+    strata_builds.add("original", tmp_path / "o")
+    pins.put({"name": "aio", "model": "m", "backend": "strata", "args": ["m", "--strata-build", "original"]})
+    r = _invoke("strata", "rm", "original")
+    assert r.exit_code == 0 and "aio is pinned to it" in r.output
+    assert _invoke("strata", "rm", "original").exit_code == 2
+
+
+def test_clone_keeps_the_named_build():
+    def of(builds):
+        out = clone.Adapted()
+        clone._strata_build({"strata_build": {"name": "original", "version": "0.1.101 (v0.2.49)"}}, "ws", builds, out)
+        return out
+    same = of({"original": "0.1.101 (v0.2.49)"})
+    assert same.args == ["--strata-build", "original"] and not same.notes and not same.problems
+    assert "0.1.102" in of({"original": "0.1.102 (v0.2.50)"}).notes[0]
+    assert "llmctl strata add original" in of({"jetbrains": "x"}).problems[0]
+
+
+# ------------------------------------------ the original's server script --
+
+def _argv(model, *more):
+    return ["--model", str(model), "--auto-prepare", "--prepare-dir", "/p", "--preset", "auto", "--alias", "aio",
+            "--host", "0.0.0.0", "--port", "8080", "--no-api-key", "--ctx-size", "327680", *more]
+
+
+def test_llmctls_command_line_is_understood(tmp_path, qwen4):
+    """Everything build_strata_cmd can add is the server's, not the engine's."""
+    cmd = backends.build_strata_cmd(
+        str(_original(tmp_path / "o")), qwen4, name="aio", port=8080, ctx_size=4096, prepare_dir=tmp_path,
+        kv_quant="q8_0", n_parallel=2, reasoning=False, vision=False, draft=tmp_path)
+    a, extra = original.parse(cmd[4:])
+    assert extra == [] and (a.kv_cache, a.parallel, a.reasoning, a.no_vision) == ("q8_0", "2", "off", True)
+    off = backends.build_strata_cmd(str(tmp_path / "o/server/strata_server.py"), qwen4, name="aio", port=1,
+                                    ctx_size=1, prepare_dir=tmp_path, no_draft=True)
+    assert original.parse(off[4:])[0].drafting == "off"
+
+
+def test_the_engines_options(qwen4):
+    def args(*more):
+        a, extra = original.parse(_argv(qwen4, *more))
+        return extra, original.engine_args(a, extra, Path("/pack"), qwen4, qwen4, Path("/prof"), None)
+    extra, got = args("--kv-resident", "16384", "--extra-engine-arg=--conversation-cache-slots", "--extra-engine-arg=16")
+    assert extra == ["--kv-resident", "16384", "--conversation-cache-slots", "16"]
+    assert _arg(got, "--prefill") == "auto:16384" and _arg(got, "--max-context") == "327680"
+    assert _arg(got, "--kv") == "int8" and "--vision" not in got
+    extra, got = args("--prefill", "4096", "--vram-reserve-mib", "4900", "--kv-cache", "f16")
+    assert "--prefill" not in got and "--vram-reserve-mib" not in got and _arg(got, "--kv") == "fp16"
+
+
+def test_the_engines_config(tmp_path, qwen4):
+    def cfg(draft, vision, *more):
+        a, extra = original.parse(_argv(qwen4, *more))
+        return original.config(a, extra, [], tmp_path, tmp_path, tmp_path / "pack", qwen4, draft, vision, tmp_path / "l")
+    c = cfg(Path("/d.pack"), Path("/mm.gguf"), "--kv-resident", "1")
+    assert (c["drafting"], c["draft_model"], c["user_args"]) == ("dflash2", "/d.pack", ["--kv-resident", "1"])
+    assert c["vision"]["max_tokens"] == 2048 and c["thinking"] == "on" and c["aliases"] == ["aio"]
+    c = cfg(None, None, "--reasoning", "off", "--parallel", "2")
+    assert c["drafting"] == "off" and "draft_model" not in c and "vision" not in c
+    assert c["thinking"] == "off" and c["parallel"] == 2
+
+
+def test_the_index_is_made_once_per_gguf(tmp_path, qwen4, monkeypatch):
+    runs = []
+
+    def pack(cmd, **kw):
+        out = Path(cmd[cmd.index("--out") + 1])
+        out.mkdir()
+        (out / "native_experts.txt").write_text("x")
+        runs.append(kw["env"]["CUDA_VISIBLE_DEVICES"])
+    monkeypatch.setattr(original.subprocess, "run", pack)
+    second = qwen4.with_name(qwen4.name.replace("00001-of", "00002-of"))
+    first = original.index_gguf(tmp_path, tmp_path / "data", qwen4, second)
+    assert original.index_gguf(tmp_path, tmp_path / "data", qwen4, second) == first and runs == [""]
+    os.utime(qwen4, ns=(1, 1))                                  # downloaded again
+    assert original.index_gguf(tmp_path, tmp_path / "data", qwen4, second) == first and len(runs) == 2
+    other = tmp_path / "other" / qwen4.name                     # the same file name elsewhere
+    other.parent.mkdir()
+    other.write_bytes(b"x")
+    assert original.index_gguf(tmp_path, tmp_path / "data", other, second) != first
+    assert not list((tmp_path / "data" / "packs").glob("*.tmp"))
+
+
+def test_a_packed_drafter_is_used_as_it_is(tmp_path):
+    f = tmp_path / "d.pack"
+    f.write_bytes(b"x")
+    assert original.pack_drafter(tmp_path, f) == f
+
+
+def test_a_one_file_gguf_is_refused(tmp_path):
+    with pytest.raises(SystemExit, match="two files"):
+        original.main(["--model", str(tmp_path / "Qwen4-x.gguf"), "--prepare-dir", str(tmp_path),
+                       "--alias", "a", "--port", "1"])

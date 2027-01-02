@@ -74,6 +74,7 @@ OPTIONS: dict[str, tuple[str, str]] = {
     "tool_schemas": ("--tool-schemas", "str"),
     "reasoning_effort": ("--reasoning-effort", "str"),
     "llama_bin": ("--llama-bin", "str"),
+    "strata_build": ("--strata-build", "str"),
     "runtime": ("--runtime", "str"),
     "image": ("--image", "str"),
     "allow_tag": ("--allow-tag", "bool"),

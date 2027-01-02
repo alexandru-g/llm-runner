@@ -13,8 +13,9 @@ computer-vision models (ONNX graphs, e.g. RF-DETR fine-tunes) on ONNX
 Runtime or [Triton](https://github.com/triton-inference-server/server), and
 `.litertlm` models on Google's [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM)
 (TensorRT-RTX on an RTX GPU). Qwen4-35B-A3B and Inkling-2-Mini GGUFs can also
-run on [Strata](https://github.com/JetBrains-Hardware/Strata) (JetBrains'
-fork), much faster at long context.
+run on [Strata](https://github.com/Niko1221/Strata), the original or
+[JetBrains' fork](https://github.com/JetBrains-Hardware/Strata), much faster at
+long context.
 
 The backend is picked from the model format: a `.gguf` runs on
 `llama-server`, a checkpoint directory (`config.json` + `*.safetensors`) runs
@@ -401,7 +402,8 @@ llmctl config strata-cache /data/strata/prepared
 
 Strata is an engine for two MoE models that keeps the experts a session
 uses on the GPU (an adaptive expert cache), streams Qwen4's 10.7 GiB engram
-from disk and drafts with DFlash2. llmctl uses
+from disk and drafts with DFlash2. There are two, and a machine can have both
+(see [The original Strata](#the-original-strata)). The commands above install
 [JetBrains' fork](https://github.com/JetBrains-Hardware/Strata) of
 [Strata](https://github.com/Niko1221/Strata): `setup` downloads the release
 pinned in `engines.json` (CUDA 13.5, NVIDIA GPUs from Turing on), checks the
@@ -415,7 +417,39 @@ The first start of a Qwen4 GGUF prepares it into `strata-cache` (default
 experts, about the size of the GGUF, in under a minute. See
 [Qwen4 on Strata](#qwen4-on-strata).
 
-**On a Jetson** (AGX Orin, JetPack 6) the release doesn't run: it needs CUDA
+#### The original Strata
+
+```bash
+scripts/build-strata.sh                     # or: scripts/build-strata.sh ~/my/checkout /data/strata
+llmctl strata add original ~/.local/share/llm-runner/strata/v0.2.49-<commit>
+llmctl strata default original
+llmctl strata                               # the builds, the default, who runs on what
+```
+
+The script builds [Strata](https://github.com/Niko1221/Strata) for this PC's
+NVIDIA card (or your own checkout of it) and prints the folder it made; it
+needs git, uv, cmake, ninja, gcc and the CUDA toolkit. Here it serves Qwen4
+GGUFs in two files, and Inkling stays on JetBrains' fork. It reads the GGUF in
+place: the first start only writes a 0.4 GB index, and packs the DFlash2
+drafter, under `strata-cache`.
+
+Strata models run on the default: the one `llmctl strata default NAME` set
+(the same setting as `strata-bin`), else the newest install in strata's folder,
+the original first. To keep a model on another one, start it with
+`--strata-build NAME` (`llmctl strata add jetbrains PATH` names it); pins and
+restarts keep the choice. Models without one move to a new default at their
+next start. `llmctl setup strata` doesn't change the default when that is the
+original: it adds its release as `jetbrains`.
+
+`-X` passes the engine's own flags to either, but they're two programs, so a
+flag of one may be unknown to the other. For the original llmctl sets
+`--prefill auto:16384` (prompts are read in pieces as large as fit) and keeps
+shared instructions from their first read on; `-X "--prefill 4096"` or
+`-E STRATA_ROOT_CKPT_EXACT=0` undo that.
+
+#### On a Jetson
+
+(AGX Orin, JetPack 6) The release of JetBrains' fork doesn't run: it needs CUDA
 13, and JetPack 6's driver has 12.x. Build the engine there from the same
 release instead (about 15 minutes on an AGX Orin):
 
@@ -1123,6 +1157,7 @@ llama-server; any other GGUF is refused. Strata picks its own settings for
 the GPU it finds (`--preset auto`: on a 24 GB card an int8 KV cache, all of
 it on the GPU, and the engram streamed from disk). What llmctl passes:
 
+- `--strata-build NAME`: which Strata, when the machine has more than one;
 - `--ctx-size`, `--n-parallel`, `--no-reasoning`, `--no-vision`;
 - `--kv-quant` only when given (`q8_0` is Strata's int8, `f16`, `q4_0`);
 - the DFlash2 drafter: a `.dflash2` folder beside the GGUF (config.json +
@@ -1130,7 +1165,8 @@ it on the GPU, and the engram streamed from disk). What llmctl passes:
   one level up or down, when only one of the two is in the model's `gguf/`), or
   `--draft FOLDER|FILE.pack`; `--no-draft` turns drafting off;
 - anything else after `-X`, e.g. `-X "--kv-resident 16384 --kv-early-pf on"`
-  (keep only the newest 16k tokens of KV on the GPU and stream the rest).
+  (keep only the newest 16k tokens of KV on the GPU and stream the rest;
+  `--kv-early-pf` is JetBrains' only, the original doesn't have it).
 
 The llama.cpp options (`--cpu-moe`, `--moe-cache-mib`, `--llama-bin`, …)
 don't apply and are ignored with a warning. Strata's port opens once the
@@ -1138,7 +1174,18 @@ model is loaded (about 15 s, plus the first start's preparation). It answers
 llama-server's `/props` and `/slots`, so the gateway, `speedtest` and `eval`
 treat it like one; an eval is tied to the release's build.
 
-Measured on an RTX 4090 with the IQ4_XS GGUF and DFlash2 at 256k context, on
+The original Strata 0.2.49 on an RTX 4090 limited to 350 W, with the IQ4_XS
+GGUF, DFlash2 and 320k context, in the coding session described below (three
+answers per prompt size, which vary by about 20%):
+
+| prompt | read | write |
+|---|---|---|
+| 16k | 10.2k t/s | 432 t/s |
+| 128k | 10.7k t/s | 333 t/s |
+| 245k | 9.9k t/s | 298 t/s |
+
+On the same eval questions with five seeds it and JetBrains' fork answered as
+many right. The other numbers are JetBrains' fork. Measured on an RTX 4090 with the IQ4_XS GGUF and DFlash2 at 256k context, on
 a coding session (a prompt of real source files, then two short follow-ups,
 1024 tokens written each turn, reasoning on), against llama.cpp b12977 with
 the same GGUF, MTP drafter and a 4.7 GB expert cache:
